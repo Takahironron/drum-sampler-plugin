@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""プラグイン側の解析（C++: パート分け）が、Python の参照実装（`drumeval.nmfd.separate`）と同じ結果を出すかを確かめる。
+"""プラグイン側の解析（C++: パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）が、Python の参照実装
+（`drumeval.analyzer.analyze`）と同じ結果を出すかを確かめる。
 
-解析（パート分け、切り出し、キット）は Python で作り、区分 A の聞き比べと回帰テストで確かめてきた。プラグインで同じ結果を
-出せなければ、確かめた音は製品に移らない。CI（`.github/workflows/analyze-parity.yml`）で毎回確かめる。
-変えるときは Python と C++ の両方を変える。
+解析は Python で作り、区分 A の聞き比べと回帰テストで確かめてきた。プラグインで同じ結果を出せなければ、確かめた音は製品に
+移らない。CI（`.github/workflows/analyze-parity.yml`）で毎回確かめる。変えるときは Python と C++ の両方を変える。
 
 使い方::
 
@@ -17,12 +17,18 @@
   Python と C++ は同じ値を読む。
 - `--stems-dir data/egmd_stems`（`drums.wav` と `hits.mid` のあるフォルダの集まり）を付けると、本物の録音でも比べる
   （`--max-stems` 本、頭から `--stem-seconds` 秒）。
-- 比べるもの: パート別の波形（残差を含む）、分離の確からしさの材料（`kept`／`claimed`）。倍精度どうしで、差は丸めの分だけのはず。
+- 比べるもの:
+    - パート別の波形（残差を含む）と、分離の確からしさの材料（`kept`／`claimed`）
+    - 打点: 数、種類、強さ（1〜127。同じ値）、時刻、ピーク（dB）、分離の確からしさ、音が無くて除いた打の数
+    - キット: 選んだ音（元の時刻）、波形（丸める前の値）、ピーク、特徴、特徴の平均と標準偏差、強さの範囲、
+      書き出したファイル（`kit.json` と 24 bit の WAV。C++ の `saveKit` と Python の `save_kit`）
+  倍精度どうしで、差は丸めの分だけのはず（足す順や、対数・三角関数の最後の桁の違い）。
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
 from pathlib import Path
@@ -32,13 +38,16 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit  # noqa: E402
+from drumeval.analyzer import analyze  # noqa: E402
+from drumeval.extract import save_kit  # noqa: E402
 from drumeval.labels import COARSE_CLASSES, load_hits, load_hits_csv, to_coarse  # noqa: E402
-from drumeval.nmfd import config_for, parts_for_hits, separate  # noqa: E402
 from drumeval.synth import random_pattern, render  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
 WAVE_TOLERANCE = 1e-9  # 波形の差の上限（振幅 1 に対して）。丸めの順の違いは 1e-12 程度
 STATS_TOLERANCE = 1e-8  # kept／claimed の差の上限（その曲の最大値に対する比）
+TIME_TOLERANCE = 1e-9  # 打点の時刻の差の上限（秒）
+VALUE_TOLERANCE = 1e-8  # ピーク（dB）、分離の確からしさ、特徴、強さの範囲の差の上限
 SYNTH_STEMS = (("toms_44100", 20.0), ("fewtoms_48000", 12.0), ("small_22050", 9.0))  # (名前_サンプリング周波数, 秒)
 
 
@@ -82,18 +91,32 @@ def write_inputs(work: Path, name: str, x: np.ndarray, sr: int, hits: list[Hit])
             f.write(f"{h.time!r},{to_coarse(h.cls)}\n")  # repr は、読み戻すと同じ値になる桁数で書く
 
 
+def _or_nan(values: list) -> np.ndarray:
+    return np.array([np.nan if v is None else float(v) for v in values], dtype=np.float64)
+
+
 def python_reference(work: Path, name: str) -> dict:
-    """C++ のプログラムと同じ入力（WAV と CSV）を読んで、Python の参照実装で分ける。"""
+    """C++ のプログラムと同じ入力（WAV と CSV）を読んで、Python の参照実装で解析する。結果を `python_<名前>.npz` などに書く。"""
     x, sr = load_mono(str(work / f"{name}.wav"), None)
-    hits = load_hits_csv(work / f"{name}_hits.csv")
-    hits = sorted((Hit(h.time, to_coarse(h.cls), None) for h in hits if 0.0 <= h.time < x.size / sr and to_coarse(h.cls) in COARSE_CLASSES),
-                  key=lambda h: h.time)
-    parts = parts_for_hits(hits)
-    stats: dict = {}
-    sep = separate(x, sr, hits, config_for(sr), parts=parts, stats=stats)
-    names = list(parts) + ["residual"]
-    return {"sr": sr, "names": names, "parts": np.stack([sep[n] for n in names]),
-            "kept": np.stack([stats["kept"][n] for n in parts]), "claimed": np.stack([stats["claimed"][n] for n in parts]), "n_hits": len(hits)}
+    a = analyze(x, sr, hits=load_hits_csv(work / f"{name}_hits.csv"))
+    parts = [n for n in a.parts if n != "residual"]
+    names = parts + ["residual"]
+    kit_samples = [s for layers in a.kit.parts.values() for layer in layers for s in layer.samples]
+    np.savez(
+        work / f"python_{name}.npz",
+        parts=np.stack([a.parts[n] for n in names]), names=np.array(names),
+        kept=np.stack([a.sep_stats["kept"][n] for n in parts]), claimed=np.stack([a.sep_stats["claimed"][n] for n in parts]),
+        hit_times=np.array([h.time for h in a.hits], dtype=np.float64), hit_classes=np.array([h.cls for h in a.hits]),
+        hit_velocities=np.array([h.velocity for h in a.hits], dtype=np.int64),
+        hit_levels=_or_nan(a.levels_db), hit_confidence=_or_nan(a.confidence),
+        kit_samples=np.concatenate(kit_samples) if kit_samples else np.zeros(0),
+    )
+    save_kit(a.kit, work / f"python_kit_{name}")
+    meta = {"sr": sr, "seconds": a.duration, "names": names, "hits": len(a.hits), "dropped": a.n_dropped,
+            "kit_lengths": {c: [int(s.size) for layer in layers for s in layer.samples] for c, layers in a.kit.parts.items()},
+            "timings_sec": a.timings}
+    (work / f"python_{name}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta
 
 
 def cmd_make(work: Path, seed: int, stems_dir: Path | None, max_stems: int, stem_seconds: float) -> int:
@@ -113,15 +136,103 @@ def cmd_make(work: Path, seed: int, stems_dir: Path | None, max_stems: int, stem
             write_inputs(work, d.name, x, sr, hits)
             names.append(d.name)
     for name in names:
-        ref = python_reference(work, name)
-        np.savez(work / f"python_{name}.npz", parts=ref["parts"], kept=ref["kept"], claimed=ref["claimed"], names=np.array(ref["names"]))
-        print(f"書き出した: {name}（{ref['parts'].shape[1] / ref['sr']:.1f} 秒、{ref['sr']} Hz、打 {ref['n_hits']}、パート {'／'.join(ref['names'])}）")
+        meta = python_reference(work, name)
+        n_kit = sum(len(v) for v in meta["kit_lengths"].values())
+        print(f"書き出した: {name}（{meta['seconds']:.1f} 秒、{meta['sr']} Hz、打 {meta['hits']}（除いた打 {meta['dropped']}）、"
+              f"パート {'／'.join(meta['names'])}、キットの音 {n_kit}）")
     (work / "stems.json").write_text(json.dumps(names, ensure_ascii=False), encoding="utf-8")
     return 0
 
 
+def _max_diff(got, want) -> float:
+    """2 つの並びの差の最大。値の無い所（NaN／None）が食い違えば無限大。"""
+    got, want = (np.array([np.nan if v is None else v for v in np.asarray(a, dtype=object).ravel()], dtype=np.float64) for a in (got, want))
+    if got.shape != want.shape or np.any(np.isnan(got) != np.isnan(want)):
+        return float("inf")
+    both = ~np.isnan(got)
+    return float(np.max(np.abs(got[both] - want[both]))) if np.any(both) else 0.0
+
+
+def _read_cpp_hits(path: Path) -> dict:
+    times, classes, velocities, levels, confidence = [], [], [], [], []
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            times.append(float(row["time_sec"]))
+            classes.append(row["class"])
+            velocities.append(int(row["velocity"]))
+            levels.append(float(row["level_db"]) if row["level_db"] else None)
+            confidence.append(float(row["confidence"]) if row["confidence"] else None)
+    return {"times": times, "classes": classes, "velocities": velocities, "levels": levels, "confidence": confidence}
+
+
+def _compare_hits(ref, cpp_dir: Path, info: dict, meta: dict) -> tuple[list[str], str]:
+    problems: list[str] = []
+    got = _read_cpp_hits(cpp_dir / "hits.csv")
+    if info.get("dropped") != meta["dropped"]:
+        problems.append(f"音が無くて除いた打の数が違う（C++ {info.get('dropped')}、Python {meta['dropped']}）")
+    if got["classes"] != [str(c) for c in ref["hit_classes"]]:
+        return problems + [f"打の数か種類の並びが違う（C++ {len(got['classes'])}、Python {ref['hit_classes'].size}）"], ""
+    n_velocity = int(np.sum(np.asarray(got["velocities"], dtype=np.int64) != ref["hit_velocities"]))
+    if n_velocity:
+        problems.append(f"強さの違う打が {n_velocity}")
+    d_time = _max_diff(got["times"], ref["hit_times"])
+    if not d_time <= TIME_TOLERANCE:
+        problems.append(f"時刻の差 {d_time:.2e} 秒 > {TIME_TOLERANCE:g}")
+    d_value = max(_max_diff(got["levels"], ref["hit_levels"]), _max_diff(got["confidence"], ref["hit_confidence"]))
+    if not d_value <= VALUE_TOLERANCE:
+        problems.append(f"ピークか確からしさの差 {d_value:.2e} > {VALUE_TOLERANCE:g}")
+    return problems, f"打 {len(got['times'])}（除いた打 {info.get('dropped')}）: 時刻の差の最大 {d_time:.2e} 秒、ピーク・確からしさの差の最大 {d_value:.2e}、強さは同じ"
+
+
+def _compare_kit(work: Path, name: str, ref, cpp_dir: Path, info: dict, meta: dict) -> tuple[list[str], str]:
+    import soundfile as sf
+
+    problems: list[str] = []
+    py_dir, cpp_kit_dir = work / f"python_kit_{name}", cpp_dir / "kit"
+    want = json.loads((py_dir / "kit.json").read_text(encoding="utf-8"))
+    got = json.loads((cpp_kit_dir / "kit.json").read_text(encoding="utf-8"))
+    if got.get("sr") != want["sr"] or got.get("lead_sec") != want["lead_sec"]:
+        problems.append("kit.json の sr か lead_sec が違う")
+    if list(got["parts"]) != list(want["parts"]) or info.get("kit_lengths") != meta["kit_lengths"]:
+        return problems + [f"キットの種類か、音の数・長さが違う（C++ {info.get('kit_lengths')}、Python {meta['kit_lengths']}）"], ""
+    d_time = d_value = 0.0
+    n_samples = n_wav = n_wav_diff = 0
+    for cls, layers in want["parts"].items():
+        if len(got["parts"][cls]) != len(layers):
+            return problems + [f"{cls}: 層の数が違う"], ""
+        for a, b in zip(got["parts"][cls], layers):
+            if a["files"] != b["files"] or (a["vel_lo"], a["vel_hi"]) != (b["vel_lo"], b["vel_hi"]):
+                return problems + [f"{cls}: ファイルの並びか強さの範囲が違う"], ""
+            d_time = max(d_time, _max_diff(a["source_times"], b["source_times"]))
+            d_value = max(d_value, _max_diff(a["peaks_db"], b["peaks_db"]), _max_diff(a["features"], b["features"]),
+                          _max_diff(a["confidence"], b["confidence"]))
+            for f in b["files"]:  # 書き出した 24 bit の WAV。丸める前の差は 1e-12 程度なので、まず同じ値になる
+                x_got, x_want = (sf.read(d / f, dtype="int32")[0] >> 8 for d in (cpp_kit_dir, py_dir))
+                if x_got.shape != x_want.shape or np.max(np.abs(x_got - x_want), initial=0) > 1:
+                    problems.append(f"WAV が違う（{f}）")
+                else:
+                    n_wav_diff += int(np.sum(x_got != x_want))
+                    n_wav += x_want.size
+                n_samples += 1
+        d_value = max(d_value, _max_diff(got["feat_norm"][cls], want["feat_norm"][cls]),
+                      _max_diff(got["level_range_db"][cls], want["level_range_db"][cls]))
+    if not d_time <= TIME_TOLERANCE:
+        problems.append(f"キットの音の元の時刻の差 {d_time:.2e} 秒 > {TIME_TOLERANCE:g}（違う音を選んでいる）")
+    if not d_value <= VALUE_TOLERANCE:
+        problems.append(f"キットのピーク・特徴・強さの範囲の差 {d_value:.2e} > {VALUE_TOLERANCE:g}")
+    raw = np.fromfile(cpp_dir / "kit_samples.f64", dtype=np.float64)
+    d_wave = float(np.max(np.abs(raw - ref["kit_samples"]), initial=0.0)) if raw.size == ref["kit_samples"].size else float("inf")
+    if not d_wave <= WAVE_TOLERANCE:
+        problems.append(f"キットの波形の差 {d_wave:.2e} > {WAVE_TOLERANCE:g}")
+    if n_wav_diff > max(n_wav // 100000, 2):  # 丸めの境目をまたぐのは、あっても数個
+        problems.append(f"24 bit の WAV で値の違うサンプルが {n_wav_diff} / {n_wav}")
+    return problems, (f"キットの音 {n_samples}: 波形の差の最大 {d_wave:.2e}、ピーク・特徴・強さの範囲の差の最大 {d_value:.2e}、"
+                      f"24 bit の WAV で値の違うサンプル {n_wav_diff} / {n_wav}")
+
+
 def compare(work: Path, name: str) -> tuple[bool, str]:
     ref = np.load(work / f"python_{name}.npz")
+    meta = json.loads((work / f"python_{name}.json").read_text(encoding="utf-8"))
     cpp_dir = work / f"cpp_{name}"
     if not (cpp_dir / "info.json").exists():
         return False, f"{name}: C++ の出力が無い（{cpp_dir}）"
@@ -147,11 +258,19 @@ def compare(work: Path, name: str) -> tuple[bool, str]:
         d_stats = max(d_stats, d)
         if not d <= STATS_TOLERANCE:
             problems.append(f"{key} の差 {d:.2e} > {STATS_TOLERANCE:g}")
-    ms = info.get("milliseconds", {})
-    line = (f"{name}: {info['seconds']:.1f} 秒、打 {info['hits']}、パート {len(names)}、波形の差の最大 {d_wave:.2e}、kept／claimed の差の最大（比） {d_stats:.2e}"
-            f"  C++ の所要: 準備 {ms.get('prepare', 0) / 1000:.2f} 秒、更新 {ms.get('iterate', 0) / 1000:.2f} 秒、逆変換 {ms.get('synthesize', 0) / 1000:.2f} 秒"
-            f"（{info.get('threads', '?')} スレッド）")
-    return not problems, line + ("" if not problems else "  ← " + "、".join(problems))
+    lines = [f"{name}: {info['seconds']:.1f} 秒、パート {len(names)}: 波形の差の最大 {d_wave:.2e}、kept／claimed の差の最大（比） {d_stats:.2e}"]
+    for found, line in (_compare_hits(ref, cpp_dir, info, meta), _compare_kit(work, name, ref, cpp_dir, info, meta)):
+        problems += found
+        if line:
+            lines.append("    " + line)
+    ms, py = info.get("milliseconds", {}), meta.get("timings_sec", {})
+    lines.append(f"    所要: C++ パート分け {(ms.get('prepare', 0) + ms.get('iterate', 0) + ms.get('synthesize', 0)) / 1000:.2f} 秒"
+                 f"（準備 {ms.get('prepare', 0) / 1000:.2f}、更新 {ms.get('iterate', 0) / 1000:.2f}、逆変換 {ms.get('synthesize', 0) / 1000:.2f}。"
+                 f"{info.get('threads', '?')} スレッド）、合わせ直し〜キット {ms.get('extract', 0) / 1000:.2f} 秒／"
+                 f"Python パート分け {py.get('パート分け', 0):.2f} 秒、合わせ直し〜キット {py.get('切り出しとキット', 0):.2f} 秒")
+    if problems:
+        lines.append("    ← " + "、".join(problems))
+    return not problems, "\n".join(lines)
 
 
 def stem_names(work: Path) -> list[str]:

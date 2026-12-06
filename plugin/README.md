@@ -13,8 +13,11 @@ Python の解析が作ったキット（`kit.json` と代表音の WAV）を読�
 | `Source/Analysis/Features.h/.cpp` | 解析の入口（計画書のモジュール `Analyzer` の最初の部分）。間引き、対数メル、確率から打点を拾う処理。**Python の参照実装（`analysis/drumeval/features.py`、`infer.py`）と同じ結果を出す**（`scipy.signal.resample_poly` と `stft` の決まりをそのまま移した）。JUCE に依らない |
 | `Source/Analysis/Transcriber.h/.cpp` | 採譜（ステム → 打点）。ONNX のモデルを ONNX Runtime（MIT）で動かす。裏のスレッドで呼ぶ（音を鳴らすスレッドでは呼ばない）。ONNX Runtime の利用状況の送信（テレメトリ）は、初期化の前に切る |
 | `Source/Analysis/Nmfd.h/.cpp`（と `Fft.*`、`NumpyRandom.*`、`Parallel.h`、`Types.*`） | パート分け（計画書の解析 ③。打点で縛った NMFD）。**Python の参照実装（`analysis/drumeval/nmfd.py` の `separate`）と同じ結果を出す**（倍精度。`scipy.signal.stft`／`istft` の決まりと、`numpy.random.default_rng` の乱数の列をそのまま移した。差は丸めの分だけ）。重い行列の積はスレッドに分けるが、足す順を固定してあるので、スレッドの数に依らず同じ結果になる。進み具合を受け取る関数が false を返すと途中で止まる。JUCE にも ONNX Runtime にも依らない（`Source/Analysis/CMakeLists.txt` だけでビルドできる） |
+| `Source/Analysis/Extract.h/.cpp` | 打点の合わせ直し（種類ごとの立ち上がりの形に、相互相関でそろえる）、音の無い打の除外、一打の切り出し、キット作り（音量の順の区分から普通の音を 1 つずつ）、強さ ↔ 音量。**Python の参照実装（`analysis/drumeval/extract.py` のうち、製品の経路が使う部分）と同じ結果を出す**（`numpy` の足し方・中央値・百分位・`fft.rfft` の決まりをそのまま移した）。JUCE に依らない |
+| `Source/Analysis/Analyzer.h/.cpp` | 解析の全体（計画書のモジュール `Analyzer`）。ステムと打点 → パート分け → 打点の合わせ直し → 切り出し → キット → 強さ。**Python の `drumeval.analyzer.analyze` と同じ結果を出す**。進み具合を受け取る関数が false を返すと途中で止まる。裏のスレッドで呼ぶ。JUCE に依らない |
+| `Source/Analysis/KitFile.h/.cpp` | キットをフォルダに書く（`kit.json` と 24 bit の WAV）。Python の `save_kit` と同じ形式・同じ丸め方（libsndfile と同じ）なので、`KitModel` と Python がそのまま読める。JUCE に依らない |
 | `Tools/TranscribeTest.cpp` | DAW 無しで採譜を通す確認用のコンソールプログラム（WAV → 対数メル → 推論 → 打点）。途中の値も書き出し、**Python の `transcribe_onnx` と突き合わせる**（`analysis/transcribe_parity.py`。6 通りのサンプリング周波数で、対数メルと確率の差 0、打点も同じ。Windows（MSVC）と Linux の CI で確認、2026-11-17）。`-DDRUM_WITH_ONNXRUNTIME=ON` のときだけビルドする |
-| `Tools/AnalyzeTest.cpp`（と `WavFile.h`） | DAW 無しで解析（パート分け）を通す確認用のコンソールプログラム（WAV と打点の CSV → パート別の波形）。JUCE を使わない。**Python の `separate` と突き合わせる**（`analysis/analyze_parity.py`。合成音 3 本と E-GMD の実録音 14 本で、波形の差の最大 1e-14 以下。Windows（MSVC）と Linux の CI） |
+| `Tools/AnalyzeTest.cpp`（と `WavFile.h`） | DAW 無しで解析（パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）を通す確認用のコンソールプログラム（WAV と打点の CSV → キットのフォルダ、合わせ直した打点、パート別の波形）。JUCE を使わない。**Python の `analyze` と突き合わせる**（`analysis/analyze_parity.py`。合成音 3 本と E-GMD の実録音 14 本で、打の数・種類・強さは同じ、時刻の差は 1e-14 秒以下、キットは同じ音を選び、波形の差は 1e-14 以下、書き出した 24 bit の WAV は全サンプルが同じ値。Windows（MSVC）と Linux の CI） |
 | `Tools/KitRenderTest.cpp` | DAW 無しでエンジンを通す確認用のコンソールプログラム（`kit.json` → 8 ビートの MIDI → WAV）。`--events 打点.csv`（1 行に「サンプル位置,ノート番号,強さ」）で任意の打点を鳴らし、音量をそろえずに 32 bit float で書く。CI では Python の `make_demo_kit.py` が作ったキットで毎回通し、**同じ打点を Python の `render_midi` で鳴らした音と 1 サンプル単位で比べる**（`analysis/engine_parity.py`。差の最大 5e-7） |
 
 ## ビルド（Windows、Visual Studio 2022）
@@ -80,8 +83,8 @@ GitHub Actions（`.github/workflows/build.yml`）で Windows は pluginval、Lin
 
 - JUCE は AGPLv3 と商用ライセンスの二本立て。JUCE 8 の Starter（年 $20,000 まで）はスプラッシュ画面不要。販売前の条件は `docs/phase0/ライセンス一覧.md`。
 - VST3 SDK は JUCE に同梱。JUCE 8.0.15 の同梱版は 3.8.0 で MIT。VST の名称・ロゴを使うなら Steinberg の商標ガイドラインに従う。
-- ONNX Runtime は MIT。**公式の配布物は、利用状況を Microsoft に送る機能（テレメトリ）が既定で有効**（1.31.0 で確認）。このリポジトリでは初期化の前に切っている。製品では、テレメトリ無しで自前ビルドするかを販売前に決める（`docs/phase0/ライセンス一覧.md` の 6）。
+- ONNX Runtime は MIT。ビルドのときに、NuGet の公式パッケージ（Microsoft.ML.OnnxRuntime 1.31.0。160 MB）を取ってくる（`cmake/OnnxRuntime.cmake`。SHA-512 を確かめる。手元のものを使うなら `-DONNXRUNTIME_ROOT=<include と lib のあるフォルダ>`）。**公式の配布物は、利用状況を Microsoft に送る機能（テレメトリ）が既定で有効**（1.31.0 で確認）。このリポジトリでは初期化の前に切っている。製品では、テレメトリ無しで自前ビルドするかを販売前に決める（`docs/phase0/ライセンス一覧.md` の 6）。
 
 ## 次の段階
 
-解析の残り（NMFD、打点の合わせ直し、切り出し、キット）を C++ に移し、裏のスレッドでプラグイン本体から呼ぶ（`docs/plan/Phase1作業順.md` の段階 2）。対数メルと CRNN の推論は移した（上の `Source/Analysis`）。
+解析は、採譜（対数メルと CRNN の推論）も、その後の段（パート分け、打点の合わせ直し、切り出し、キット、強さ）も C++ に移した（上の `Source/Analysis`。どちらも確認用のプログラムで Python と突き合わせてある）。次は、これをプラグイン本体から裏のスレッドで呼ぶ: ステムを落とす → 採譜 → 解析 → `KitModel` に渡して鳴らす。進み具合の表示と、途中で止める操作を付ける（`docs/plan/Phase1作業順.md` の段階 2）。

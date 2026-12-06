@@ -1,4 +1,4 @@
-// 長さが 2 のべきの複素 FFT（倍精度）と、任意の長さの実数 FFT（Bluestein）。JUCE に依らない。
+// 長さが 2 のべきの複素 FFT（倍精度）と、任意の長さの実数 FFT。JUCE に依らない。
 #pragma once
 
 #include <complex>
@@ -29,6 +29,7 @@ namespace drum::analysis
         std::vector<double> cosTable, sinTable;
     };
 
-    /** `numpy.fft.rfft (x)`（任意の長さ。返り値は n/2 + 1 個）。2 のべきでない長さは Bluestein の方法で計算する。 */
+    /** `numpy.fft.rfft (x)`（任意の長さ。返り値は n/2 + 1 個）。2 のべきでない長さは混合基数の DFT（素因数ごとに分ける）で、
+        大きい素因数を持つ長さだけ Bluestein の方法で計算する。 */
     std::vector<std::complex<double>> realFft (const std::vector<double>& x);
 }

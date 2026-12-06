@@ -587,6 +587,10 @@ def build_kit_by_features(segments: list[Segment], sr: int, n_per_class: int | d
 
 
 TAIL_CUT_DB = -35.0  # 区間の終わりの大きさがピークからこれより大きければ、余韻の途中で切れている（次の同じ種類の打が近かった）
+# 代表音を選ぶとき、区分の中央からの距離の差がこの比より小さければ「同じ」とみなし、先の方（音量の小さい方）を選ぶ。
+# 2 個の区分では、中央（中央値）が 2 つの真ん中になるので、どちらの音も中央から同じ距離になる。これが無いと、丸めの誤差
+# （計算機や、Python と C++ の違い）で選ぶ音が変わる
+KIT_TIE_TOLERANCE = 1e-6
 
 
 def tail_level_db(a: np.ndarray, sr: int) -> float:
@@ -613,7 +617,7 @@ def build_kit_by_level(segments: list[Segment], sr: int, n_per_class: int | dict
     それが音量の近い普通の打に当たる。ここでは:
 
     - 区分は、音量の順に同じ数ずつ（打の多い音量帯に音を多く割く）。
-    - 各区分で、音色（減衰・明るさ・帯域の配分）がその区分の中央に最も近い音を選ぶ。
+    - 各区分で、音色（減衰・明るさ・帯域の配分）がその区分の中央に最も近い音を選ぶ（同じ距離なら、音量の小さい方。`KIT_TIE_TOLERANCE`）。
     - 余韻の途中で切れていない音（`tail_level_db` < `TAIL_CUT_DB`）が区分にあれば、その中から選ぶ。
     - 分離の確からしさの低い打は、先に候補から外す（`confident_segments`）。
 
@@ -638,7 +642,8 @@ def build_kit_by_level(segments: list[Segment], sr: int, n_per_class: int | dict
             for group in np.array_split(np.argsort(feats[:, 0], kind="stable"), n_cls):
                 cand = group[whole[group]] if np.any(whole[group]) else group
                 center = np.median(z[group], axis=0)
-                chosen.append(int(cand[int(np.argmin(((z[cand] - center) ** 2).sum(axis=1)))]))
+                d = ((z[cand] - center) ** 2).sum(axis=1)
+                chosen.append(int(cand[int(np.flatnonzero(d <= d.min() * (1.0 + KIT_TIE_TOLERANCE) + 1e-12)[0])]))
         else:  # n_cls <= 0 か、打が少なければ全部
             chosen = list(range(len(segs)))
         layer = Layer(1, 127)

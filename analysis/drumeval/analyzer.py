@@ -44,6 +44,7 @@ class Analysis:
     model: str = ""
     n_dropped: int = 0  # そのパートに音が無くて除いた打の数
     confidence: list[float | None] = field(default_factory=list)  # 各打の分離の確からしさ（0〜1）。`hits` と同じ順
+    sep_stats: dict = field(default_factory=dict)  # 分離の確からしさの材料（`nmfd.separate` の `stats`。フレームごとの値）
 
 
 def analyze(x: np.ndarray, sr: int, model: str | Path | None = None, hits: list[Hit] | None = None, threshold: float | None = None,
@@ -91,7 +92,7 @@ def analyze(x: np.ndarray, sr: int, model: str | Path | None = None, hits: list[
     hits = [Hit(h.time, h.cls, velocity_for_level(lv, kit.level_range[h.cls]) if lv is not None and h.cls in kit.level_range else 100)
             for h, lv in zip(hits, levels)]
     timings["切り出しとキット"] = time.perf_counter() - t0
-    return Analysis(sr, x.size / sr, hits, levels, kit, sep, timings, str(model) if model else "", n_dropped, confidence)
+    return Analysis(sr, x.size / sr, hits, levels, kit, sep, timings, str(model) if model else "", n_dropped, confidence, stats)
 
 
 def save_analysis(a: Analysis, out_dir: str | Path, offset_sec: float = 0.0) -> dict:

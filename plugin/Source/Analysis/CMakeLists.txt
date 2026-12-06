@@ -29,6 +29,12 @@ add_library(drum_analysis STATIC
     Parallel.h
     Nmfd.cpp
     Nmfd.h
+    Extract.cpp
+    Extract.h
+    Analyzer.cpp
+    Analyzer.h
+    KitFile.cpp
+    KitFile.h
 )
 target_include_directories(drum_analysis PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(drum_analysis PUBLIC cxx_std_17)

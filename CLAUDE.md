@@ -48,7 +48,7 @@
 - 解析は Python（PyTorch、librosa など）で試作し、精度を確かめてから C++／ONNX に移す。音源側は最初から JUCE で書く。
 - pluginval で VST3 を自動検査、GitHub Actions で Windows と macOS のビルド、解析の精度は固定の評価用ステム集で毎回測る（回帰テスト）。回帰テストは CI の analysis-regression（StemGMD 12 曲と E-GMD 14 本。基準は `analysis/regression_baseline.json`、比べるのは `analysis/check_regression.py`）。解析を直して数字が良くなったら、`--update` で基準を更新してコミットする。
 - Takahiro の評価用ステム（区分 A、CD 曲）はクラウドに無い。パート分け・切り出し・再現を変えるときは、先にクラウドで E-GMD と StemGMD の標本（下の表）で前後を測り、それから Takahiro に区分 A での実行と聞き比べを頼む。
-- **プラグインで鳴る音は、MIDI（時刻・種類・強さ）だけでキットを鳴らした音。** 物差しは `run_eval.py` の「MIDI だけで鳴らす」（`rerender_midi.wav`。キットは `extract.build_kit_by_level`）。方式 C（`rerender_parts.wav`）は MIDI に無い情報を使う（打ごとの音色と、位置の合わせ直し。距離は代表音の選びの乱数で、12 曲平均が ±0.03 揺れる）。キックやスネアだけの違いは、混ざった音の距離ではなく表の「種類ごとの距離」で見る。鳴らし方の決まり（キットと MIDI の約束）は `analysis/README.md`。Python の `render_midi` と C++ の `SampleEngine` は 1 サンプル単位で一致させてあり（CI の engine-parity）、変えるときは両方を変える。採譜の入口（間引き・対数メル・打点を拾う）も Python（`drumeval/features.py`、`infer.py`）と C++（`plugin/Source/Analysis/`）で一致させてある（CI の transcribe-parity）。
+- **プラグインで鳴る音は、MIDI（時刻・種類・強さ）だけでキットを鳴らした音。** 物差しは `run_eval.py` の「MIDI だけで鳴らす」（`rerender_midi.wav`。キットは `extract.build_kit_by_level`）。方式 C（`rerender_parts.wav`）は MIDI に無い情報を使う（打ごとの音色と、位置の合わせ直し。距離は代表音の選びの乱数で、12 曲平均が ±0.03 揺れる）。キックやスネアだけの違いは、混ざった音の距離ではなく表の「種類ごとの距離」で見る。鳴らし方の決まり（キットと MIDI の約束）は `analysis/README.md`。Python の `render_midi` と C++ の `SampleEngine` は 1 サンプル単位で一致させてあり（CI の engine-parity）、変えるときは両方を変える。採譜の入口（間引き・対数メル・打点を拾う）も Python（`drumeval/features.py`、`infer.py`）と C++（`plugin/Source/Analysis/`）で一致させてある（CI の transcribe-parity）。採譜の後の段（パート分け、打点の合わせ直し、切り出し、キット、強さ）も Python（`drumeval/analyzer.py` の `analyze`）と C++（`plugin/Source/Analysis/` の `analyze`）で一致させてある（CI の analyze-parity。打の数・種類・強さとキットの音の選びは同じ、時刻と波形の差は丸めの分だけ）。変えるときは両方を変える。
 - **E-GMD の配布物は、正解の MIDI と音がファイルごとにずれているものがある**（test 分割の全部 5,271 本で、31% が 10 ms 以上、9% が 50 ms 以上）。学習と採点の前に `analysis/egmd_offsets.py` で測って直す（`label_offsets.csv`、評価用フォルダは `label_offset.txt`）。v5 までのモデルは直さないラベルで学習した。v5 の M0-1（E-GMD test の 60 本）は、直さない正解で 0.773、直した正解で 0.819（2026-11-17）。これは曲ごとの平均（その種類の打が無い曲を 0 か 1 と数える）で、打をまとめて数えると 0.898（2026-12-06）。`eval_egmd.py` は両方を出す。打をまとめた値を主に見る。これより前の記録の E-GMD の数字は、直さない正解のもの。`train_transcriber.py` は、使うトラックにずれを測っていないものがあると学習を始めない。
 
 ### 機能の網羅（計画書4章）
@@ -122,7 +122,8 @@
 | 解析の回帰テスト（基準と比べる） | `analysis/check_regression.py`、`analysis/regression_baseline.json`（CI: `analysis-regression.yml`） |
 | Python と C++ のエンジンの一致の検査 | `analysis/engine_parity.py`（CI: `build.yml` の Linux、`engine-parity.yml`） |
 | Python と C++ の採譜の一致の検査 | `analysis/transcribe_parity.py`、`plugin/Tools/TranscribeTest.cpp`（CI: `transcribe-parity.yml`、Windows と Linux） |
-| JUCE のプラグイン（kit.json を読んで MIDI で鳴らす。解析の入口の C++ 版は `plugin/Source/Analysis/`） | `plugin/`（`plugin/README.md`） |
+| Python と C++ の解析（パート分け〜キット）の一致の検査 | `analysis/analyze_parity.py`、`plugin/Tools/AnalyzeTest.cpp`（CI: `analyze-parity.yml`、Windows と Linux） |
+| JUCE のプラグイン（kit.json を読んで MIDI で鳴らす。解析の C++ 版は `plugin/Source/Analysis/`。プラグイン本体からはまだ呼んでいない） | `plugin/`（`plugin/README.md`） |
 | 市販ドラム音源の機能比較（25製品×32機能、出典48件、ジャンル別キット） | `docs/research/ドラム音源_機能比較.xlsx` |
 | 物理モデリング系プラグイン46件＋D3 先行事例の比較 | `docs/research/ドラム音源プラグイン比較.xlsx`（生成スクリプトは無い。元データは D1_products.md の表A〜C） |
 | 機能比較 Excel の生成スクリプト（データはスクリプト内） | `scripts/build_feature_matrix.py`（`pip install openpyxl` の後 `python scripts/build_feature_matrix.py`） |

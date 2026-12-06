@@ -1,4 +1,6 @@
-# プラグイン側の解析（C++: パート分け）が、Python の参照実装と同じ結果を出すかを確かめる。
+# プラグイン側の解析（C++: パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）が、Python の参照実装
+# （analysis/drumeval/analyzer.py の analyze）と同じ結果を出すかを確かめる（打の数・種類・強さとキットの音の選びは同じ、
+# 時刻と波形の差は丸めの分だけ、キットの 24 bit の WAV は同じ値）。
 # Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認。
 # 解析の C++ 版は JUCE にも ONNX Runtime にも依らないので、plugin/Source/Analysis だけをビルドする（1〜2 分）。
 name: analyze-parity
@@ -15,6 +17,8 @@ on:
       - "analysis/drumeval/analyzer.py"
       - "analysis/drumeval/labels.py"
       - "analysis/drumeval/synth.py"
+      - "analysis/stft_distance.py"
+      - "analysis/requirements.txt"
       - "analysis/analyze_parity.py"
       - ".github/workflows/analyze-parity.yml"
   pull_request:
@@ -27,6 +31,8 @@ on:
       - "analysis/drumeval/analyzer.py"
       - "analysis/drumeval/labels.py"
       - "analysis/drumeval/synth.py"
+      - "analysis/stft_distance.py"
+      - "analysis/requirements.txt"
       - "analysis/analyze_parity.py"
       - ".github/workflows/analyze-parity.yml"
   workflow_dispatch:
