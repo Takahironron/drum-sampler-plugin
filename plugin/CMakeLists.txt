@@ -1,4 +1,5 @@
-# Phase 1 の最小版: Python が作った kit.json を読んで MIDI で鳴らす（VST3 と Standalone）。Phase 0 では空のプラグインだった。
+# Phase 1: ドラムのステムを解析してキットを作り（Source/Analysis/、Source/StemAnalysis）、MIDI で鳴らす（VST3 と Standalone）。
+# Python が作った kit.json も読める。
 #
 # 使い方（Windows、Visual Studio 2022）:
 #   cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
@@ -33,6 +34,23 @@ else()
     FetchContent_MakeAvailable(JUCE)
 endif()
 
+# ソースの日本語の文字列（UTF-8）を、MSVC にそのまま読ませる（付けないと、Windows の文字コード（日本語なら CP932）として読まれる）
+function(drum_use_utf8 target)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /utf-8)
+    endif()
+endfunction()
+
+# ONNX Runtime（MIT。採譜の推論に使う）。NuGet の公式パッケージを取ってくる（cmake/OnnxRuntime.cmake）。リンクはせず、
+# 共有ライブラリを実行ファイルやプラグインの本体の隣に写して、実行時に読み込む。
+# 手元のものを使うなら -DONNXRUNTIME_ROOT=<include と lib のあるフォルダ>。
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/OnnxRuntime.cmake")
+
+# 解析の C++ 版（JUCE に依らない）: drum_analysis（パート分け → 打点の合わせ直し → 切り出し → キット → 強さ、書き出し）、
+# drum_transcriber（採譜）、確認用のプログラム AnalyzeTest。
+# drum_analysis と AnalyzeTest は、このフォルダだけでもビルドできる（Source/Analysis/CMakeLists.txt の頭の説明）
+add_subdirectory(Source/Analysis)
+
 juce_add_plugin(DrumSamplerPlugin
     PRODUCT_NAME                "DrumSamplerPlugin"
     COMPANY_NAME                "Takahironron"
@@ -60,7 +78,11 @@ target_sources(DrumSamplerPlugin PRIVATE
     Source/KitModel.h
     Source/SampleEngine.cpp
     Source/SampleEngine.h
+    Source/StemAnalysis.cpp
+    Source/StemAnalysis.h
+    Source/Text.h
 )
+drum_use_utf8(DrumSamplerPlugin)
 
 target_compile_definitions(DrumSamplerPlugin PUBLIC
     JUCE_WEB_BROWSER=0
@@ -70,21 +92,16 @@ target_compile_definitions(DrumSamplerPlugin PUBLIC
 
 target_link_libraries(DrumSamplerPlugin PRIVATE
     juce::juce_audio_utils
+    drum_analysis
+    drum_transcriber
   PUBLIC
     juce::juce_recommended_config_flags
     juce::juce_recommended_lto_flags
     juce::juce_recommended_warning_flags
 )
-
-# ONNX Runtime（MIT。採譜の推論に使う）。NuGet の公式パッケージを取ってくる（cmake/OnnxRuntime.cmake）。リンクはせず、
-# 共有ライブラリを実行ファイルやプラグインの本体の隣に写して、実行時に読み込む。
-# 手元のものを使うなら -DONNXRUNTIME_ROOT=<include と lib のあるフォルダ>。
-include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/OnnxRuntime.cmake")
-
-# 解析の C++ 版（JUCE に依らない）: drum_analysis（パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）、
-# drum_transcriber（採譜）、確認用のプログラム AnalyzeTest。
-# drum_analysis と AnalyzeTest は、このフォルダだけでもビルドできる（Source/Analysis/CMakeLists.txt の頭の説明）
-add_subdirectory(Source/Analysis)
+# ONNX Runtime の共有ライブラリを、プラグインの本体の隣（VST3 は .vst3 のフォルダの中の、本体と同じフォルダ）に写す
+drum_copy_onnxruntime(DrumSamplerPlugin_VST3)
+drum_copy_onnxruntime(DrumSamplerPlugin_Standalone)
 
 # DAW 無しでエンジンを通す確認用のコンソールプログラム（kit.json → WAV）
 juce_add_console_app(KitRenderTest PRODUCT_NAME "KitRenderTest")
@@ -96,12 +113,24 @@ target_sources(KitRenderTest PRIVATE
 )
 target_compile_definitions(KitRenderTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0)
 target_link_libraries(KitRenderTest PRIVATE juce::juce_audio_utils PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+drum_use_utf8(KitRenderTest)
 
 # 採譜（ONNX Runtime）を通す確認用のコンソールプログラム（WAV → 対数メル → 推論 → 打点）。Python の参照実装と突き合わせる
 # （analysis/transcribe_parity.py）。
 #   cmake --build build --target TranscribeTest
 juce_add_console_app(TranscribeTest PRODUCT_NAME "TranscribeTest")
-target_sources(TranscribeTest PRIVATE Tools/TranscribeTest.cpp)
+target_sources(TranscribeTest PRIVATE Tools/TranscribeTest.cpp Source/StemAnalysis.cpp)
 target_compile_definitions(TranscribeTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0)
-target_link_libraries(TranscribeTest PRIVATE juce::juce_audio_utils drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+target_link_libraries(TranscribeTest PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+drum_use_utf8(TranscribeTest)
 drum_copy_onnxruntime(TranscribeTest)
+
+# 解析の全体（ステム 1 本 → キットと MIDI のフォルダ）を通すコンソールプログラム。プラグインの「ステムを解析」と同じ処理
+# （Source/StemAnalysis）。Python の参照実装と突き合わせる（analysis/pipeline_parity.py）。所要時間を測るのにも使う。
+#   cmake --build build --target AnalyzeStem
+juce_add_console_app(AnalyzeStem PRODUCT_NAME "AnalyzeStem")
+target_sources(AnalyzeStem PRIVATE Tools/AnalyzeStem.cpp Source/StemAnalysis.cpp)
+target_compile_definitions(AnalyzeStem PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0)
+target_link_libraries(AnalyzeStem PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+drum_use_utf8(AnalyzeStem)
+drum_copy_onnxruntime(AnalyzeStem)

@@ -187,17 +187,19 @@ def _compare_hits(ref, cpp_dir: Path, info: dict, meta: dict) -> tuple[list[str]
     return problems, f"打 {len(got['times'])}（除いた打 {info.get('dropped')}）: 時刻の差の最大 {d_time:.2e} 秒、ピーク・確からしさの差の最大 {d_value:.2e}、強さは同じ"
 
 
-def _compare_kit(work: Path, name: str, ref, cpp_dir: Path, info: dict, meta: dict) -> tuple[list[str], str]:
+def compare_kit_folders(py_dir: Path, cpp_kit_dir: Path) -> tuple[list[str], str]:
+    """書き出したキット（`kit.json` と 24 bit の WAV）を、フォルダどうしで比べる。返り値は (食い違いの一覧, 1 行の要約)。"""
     import soundfile as sf
 
     problems: list[str] = []
-    py_dir, cpp_kit_dir = work / f"python_kit_{name}", cpp_dir / "kit"
+    if not (cpp_kit_dir / "kit.json").exists():
+        return [f"kit.json が無い（{cpp_kit_dir}）"], ""
     want = json.loads((py_dir / "kit.json").read_text(encoding="utf-8"))
     got = json.loads((cpp_kit_dir / "kit.json").read_text(encoding="utf-8"))
     if got.get("sr") != want["sr"] or got.get("lead_sec") != want["lead_sec"]:
         problems.append("kit.json の sr か lead_sec が違う")
-    if list(got["parts"]) != list(want["parts"]) or info.get("kit_lengths") != meta["kit_lengths"]:
-        return problems + [f"キットの種類か、音の数・長さが違う（C++ {info.get('kit_lengths')}、Python {meta['kit_lengths']}）"], ""
+    if list(got["parts"]) != list(want["parts"]):
+        return problems + [f"キットの種類が違う（C++ {list(got['parts'])}、Python {list(want['parts'])}）"], ""
     d_time = d_value = 0.0
     n_samples = n_wav = n_wav_diff = 0
     for cls, layers in want["parts"].items():
@@ -205,7 +207,7 @@ def _compare_kit(work: Path, name: str, ref, cpp_dir: Path, info: dict, meta: di
             return problems + [f"{cls}: 層の数が違う"], ""
         for a, b in zip(got["parts"][cls], layers):
             if a["files"] != b["files"] or (a["vel_lo"], a["vel_hi"]) != (b["vel_lo"], b["vel_hi"]):
-                return problems + [f"{cls}: ファイルの並びか強さの範囲が違う"], ""
+                return problems + [f"{cls}: 音の数（C++ {len(a['files'])}、Python {len(b['files'])}）か、ファイルの並び・強さの範囲が違う"], ""
             d_time = max(d_time, _max_diff(a["source_times"], b["source_times"]))
             d_value = max(d_value, _max_diff(a["peaks_db"], b["peaks_db"]), _max_diff(a["features"], b["features"]),
                           _max_diff(a["confidence"], b["confidence"]))
@@ -223,20 +225,28 @@ def _compare_kit(work: Path, name: str, ref, cpp_dir: Path, info: dict, meta: di
         problems.append(f"キットの音の元の時刻の差 {d_time:.2e} 秒 > {TIME_TOLERANCE:g}（違う音を選んでいる）")
     if not d_value <= VALUE_TOLERANCE:
         problems.append(f"キットのピーク・特徴・強さの範囲の差 {d_value:.2e} > {VALUE_TOLERANCE:g}")
-    raw = np.fromfile(cpp_dir / "kit_samples.f64", dtype=np.float64)
-    d_wave = float(np.max(np.abs(raw - ref["kit_samples"]), initial=0.0)) if raw.size == ref["kit_samples"].size else float("inf")
-    if not d_wave <= WAVE_TOLERANCE:
-        problems.append(f"キットの波形の差 {d_wave:.2e} > {WAVE_TOLERANCE:g}")
     if n_wav_diff > max(n_wav // 100000, 2):  # 丸めの境目をまたぐのは、あっても数個
         problems.append(f"24 bit の WAV で値の違うサンプルが {n_wav_diff} / {n_wav}")
-    return problems, (f"キットの音 {n_samples}: 波形の差の最大 {d_wave:.2e}、ピーク・特徴・強さの範囲の差の最大 {d_value:.2e}、"
+    return problems, (f"キットの音 {n_samples}: 元の時刻の差の最大 {d_time:.2e} 秒、ピーク・特徴・強さの範囲の差の最大 {d_value:.2e}、"
                       f"24 bit の WAV で値の違うサンプル {n_wav_diff} / {n_wav}")
 
 
-def _compare_files(work: Path, name: str, cpp_dir: Path) -> tuple[list[str], str]:
-    """`hits.mid`（バイト列が同じか）と `analysis.json`（所要時間のほかの値が同じか）。"""
+def _compare_kit(work: Path, name: str, ref, cpp_dir: Path, info: dict, meta: dict) -> tuple[list[str], str]:
+    if info.get("kit_lengths") != meta["kit_lengths"]:
+        return [f"キットの種類か、音の数・長さが違う（C++ {info.get('kit_lengths')}、Python {meta['kit_lengths']}）"], ""
+    problems, line = compare_kit_folders(work / f"python_kit_{name}", cpp_dir / "kit")
+    if not line:
+        return problems, ""
+    raw = np.fromfile(cpp_dir / "kit_samples.f64", dtype=np.float64)  # 丸める前の値
+    d_wave = float(np.max(np.abs(raw - ref["kit_samples"]), initial=0.0)) if raw.size == ref["kit_samples"].size else float("inf")
+    if not d_wave <= WAVE_TOLERANCE:
+        problems.append(f"キットの波形の差 {d_wave:.2e} > {WAVE_TOLERANCE:g}")
+    return problems, f"{line}、丸める前の波形の差の最大 {d_wave:.2e}"
+
+
+def compare_result_files(py_dir: Path, cpp_kit_dir: Path) -> tuple[list[str], str]:
+    """`hits.mid`（バイト列が同じか）と `analysis.json`（所要時間のほかの値が同じか）を、フォルダどうしで比べる。"""
     problems: list[str] = []
-    py_dir, cpp_kit_dir = work / f"python_kit_{name}", cpp_dir / "kit"
     want_mid, got_mid = (py_dir / "hits.mid").read_bytes(), (cpp_kit_dir / "hits.mid").read_bytes() if (cpp_kit_dir / "hits.mid").exists() else b""
     if got_mid != want_mid:
         n_diff = sum(a != b for a, b in zip(got_mid, want_mid)) + abs(len(got_mid) - len(want_mid))
@@ -261,6 +271,10 @@ def _compare_files(work: Path, name: str, cpp_dir: Path) -> tuple[list[str], str
     if set(got.get("timings_sec", {})) != set(want["timings_sec"]):
         problems.append(f"analysis.json の timings_sec の項目が違う（C++ {sorted(got.get('timings_sec', {}))}）")
     return problems, f"hits.mid {len(want_mid)} バイト: {'同じ' if got_mid == want_mid else '違う'}、analysis.json: {'同じ' if not problems else '違う'}"
+
+
+def _compare_files(work: Path, name: str, cpp_dir: Path) -> tuple[list[str], str]:
+    return compare_result_files(work / f"python_kit_{name}", cpp_dir / "kit")
 
 
 def compare(work: Path, name: str) -> tuple[bool, str]:

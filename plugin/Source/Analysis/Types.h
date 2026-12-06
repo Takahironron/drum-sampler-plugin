@@ -14,6 +14,10 @@ namespace drum::analysis
     /** 名前 → 種類の番号。知らない名前は −1。 */
     int classIndex (const std::string& name) noexcept;
 
+    /** 細かい種類の名前（"hihat_open"、"ride" など）も、粗い種類の番号に直す。知らない名前は −1。
+        Python の `labels.to_coarse`（`FINE_TO_COARSE`）と同じ対応。採譜モデルの出力の列の名前に使う。 */
+    int coarseClassIndex (const std::string& name) noexcept;
+
     /** 1 打。`velocity` は 1〜127（無ければ負の数）。 */
     struct Hit
     {

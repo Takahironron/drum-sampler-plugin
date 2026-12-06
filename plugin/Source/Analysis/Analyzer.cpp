@@ -7,8 +7,6 @@ namespace drum::analysis
 {
     namespace
     {
-        constexpr double separationShare = 0.95; // 進み具合のうち、パート分けの分（所要時間のほとんどを占める）
-
         double secondsSince (std::chrono::steady_clock::time_point start)
         {
             return std::chrono::duration<double> (std::chrono::steady_clock::now() - start).count();
@@ -42,7 +40,7 @@ namespace drum::analysis
         auto start = std::chrono::steady_clock::now();
         const auto partClasses = partsForHits (hits);
         out.separation = separate (x, sampleRate, hits, NmfdConfig::forSampleRate (sampleRate), partClasses, options.numThreads,
-                                   progress ? Progress ([&progress] (double p) { return progress (separationShare * p); }) : Progress());
+                                   progress ? Progress ([&progress] (double p) { return progress (separationProgressShare * p); }) : Progress());
         out.separationSeconds = secondsSince (start);
         if (out.separation.cancelled)
         {
@@ -54,7 +52,7 @@ namespace drum::analysis
             parts.push_back ({ out.separation.parts[k], &out.separation.audio[k] });
         const auto stillWanted = [&] (double share)
         {
-            if (! progress || progress (separationShare + (1.0 - separationShare) * share))
+            if (! progress || progress (separationProgressShare + (1.0 - separationProgressShare) * share))
                 return true;
             out = Analysis();
             out.sampleRate = sampleRate;

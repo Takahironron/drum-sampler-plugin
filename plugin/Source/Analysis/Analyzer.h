@@ -43,6 +43,9 @@ namespace drum::analysis
         bool cancelled = false; // `progress` が false を返して途中で止めた（結果は空）
     };
 
+    /** `analyze` の進み具合（0〜1）のうち、パート分けの分（所要時間のほとんどを占める）。これより先は、合わせ直し〜キット。 */
+    constexpr double separationProgressShare = 0.95;
+
     /** ドラムのステム（モノラル）を解析する。`hits` は採譜の打点（時刻と種類。強さは使わない）。
         `progress` には進み具合（0〜1）が渡り、false を返すと途中で止める。 */
     Analysis analyze (const std::vector<double>& x, int sampleRate, const std::vector<Hit>& hits, const AnalysisOptions& options = {},

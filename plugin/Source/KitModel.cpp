@@ -1,6 +1,7 @@
 #include "KitModel.h"
 
 #include "BuiltInSounds.h"
+#include "Text.h"
 
 #include <algorithm>
 #include <cmath>
@@ -64,14 +65,14 @@ namespace kit
         const auto parsed = juce::JSON::parse (kitJson);
         if (! parsed.isObject())
         {
-            error = "kit.json を読めない: " + kitJson.getFullPathName();
+            error = drum::utf8 ("kit.json を読めない: ") + kitJson.getFullPathName();
             return false;
         }
         const auto* obj = parsed.getDynamicObject();
         const auto partsVar = obj->getProperty ("parts");
         if (! partsVar.isObject())
         {
-            error = "kit.json に parts が無い";
+            error = drum::utf8 ("kit.json に parts が無い");
             return false;
         }
 
@@ -103,7 +104,7 @@ namespace kit
                     std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
                     if (reader == nullptr)
                     {
-                        error = "WAV を読めない: " + file.getFullPathName();
+                        error = drum::utf8 ("WAV を読めない: ") + file.getFullPathName();
                         return false;
                     }
                     Sample s;
@@ -138,7 +139,7 @@ namespace kit
         }
         if (parts.empty())
         {
-            error = "kit.json に音が無い";
+            error = drum::utf8 ("kit.json に音が無い");
             return false;
         }
         parts_ = std::move (parts);

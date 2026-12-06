@@ -19,80 +19,16 @@
 
 #include "../Source/Analysis/OnnxRuntimeLoader.h"
 #include "../Source/Analysis/Transcriber.h"
+#include "../Source/StemAnalysis.h"
+#include "Console.h"
 
 #include <iostream>
 
 namespace
 {
     using namespace drum::analysis;
-
-    bool readModelInfo (const juce::File& jsonFile, ModelInfo& info, juce::String& error)
-    {
-        const auto root = juce::JSON::parse (jsonFile);
-        if (! root.isObject())
-        {
-            error = "モデルの json を読めない: " + jsonFile.getFullPathName();
-            return false;
-        }
-        const auto features = root["features"];
-        if (features.isObject())
-        {
-            info.features.sampleRate = static_cast<int> (features.getProperty ("sr", info.features.sampleRate));
-            info.features.fftSize = static_cast<int> (features.getProperty ("n_fft", info.features.fftSize));
-            info.features.hop = static_cast<int> (features.getProperty ("hop", info.features.hop));
-            info.features.numMels = static_cast<int> (features.getProperty ("n_mels", info.features.numMels));
-            info.features.fMin = static_cast<double> (features.getProperty ("f_min", info.features.fMin));
-            info.features.fMax = static_cast<double> (features.getProperty ("f_max", info.features.fMax));
-        }
-        if (const auto* classes = root["classes"].getArray())
-            for (const auto& c : *classes)
-                info.classes.push_back (c.toString().toStdString());
-        if (info.classes.empty())
-        {
-            error = "モデルの json に classes が無い";
-            return false;
-        }
-        // しきい値: "thresholds"（種類別）があればそれ、無ければ "threshold"（1 つ）、どちらも無ければ 0.5
-        const float common = static_cast<float> (static_cast<double> (root.getProperty ("threshold", 0.5)));
-        const auto perClass = root["thresholds"];
-        for (const auto& c : info.classes)
-        {
-            float t = common;
-            if (perClass.isObject() && perClass.hasProperty (juce::Identifier (c)))
-                t = static_cast<float> (static_cast<double> (perClass[juce::Identifier (c)]));
-            else if (perClass.isObject())
-                t = 0.5f; // Python の pick_hits と同じ: 辞書に無い種類は 0.5
-            info.thresholds.push_back (t);
-        }
-        return true;
-    }
-
-    bool readMono (const juce::File& wav, std::vector<double>& mono, int& sampleRate, juce::String& error)
-    {
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (wav));
-        if (reader == nullptr)
-        {
-            error = "音声ファイルを読めない: " + wav.getFullPathName();
-            return false;
-        }
-        const int numChannels = static_cast<int> (reader->numChannels);
-        const int numSamples = static_cast<int> (reader->lengthInSamples);
-        juce::AudioBuffer<float> buffer (numChannels, numSamples);
-        reader->read (&buffer, 0, numSamples, 0, true, true);
-        sampleRate = static_cast<int> (std::lround (reader->sampleRate));
-        mono.assign (static_cast<size_t> (numSamples), 0.0);
-        for (int ch = 0; ch < numChannels; ++ch)
-        {
-            const float* data = buffer.getReadPointer (ch);
-            for (int i = 0; i < numSamples; ++i)
-                mono[static_cast<size_t> (i)] += static_cast<double> (data[i]);
-        }
-        for (auto& v : mono) // チャンネルの平均（Python の load_mono と同じ）
-            v /= numChannels;
-        return true;
-    }
+    using drum::readModelInfo; // モデルの json と音声ファイルの読み込みは、プラグインと同じ関数（Source/StemAnalysis）
+    using drum::readMono;
 
     bool writeFloats (const juce::File& file, const std::vector<float>& data)
     {
@@ -109,6 +45,7 @@ namespace
 
 int main (int argc, char** argv)
 {
+    drum::tools::useUtf8Console();
     juce::StringArray args;
     for (int i = 1; i < argc; ++i)
         args.add (juce::String (juce::CharPointer_UTF8 (argv[i])));
@@ -130,25 +67,25 @@ int main (int argc, char** argv)
     ModelInfo info;
     if (! readModelInfo (modelFile.withFileExtension (".json"), info, error))
     {
-        std::cerr << error << std::endl;
+        std::cerr << error.toRawUTF8() << std::endl;
         return 1;
     }
     juce::MemoryBlock modelBytes;
     if (! modelFile.loadFileAsData (modelBytes))
     {
-        std::cerr << "モデルを読めない: " << modelFile.getFullPathName() << std::endl;
+        std::cerr << "モデルを読めない: " << modelFile.getFullPathName().toRawUTF8() << std::endl;
         return 1;
     }
     std::vector<double> mono;
     int sampleRate = 0;
     if (! readMono (wavFile, mono, sampleRate, error))
     {
-        std::cerr << error << std::endl;
+        std::cerr << error.toRawUTF8() << std::endl;
         return 1;
     }
     if (! outDir.createDirectory())
     {
-        std::cerr << "出力フォルダを作れない: " << outDir.getFullPathName() << std::endl;
+        std::cerr << "出力フォルダを作れない: " << outDir.getFullPathName().toRawUTF8() << std::endl;
         return 1;
     }
 
@@ -203,7 +140,7 @@ int main (int argc, char** argv)
 
         if (! writeFloats (outDir.getChildFile ("features.f32"), features.data) || ! writeFloats (outDir.getChildFile ("probs.f32"), probabilities))
         {
-            std::cerr << "書き出せない: " << outDir.getFullPathName() << std::endl;
+            std::cerr << "書き出せない: " << outDir.getFullPathName().toRawUTF8() << std::endl;
             return 1;
         }
         juce::String csv = "time_sec,class,probability\n";

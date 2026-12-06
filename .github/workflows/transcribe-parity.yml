@@ -1,4 +1,6 @@
-# プラグイン側の採譜（C++: 間引き → 対数メル → ONNX Runtime → 打点を拾う）が、Python の参照実装と同じ結果を出すかを確かめる。
+# プラグイン側の採譜（C++: 間引き → 対数メル → ONNX Runtime → 打点を拾う）と、解析の全体（音声ファイルを読む → 採譜 →
+# パート分け → 切り出し → キット → 結果のフォルダ。プラグインの「ステムを解析」と同じ処理）が、Python の参照実装と同じ結果を
+# 出すかを確かめる。
 # Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認。
 name: transcribe-parity
 
@@ -7,25 +9,37 @@ on:
     branches: ["main", "claude/**"]
     paths:
       - "plugin/Source/Analysis/**"
+      - "plugin/Source/StemAnalysis.*"
+      - "plugin/Source/Text.h"
       - "plugin/Tools/TranscribeTest.cpp"
+      - "plugin/Tools/AnalyzeStem.cpp"
+      - "plugin/Tools/Console.h"
       - "plugin/CMakeLists.txt"
       - "plugin/cmake/**"
-      - "analysis/drumeval/features.py"
-      - "analysis/drumeval/infer.py"
-      - "analysis/drumeval/synth.py"
+      - "analysis/drumeval/**"
+      - "analysis/stft_distance.py"
+      - "analysis/requirements.txt"
       - "analysis/transcribe_parity.py"
+      - "analysis/analyze_parity.py"
+      - "analysis/pipeline_parity.py"
       - "analysis/models/**"
       - ".github/workflows/transcribe-parity.yml"
   pull_request:
     paths:
       - "plugin/Source/Analysis/**"
+      - "plugin/Source/StemAnalysis.*"
+      - "plugin/Source/Text.h"
       - "plugin/Tools/TranscribeTest.cpp"
+      - "plugin/Tools/AnalyzeStem.cpp"
+      - "plugin/Tools/Console.h"
       - "plugin/CMakeLists.txt"
       - "plugin/cmake/**"
-      - "analysis/drumeval/features.py"
-      - "analysis/drumeval/infer.py"
-      - "analysis/drumeval/synth.py"
+      - "analysis/drumeval/**"
+      - "analysis/stft_distance.py"
+      - "analysis/requirements.txt"
       - "analysis/transcribe_parity.py"
+      - "analysis/analyze_parity.py"
+      - "analysis/pipeline_parity.py"
       - "analysis/models/**"
       - ".github/workflows/transcribe-parity.yml"
   workflow_dispatch:
@@ -59,8 +73,8 @@ jobs:
       - name: Configure
         run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build TranscribeTest
-        run: cmake --build build --target TranscribeTest
+      - name: Build TranscribeTest and AnalyzeStem
+        run: cmake --build build --target TranscribeTest AnalyzeStem
 
       - uses: actions/setup-python@v5
         with:
@@ -79,6 +93,11 @@ jobs:
           echo "先に読み込むライブラリ: $other"
           python analysis/transcribe_parity.py run build/transcribe_parity_preload --seconds 10 \
             --tool build/TranscribeTest_artefacts/Release/TranscribeTest --preload-library "$other"
+
+      # 解析の全体（プラグインの「ステムを解析」と同じ処理）: 16／24 bit の整数の WAV、ステレオ、日本語の入ったパスを通して、
+      # Python の analyze → save_analysis と同じフォルダ（kit.json と WAV、hits.mid、analysis.json）ができるか
+      - name: Pipeline parity (stem → kit folder)
+        run: python analysis/pipeline_parity.py run build/pipeline_parity --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem
 
   windows:
     name: Windows（C++ の採譜 vs Python）
@@ -100,8 +119,8 @@ jobs:
       - name: Configure
         run: cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
 
-      - name: Build TranscribeTest
-        run: cmake --build build --config Release --target TranscribeTest
+      - name: Build TranscribeTest and AnalyzeStem
+        run: cmake --build build --config Release --target TranscribeTest AnalyzeStem
 
       - uses: actions/setup-python@v5
         with:
@@ -126,4 +145,12 @@ jobs:
           }
           Write-Host "先に読み込むライブラリ: $other"
           python analysis/transcribe_parity.py run build/transcribe_parity_preload --seconds 10 --tool build/TranscribeTest_artefacts/Release/TranscribeTest.exe --preload-library $other
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # 解析の全体（プラグインの「ステムを解析」と同じ処理）: 16／24 bit の整数の WAV、ステレオ、日本語の入ったパスを通して、
+      # Python の analyze → save_analysis と同じフォルダ（kit.json と WAV、hits.mid、analysis.json）ができるか
+      - name: Pipeline parity (stem → kit folder)
+        shell: pwsh
+        run: |
+          python analysis/pipeline_parity.py run build/pipeline_parity --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
