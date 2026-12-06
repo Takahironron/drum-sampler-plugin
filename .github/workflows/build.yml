@@ -3,7 +3,7 @@
 # Windows と Linux では、エンジンとミキサーを Python の参照実装と突き合わせ（engine_parity）、プロセッサーのパラメータ・個別出力・
 # 状態の保存を DAW 無しで確かめる（PluginMixTest）。Windows では、ミキサーの画面の操作も確かめて、画面を PNG に書く。
 # Linux では、メモリ検査（ASan と UBSan）を付けたビルドと、スレッドの検査（TSan）を付けたビルドでも、PluginMixTest と、
-# 裏の解析のテスト（PluginJobTest）を通す（sanitizers）。
+# 裏の解析のテスト（PluginJobTest）を通す（sanitizers）。メモリ検査の方は、VST3 の本体を pluginval（Linux 版）にも通す。
 name: build
 
 on:
@@ -298,6 +298,59 @@ jobs:
         run: |
           ./build/PluginJobTest_artefacts/Debug/PluginJobTest "build/job_stem/日本語のフォルダ/mono_44100.wav" \
             analysis/models/crnn_synth_v0.onnx build/plugin_job_test --check-settings
+
+      # ---- ここから下は、メモリ検査の回だけ ----
+      # メモリ検査を付けた VST3 の本体（DAW が読み込む形）を、pluginval（Linux 版。Windows の検査と同じ版）に通す。
+      # ふつうのビルドでは、解放した後のメモリを読んでも、落ちるかどうかが運になる（Windows の pluginval は、直す前のコードで、
+      # 14 回のうち 2 回しか落ちなかった）。この形なら、その場で必ず止まる: 直す前のコード（419a114）は、Windows で落ちた 2 回の種
+      # （0xfced9d、0x1fe51d6）のどちらでも、「Automation」の検査の中で heap-use-after-free で止まった（2026-12-06、クラウドの Linux）。
+      # pluginval は検査なしのプログラムなので、検査の実行時ライブラリを先に読み込ませる（LD_PRELOAD）。解放し忘れは調べない
+      # （pluginval の側の分が混ざる）。画面の検査も通すので、仮の画面（xvfb）の上で動かす
+      - name: Build the VST3 with the sanitizers
+        if: matrix.sanitize == 'ON'
+        run: cmake --build build --target DrumSamplerPlugin_VST3
+
+      - name: Download pluginval and install a virtual display
+        if: matrix.sanitize == 'ON'
+        run: |
+          sudo apt-get install -y xvfb
+          curl -sSL --fail -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/${{ env.PLUGINVAL_VERSION }}/pluginval_Linux.zip"
+          unzip -q pluginval.zip -d pluginval
+
+      # Windows の段と同じく、終了コードが 0 で、出力に「SUCCESS」の行があることの両方を確かめる。検査の報告が 1 つでもあれば不合格。
+      # 最初に、無いプラグインを検査させて、この確かめ方が失敗を拾えることを確かめる
+      - name: pluginval on the VST3 built with the sanitizers
+        if: matrix.sanitize == 'ON'
+        run: |
+          vst3=build/DrumSamplerPlugin_artefacts/Debug/VST3/DrumSamplerPlugin.vst3
+          libasan=$(readlink -f "$(c++ -print-file-name=libasan.so)")
+          echo "先に読み込む検査のライブラリ: $libasan"
+          mkdir -p pluginval-logs
+          run_pluginval() { # 名前 プラグイン 強さ [pluginval に足す引数…]
+            local name=$1 plugin=$2 level=$3; shift 3
+            local log=pluginval-logs/console_$name.txt code=0 success=0 reports
+            xvfb-run -a env LD_PRELOAD="$libasan" ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+              pluginval/pluginval --strictness-level "$level" --validate-in-process --timeout-ms 600000 --output-dir pluginval-logs "$@" \
+              --validate "$plugin" > "$log" 2>&1 || code=$?
+            cat "$log"
+            if grep -Eq '^[[:space:]]*SUCCESS[[:space:]]*$' "$log"; then success=1; fi
+            reports=$(grep -c -e 'ERROR: AddressSanitizer' -e 'runtime error:' "$log" || true)
+            echo "pluginval ($name): exit code $code, SUCCESS line: $success, sanitizer reports: $reports"
+            [ "$code" -eq 0 ] && [ "$success" -eq 1 ] && [ "$reports" -eq 0 ]
+          }
+          if run_pluginval negative_control build/no_such_plugin.vst3 5; then
+            echo "::error::pluginval の失敗を拾えていない（無いプラグインの検査が、成功の扱いになった）"
+            exit 1
+          fi
+          failed=""
+          run_pluginval seed_fced9d "$vst3" 5 --random-seed 0xfced9d || failed="$failed seed_fced9d"
+          run_pluginval seed_1fe51d6 "$vst3" 5 --random-seed 0x1fe51d6 || failed="$failed seed_1fe51d6"
+          run_pluginval random_seed "$vst3" 5 || failed="$failed random_seed"
+          run_pluginval strictness_10 "$vst3" 10 || failed="$failed strictness_10"
+          if [ -n "$failed" ]; then
+            echo "::error::pluginval（メモリ検査を付けた VST3）が通らなかった:$failed"
+            exit 1
+          fi
 
   macos:
     name: macOS (compile check)

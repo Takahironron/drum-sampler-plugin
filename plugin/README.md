@@ -107,12 +107,28 @@ build-tsan/PluginJobTest_artefacts/Debug/PluginJobTest <ステム.wav> analysis/
 
 **どちらにも共通**
 
-- CI の Linux で毎回通す（`build.yml` の「Linux (ASan + UBSan)」と「Linux (TSan)」。`PluginMixTest` と `PluginJobTest`）。
+- CI の Linux で毎回通す（`build.yml` の「Linux (ASan + UBSan)」と「Linux (TSan)」。`PluginMixTest` と `PluginJobTest`。メモリ検査の方は、VST3 の本体を pluginval にも通す。下）。
 - **エンジン、キットの受け渡し、ミキサー、裏の解析とのやり取りに手を入れたら、これを通す。** 2026-12-06 に、差し替えで解放した後のキットを鳴っている音が読む不具合を、メモリ検査で突き止めた（`docs/phase0/結果/2026-12-06_段階3_ミキサーと個別出力.md` の 7）。
 - `PluginMixTest` は、メモリの確保と解放を数える節（12 節）を飛ばす（検査の側が `malloc` を置き換えるので）。70 項目になる。処理の重さ（13 節）の目安は、25% ではなく 100%（検査を付けると、ふつうのビルドの 4〜13 倍の時間が掛かる）。
 - クラウドの 4 コアで、ビルドは 2 つのプログラムを合わせて 2〜4 分（GCC のメモリ検査がいちばん長い）。実行は、GCC のメモリ検査で `PluginMixTest` 8 秒、`PluginJobTest` 30 秒、スレッドの検査で 20 秒と 1 分。
 - GCC 13 と Clang 18 で確かめた（Clang は、検査の実行時ライブラリ `libclang-rt-18-dev` が要る）。MSVC では使えない（CMake が止める）。
-- VST3 の本体（DAW が読み込む形）には、検査を付けていない。確認用のプログラムは、本体と同じソース（`PluginProcessor` 以下）を取り込んでビルドしたもの。
+- Windows のビルド（MSVC）には、検査を付けていない。VST3 の本体に、スレッドの検査は付けていない。確認用のプログラムは、本体と同じソース（`PluginProcessor` 以下）を取り込んでビルドしたもの。
+
+**メモリ検査を付けた VST3 の本体を、pluginval に通す**（Linux）
+
+```
+cmake --build build-asan --target DrumSamplerPlugin_VST3
+xvfb-run -a env LD_PRELOAD=$(readlink -f "$(c++ -print-file-name=libasan.so)") \
+    ASAN_OPTIONS=halt_on_error=1:detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+    <pluginval> --strictness-level 5 --validate-in-process --random-seed 0xfced9d \
+    --validate build-asan/DrumSamplerPlugin_artefacts/Debug/VST3/DrumSamplerPlugin.vst3
+```
+
+DAW が読み込む形の本体を、本物の pluginval（Linux 版。https://github.com/Tracktion/pluginval/releases の `pluginval_Linux.zip`。CI は、Windows の検査と同じ版を使う）で検査する。
+
+- pluginval は検査なしのプログラムなので、検査の実行時ライブラリを先に読み込ませる（`LD_PRELOAD`）。解放し忘れは調べない（`detect_leaks=0`。pluginval の側の分が混ざる）。`xvfb-run` は、画面の検査のための仮の画面（`apt install xvfb`）。
+- **ふつうのビルドでは「たまに落ちる」だけの誤りが、この形では必ず止まる。** 2026-12-06 に直した不具合（解放した後のキットを読む）は、Windows の pluginval では 14 回のうち 2 回しか落ちなかった。直す前のコード（`419a114`）をこの形で通すと、落ちた 2 回の種（0xfced9d、0x1fe51d6）のどちらでも、「Automation」の検査の中で `heap-use-after-free` で止まる。直した後のコードは、強さ 5 と 10 のどちらも、報告なしで SUCCESS。
+- CI（「Linux (ASan + UBSan)」の最後の段）は、無いプラグインで失敗を拾えることを確かめた後、強さ 5 を 3 回（上の 2 つの種と、毎回違う種）と、強さ 10 を 1 回。終了コード 0、「SUCCESS」の行、検査の報告が 0 件、の 3 つを確かめる。
 
 ## ステムを解析して鳴らす（プラグインの中で）
 
@@ -241,7 +257,7 @@ build\KitRenderTest_artefacts\Release\KitRenderTest.exe data\stems\a07\kit\kit.j
 pluginval --strictness-level 5 --validate-in-process --validate build/DrumSamplerPlugin_artefacts/Release/VST3/DrumSamplerPlugin.vst3
 ```
 
-GitHub Actions（`.github/workflows/build.yml`）で、Windows は pluginval（強さ 5 を、乱数の種を変えて 5 回。強さ 10 を 1 回。どれも合格の条件）、Windows と Linux は Python の参照実装との一致（鳴らし方と、ミキサーの設定 3 通り。`engine_parity.py run`）と `PluginMixTest`（パラメータ、個別出力、状態の保存、キットの差し替え。Linux は、音を鳴らす処理の中でメモリの確保も解放もしないことも。Windows は、ミキサーの画面の操作と PNG も）、Linux は、メモリ検査（ASan と UBSan）を付けたビルドと、スレッドの検査（TSan）を付けたビルドでも `PluginMixTest` と `PluginJobTest`、macOS はコンパイルの確認。`transcribe-parity.yml` は、Windows と Linux で `TranscribeTest`・`AnalyzeStem`・`PluginJobTest` をビルドして、(1) 採譜を Python と比べ、(2) 別の ONNX Runtime を先に読み込んだ場面でも同じ結果になることを確かめ、(3) 解析の全体（ステム → 結果のフォルダ）を Python と比べ、(4) 3 分のステムの所要時間を測り（1 分を超えたら落とす）、(5) プロセッサーの裏の解析（キットの差し替え、中止、途中で閉じる）を通す。採譜の後の段（パート分け〜キット）の一致は `analyze-parity.yml`。参照実装の側（`analysis/drumeval/extract.py`、`mixer.py` など）だけを変えたときは `engine-parity.yml` が同じ一致の検査をする。Linux では画面のテストを除いた pluginval（`--skip-gui-tests`）が SUCCESS（2026-11-03、鳴らし方を変えた後の 2026-11-16 も。その回のこと。段階 3 の後は、Linux では通していない）。
+GitHub Actions（`.github/workflows/build.yml`）で、Windows は pluginval（強さ 5 を、乱数の種を変えて 5 回。強さ 10 を 1 回。どれも合格の条件）、Windows と Linux は Python の参照実装との一致（鳴らし方と、ミキサーの設定 3 通り。`engine_parity.py run`）と `PluginMixTest`（パラメータ、個別出力、状態の保存、キットの差し替え。Linux は、音を鳴らす処理の中でメモリの確保も解放もしないことも。Windows は、ミキサーの画面の操作と PNG も）、Linux は、メモリ検査（ASan と UBSan）を付けたビルドと、スレッドの検査（TSan）を付けたビルドでも `PluginMixTest` と `PluginJobTest`（メモリ検査の方は、VST3 の本体を pluginval にも通す）、macOS はコンパイルの確認。`transcribe-parity.yml` は、Windows と Linux で `TranscribeTest`・`AnalyzeStem`・`PluginJobTest` をビルドして、(1) 採譜を Python と比べ、(2) 別の ONNX Runtime を先に読み込んだ場面でも同じ結果になることを確かめ、(3) 解析の全体（ステム → 結果のフォルダ）を Python と比べ、(4) 3 分のステムの所要時間を測り（1 分を超えたら落とす）、(5) プロセッサーの裏の解析（キットの差し替え、中止、途中で閉じる）を通す。採譜の後の段（パート分け〜キット）の一致は `analyze-parity.yml`。参照実装の側（`analysis/drumeval/extract.py`、`mixer.py` など）だけを変えたときは `engine-parity.yml` が同じ一致の検査をする。Linux でも、直した後のコードを pluginval（v1.0.4。仮の画面 `xvfb-run -a` の上で、画面の検査も含む）に通して、強さ 5 の 5 回と強さ 10 の 3 回が、全部 SUCCESS（2026-12-06、クラウドの Linux。ふつうのビルドの VST3）。メモリ検査を付けた VST3 の本体は、CI の Linux で毎回 pluginval に通す（上の「検査を付けたビルド」）。
 
 **CI で pluginval を呼ぶときの注意**（2026-12-06）: `pluginval.exe` はウィンドウを持つアプリで、PowerShell は、そういうプログラムを `&` だけで呼ぶと、終わるのを待たず、終了コードも受け取らない。このため、2026-12-06 まで、CI の段は pluginval が途中で落ちても緑のままだった。キットのエンジンを入れてからの 14 回のうち 2 回、「Automation」の検査の途中で落ちていた（差し替えで解放した後のキットを、鳴っている音が読む。直した。`docs/phase0/結果/2026-12-06_段階3_ミキサーと個別出力.md` の 7）。いまの段は:
 

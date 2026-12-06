@@ -8,12 +8,13 @@ Phase 0（技術検証）は M0 判定「続ける」で終わり（[`docs/phase
 
 ```
 CLAUDE.md                     Claude Code が最初に読む説明（仕様・計画の要点・作業ルール）
-docs/plan/                    開発計画、Phase 0 の作業順
-docs/phase0/                  Phase 0 の記録（ライセンス一覧、評価用ステム一覧、M0 の判定）
+docs/plan/                    開発計画、Phase 0 と Phase 1 の作業順と進み具合
+docs/phase0/                  Phase 0 からの記録（ライセンス一覧、評価用ステム一覧、M0 の判定、評価の結果、手元での手順）
 docs/research/                既存製品の比較 Excel
-analysis/                     Python の試作と採点スクリプト（F 値、STFT 距離）
-plugin/                       JUCE の空のプラグイン（CMake、VST3／Standalone）
-.github/workflows/            Windows ビルドと pluginval、採点スクリプトのテスト
+analysis/                     Python の解析の参照実装、採点スクリプト（F 値、STFT 距離）、C++ との一致の検査
+plugin/                       JUCE のプラグイン（CMake、VST3／Standalone）。ステムを解析してキットを作り、MIDI で鳴らす。
+                              種類ごとのミキサー（EQ・コンプ）と個別出力
+.github/workflows/            ビルドと pluginval、Python と C++ の一致の検査、解析の回帰テスト、採点スクリプトのテスト
 scripts/build_feature_matrix.py  機能比較 Excel の生成スクリプト
 data/                         評価用ステム（コミットしない）
 ```
@@ -39,13 +40,12 @@ data/                         評価用ステム（コミットしない）
 3. 最初に次のように頼む。
 
    ```
-   CLAUDE.md と docs/plan の計画書を読んで、Phase 0 の最初の2週間の作業（9章）から始めて。
-   まず作業の順番を提案して。
+   CLAUDE.md と docs/plan/Phase1作業順.md を読んで、次にやる作業を提案して。
    ```
 
-## Phase 0 で必要になる道具（目安）
+## 必要になる道具（目安）
 
-- Python 3.10 以上（PyTorch、librosa、openpyxl など）
-- CMake と Visual Studio 2022（C++ のデスクトップ開発）、JUCE
+- Python 3.10 以上（`analysis/requirements.txt`。採譜モデルの学習には PyTorch。手順は `docs/phase0/手元での評価の手順.md`）
+- CMake と Visual Studio 2022（C++ のデスクトップ開発）。JUCE と ONNX Runtime は、CMake が取ってくる（`plugin/README.md`）
 - pluginval
 - 評価用のドラムのステム（リポジトリの外、または `data/` に置く。`data/` はコミットされません）
