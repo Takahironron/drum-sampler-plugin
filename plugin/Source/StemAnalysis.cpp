@@ -106,7 +106,7 @@ namespace drum
         }
 
         // 整数の形式は、左に詰めた 32 bit の整数で読んで 2^31 で割る（libsndfile と同じ値）。`read (AudioBuffer<float>*)` は単精度を
-        // 経由し、倍率も 1/(2^31 − 1) なので使わない
+        // 経由するので使わない（32 bit の整数の WAV で、下の桁が落ちる）
         mono.assign (static_cast<size_t> (numSamples), 0.0);
         constexpr int blockSize = 1 << 16;
         std::vector<int> block (static_cast<size_t> (numChannels) * blockSize);

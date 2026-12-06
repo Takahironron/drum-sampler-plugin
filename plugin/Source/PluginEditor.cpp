@@ -72,6 +72,8 @@ DrumSamplerAudioProcessorEditor::DrumSamplerAudioProcessorEditor (DrumSamplerAud
     addAndMakeVisible (messageLabel);
 
     progressBar.setPercentageDisplay (false);
+    // 進んだ分を、つまみと同じ系統の青で塗る（既定の色は、溝より暗くて、進んだ分に見えにくい）
+    progressBar.setColour (juce::ProgressBar::foregroundColourId, juce::Colour (0xff2e6f8e));
     addChildComponent (progressBar);
 
     kitInfo.setJustificationType (juce::Justification::topLeft);
