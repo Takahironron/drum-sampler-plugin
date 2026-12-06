@@ -36,8 +36,6 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from analyze_parity import compare_kit_folders, compare_result_files  # noqa: E402
@@ -135,6 +133,28 @@ def cmd_run(work: Path, model: Path, tool: Path, seed: int, stems_dir: Path | No
     return cmd_check(work)
 
 
+def cpu_name() -> str:
+    """この計算機の CPU の名前（所要時間を読むときの手掛かり。CI の計算機は、回によって CPU が違う）。取れなければ空。"""
+    import platform
+
+    try:
+        if sys.platform == "win32":
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                return str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+        if sys.platform == "darwin":
+            import subprocess
+
+            return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except Exception:  # 名前が取れなくても、計測は続ける
+        pass
+    return platform.processor()
+
+
 def cmd_time(work: Path, model: Path, tool: Path, seed: int, seconds: float, limit: float, threads: int) -> int:
     """長い合成のステムを C++ のプログラムで解析して、所要時間を出す。`limit` 秒（0 より大きいとき）を超えたら 1 を返す。"""
     import os
@@ -159,9 +179,10 @@ def cmd_time(work: Path, model: Path, tool: Path, seed: int, seconds: float, lim
         print(f"{tool.name} が失敗した（終了コード {r.returncode}）")
         return 1
     hits = json.loads((out_dir / "analysis.json").read_text(encoding="utf-8"))["hits"]
+    cpu = cpu_name()
     print(f"{x.shape[0] / sr:.0f} 秒のステム（{sr} Hz、打 {sum(hits.values())}: " + " ".join(f"{c} {n}" for c, n in hits.items())
           + f"）の解析: {elapsed:.1f} 秒（プログラムの起動から終了まで。この計算機のコアの数 {os.cpu_count()}"
-          + (f"、スレッド {threads}" if threads > 0 else "") + "）")
+          + (f"、CPU {cpu}" if cpu else "") + (f"、スレッド {threads}" if threads > 0 else "") + "）")
     if limit > 0 and elapsed > limit:
         print(f"上限の {limit:.0f} 秒を超えた")
         return 1
