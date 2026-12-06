@@ -1,0 +1,8 @@
+# スレッドの検査（ThreadSanitizer。cmake -DDRUM_SANITIZE=thread）で除く警告。
+#   TSAN_OPTIONS=suppressions=plugin/Tools/tsan_suppressions.txt build-tsan/PluginJobTest_artefacts/Debug/PluginJobTest ...
+#
+# ONNX Runtime の共有ライブラリは、検査を付けずにビルドされている。その中の作業スレッドの間の同期が検査から見えないので、
+# 推論のたびに「競合」と出る（2026-12-06、PluginJobTest で 11 件。どれも、読み書きの片方か両方がライブラリの中:
+# 作業スレッドどうしのメモリの確保と解放、推論の中の memcpy、推論が返した後に結果を読む所）。
+# 自分のコードと JUCE からの警告は、除かない。
+race:libonnxruntime.so

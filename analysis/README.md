@@ -33,7 +33,7 @@ pip install -r analysis/requirements-ml.txt
 | `fetch_egmd_sample.py` | E-GMD（CC BY 4.0）から少数のトラックだけを取る（zip 全体 90 GB を落とさず、HTTP の範囲指定で必要なファイルだけ）。正解 MIDI 付きの実ドラムの小さな評価セット | `python analysis/fetch_egmd_sample.py --n 14 --out data/egmd_sample --stems-out data/egmd_stems` |
 | `fetch_stemgmd_sample.py` | StemGMD（CC BY 4.0）の評価用セッションから、パート別の単独録音（分離の本当の正解）が付いた曲を取る | `python analysis/fetch_stemgmd_sample.py --n 12 --out data/stemgmd_stems` |
 | `analyze_stem.py` | **解析の参照実装**（計画書のモジュール `Analyzer`）。ドラムのステム 1 本から、キット（`kit.json` と WAV）と打点の MIDI（`hits.mid`）を作る。採譜 → パート分け（NMFD）→ 打点の合わせ直し → 切り出し → 代表音 → 強さ。`--preview` で、そのキットを MIDI だけで鳴らした音（プラグインで鳴る音の予想）も書く | `python analysis/analyze_stem.py ドラム.wav 出力フォルダ --model analysis/models/crnn_egmd_v5.onnx --preview` |
-| `engine_parity.py` | プラグインのエンジン（C++）が Python の参照実装（`render_midi`）と同じ音を出すかを、1 サンプル単位で確かめる（CI の build と engine-parity で毎回） | `python analysis/engine_parity.py make キット 作業フォルダ` → `KitRenderTest キット/kit.json 作業フォルダ/cpp.wav --events 作業フォルダ/events.csv` → `python analysis/engine_parity.py check キット 作業フォルダ` |
+| `engine_parity.py` | プラグインのエンジンとミキサー（C++ の `SampleEngine` と `Mixer`）が、Python の参照実装（鳴らし方 `render_midi` と、種類ごとのチャンネル `mixer.render_mix`）と同じ音を出すかを、1 サンプル単位で確かめる（CI の build と engine-parity で毎回。Windows と Linux）。鳴らし方だけと、ミキサーの設定 3 通り（a: EQ の全部の帯・コンプ・音量・定位、b: 既定値と違う項目だけを書いた `mix.json`、c: ソロとミュート・端までの定位・極端な値） | `python analysis/engine_parity.py run キット 作業フォルダ --tool build/KitRenderTest_artefacts/Release/KitRenderTest`（`make` → `KitRenderTest … --events … [--mix …]` → `check` を続けて行う。別々にも呼べる） |
 | `transcribe_parity.py` | プラグイン側の採譜（C++: 間引き → 対数メル → ONNX Runtime → 打点を拾う）が Python の参照実装（`transcribe_onnx`）と同じ結果を出すかを確かめる（CI の transcribe-parity。6 通りのサンプリング周波数で、対数メルと確率の差 0） | `python analysis/transcribe_parity.py run 作業フォルダ --tool build/TranscribeTest_artefacts/Release/TranscribeTest` |
 | `analyze_parity.py` | プラグイン側の解析（C++: パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）が Python の参照実装（`analyzer.analyze`）と同じ結果を出すかを確かめる（CI の analyze-parity。合成音 3 本。`--stems-dir data/egmd_stems` で実録音でも比べる。打の数・種類・強さは同じ、時刻と波形の差は 1e-14 以下、キットは同じ音、書き出した 24 bit の WAV も同じ値、`hits.mid` は同じバイト列、`analysis.json` も同じ） | `cmake -S plugin/Source/Analysis -B build-analysis && cmake --build build-analysis` → `python analysis/analyze_parity.py run 作業フォルダ --tool build-analysis/AnalyzeTest` |
 | `pipeline_parity.py` | プラグインの「ステムを解析」が通る経路の全体（C++ の `analyzeStem`: 音声ファイルを読む → 採譜 → パート分け → 切り出し → キット → 書き出し）が、Python の `analyze_stem.py` と同じ手順（`analyze` → `save_analysis`）と同じフォルダを作るかを確かめる（CI の transcribe-parity。合成音の 5 本: 16／24／32 bit の整数と 32 bit 浮動小数点の WAV、FLAC、ステレオ、日本語の入ったパス。`--stems-dir data/egmd_stems` で実録音でも比べる）。`time` は、3 分の合成のステムの解析の所要時間を測る（`--limit 60` で、1 分を超えたら終了コード 1。Phase 1 段階 2 の判定。結果の行に、コアの数と CPU の名前も出す。CI の計算機は、回によって速さが違う） | `python analysis/pipeline_parity.py run 作業フォルダ --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem`、`python analysis/pipeline_parity.py time 作業フォルダ --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem --limit 60` |
@@ -85,6 +85,15 @@ pip install -r analysis/requirements-ml.txt
 - `render_midi(hits, kit)` が、この約束で MIDI だけからキットを鳴らす参照実装。`render_kit(..., hit_features=…)`（方式 C）は打ごとに元の音の特徴で音を選ぶので、MIDI に無い情報を使っている。**プラグインで実際に鳴るのは `render_midi` の音。**
 - C++ のエンジンと `render_midi` は 1 サンプル単位で一致する（差の最大 5e-7。`engine_parity.py`）。
 
+**種類ごとのチャンネル**（`drumeval/mixer.py`。プラグインの `Mixer` と同じ。変えるときは両方を変える）: プラグインは、鳴った音を種類（kick、snare、hihat、tom、cymbal）ごとに EQ → コンプ → 音量 → 定位 に通して、左右に出す（Phase 1 の段階 3）。
+
+- `StripSettings` が 1 つのチャンネルの設定（項目の名前と既定値は、プラグインの `kit::StripSettings` と `mix.json` と同じ）。`render_mix(hits, kit, mix)` が、`render_midi` と同じ鳴らし方で種類ごとの音を作り、それぞれのチャンネルを通して、ステレオで返す。既定の設定（`default_mix()`）なら、左右とも `render_midi` と同じ音。
+- EQ: ローカット（12 dB/oct。20 Hz 以下なら通さない）、低域と高域のシェルフ、中域のピーク。係数は Audio EQ Cookbook（Robert Bristow-Johnson）の式。増減が 0 dB の帯は、何もしないのと同じ。
+- コンプ: 1 サンプルごとの大きさ（dB）がしきい値を超えた分を比で下げる（折れ目は 6 dB の幅でなだらか）。下げる量を、アタックとリリースの時定数でならす。先読みは無い。その後にメイクアップ。
+- 定位: 中央で左右とも 1 倍、端で片方が √2 倍（足した強さが一定）。ソロのチャンネルが 1 つでもあれば、ソロのチャンネルだけを鳴らす。ミュートはソロより強い。
+- 設定のファイルは `mix.json`（キットのフォルダ、`kit.json` の隣。`save_mix`／`load_mix`）。種類の名前 → 項目の表で、書いていない項目は既定値。プラグインの「キットに保存」「キットから読む」と同じ形。
+- C++ の `Mixer` と `render_mix` は、設定が止まっているときに 1 サンプル単位で一致する（3 通りの設定で、差の最大 5e-7。`engine_parity.py`）。鳴っている途中で設定を動かしたときの音（20 ms かけて動かす）は、Python の側には無い（プラグインの `PluginMixTest` が、段にならないことを確かめる）。
+
 ## パート分け（`drumeval/nmfd.py`）
 
 - NMFD（非負値行列因子分解の畳み込み版）。採譜の打点で活性を縛る: 各打に「窓」（打点の少し前から、同じ種類の次の打の手前まで。上限はキック 1 秒、スネア・タム 1.5 秒、ハイハット 1 秒、シンバル 4 秒）を作り、活性は窓の中だけ許す。窓の中は自由なので、余韻も、同じ種類の取りこぼした打も、そのパートが受ける。KL ダイバージェンスの乗法更新を 40 回まわし、Wiener マスクで分ける。パートと残差の和は元に等しい。
@@ -97,6 +106,7 @@ pip install -r analysis/requirements-ml.txt
 ## エフェクトの当てはめ（`drumeval/fx.py`）
 
 - チェーンは固定: 入力ゲイン → EQ（ローシェルフ 100 Hz、ピーキング、ハイシェルフ 5 kHz）→ リバーブ（RT60、高域の減衰、混ぜる量）。コンプ・歪み・ゲートはまだ無い。
+- **これは Phase 0 の試作のチェーンで、プラグインのチェーン（`drumeval/mixer.py`: 種類ごとに EQ → コンプ → 音量 → 定位）とは別。** Phase 2 で当てはめをプラグインに入れるときは、`mixer.py` のチェーンを目標にする（当てはめた設定が、そのままプラグインのパラメータと `mix.json` になる）。リバーブは、プラグインの側にまだ無い。
 - 初期値は解析的に出す（帯域ごとの長期スペクトルの差 → EQ とゲイン、目標の尾の減衰 → RT60）。そこから scipy の Powell 法（勾配なし）で多重解像度 STFT 距離を小さくする。
 - 合成テスト（既知のパラメータを掛けた音を目標にする）では、距離が 4.8 → 0.2 まで下がり、パラメータも正解に近づく（`tests/test_fx.py`）。実ステムでは「乾いた音」の基準が要るので、`extract_kit.py --render` の再現や内蔵ライブラリの音を乾いた音として使う。
 - PyTorch の微分可能な版（計画書 3.5 の手順 3）は、実ステムでこの形が効くと分かってから書く。
@@ -116,7 +126,7 @@ pip install -r analysis/requirements-ml.txt
 cd analysis && python -m pytest -q tests
 ```
 
-合成データで指標の動き（完全一致で 1、許容誤差の外で 0、EQ を変えると距離が増える、など）と、ラベル → 合成音 → 基準値の採譜 → 採点 の通し、切り出し → キット → 再生、エフェクトの当てはめ、学習 → ONNX → ONNX Runtime を確かめる。torch が無ければ学習のテストは飛ばす。解析の参照実装（ステム → キットと MIDI → 鳴らし直し）と、エンジンの一致の検査そのものも確かめる。
+合成データで指標の動き（完全一致で 1、許容誤差の外で 0、EQ を変えると距離が増える、など）と、ラベル → 合成音 → 基準値の採譜 → 採点 の通し、切り出し → キット → 再生、エフェクトの当てはめ、学習 → ONNX → ONNX Runtime を確かめる。torch が無ければ学習のテストは飛ばす。解析の参照実装（ステム → キットと MIDI → 鳴らし直し）と、エンジンの一致の検査そのものも確かめる。種類ごとのチャンネル（`tests/test_mixer.py`）は、EQ の周波数特性（係数から計算した値と、実際に通した音）、コンプの静的な曲線とアタック・リリース、定位、ミュートとソロ、`mix.json` の読み書きを確かめる。一致の検査そのもの（`tests/test_engine_parity.py`）は、検査に使う設定が全部の項目をどこかの種類で既定値から動かしていることと、音量の 0.1 dB の違い・1 サンプルのずれ・左右の入れ替え・無音・モノラルを検査が落とすことを確かめる。
 
 ## 評価用の MIDI 曲（`eval_midi/`）
 

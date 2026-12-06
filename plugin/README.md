@@ -1,15 +1,19 @@
 # plugin — JUCE のプラグイン（Phase 1 の最小版）
 
-ドラムのステムを解析してキット（`kit.json` と代表音の WAV）と打点の MIDI（`hits.mid`）を作り、MIDI で鳴らす VST3／Standalone。解析は裏のスレッドで走り、進み具合が出て、途中で止められる（Phase 1 の段階 2。2026-12-06）。Python の解析（`analysis/analyze_stem.py`）が作ったキットも、そのまま読める。Phase 0 では「コード合成の 3 音を鳴らすだけの空のプラグイン」だった。
+ドラムのステムを解析してキット（`kit.json` と代表音の WAV）と打点の MIDI（`hits.mid`）を作り、MIDI で鳴らす VST3／Standalone。解析は裏のスレッドで走り、進み具合が出て、途中で止められる（Phase 1 の段階 2。2026-12-06）。鳴った音は、種類（キック、スネア、ハイハット、タム、シンバル）ごとのチャンネル（EQ → コンプ → 音量 → 定位）を通って、メインの出力か、種類ごとの個別の出力に出る（段階 3。同日）。Python の解析（`analysis/analyze_stem.py`）が作ったキットも、そのまま読める。Phase 0 では「コード合成の 3 音を鳴らすだけの空のプラグイン」だった。
 
 ## 中身
 
 | ファイル | 役目 |
 |---|---|
 | `Source/KitModel.h/.cpp` | キットのデータ（計画書のモジュール `KitModel`）。`kit.json` を読み、WAV をメモリに載せる。種類（kick／snare／hihat／tom／cymbal）→ GM ノート（36／38／42／45／49。周辺のノートも同じ種類に寄せる）。読み込みはメッセージスレッド |
-| `Source/SampleEngine.h/.cpp` | 音を鳴らすエンジン（`Engine` の最小版）。32 ボイスの固定プール。**鳴らし方は Python の参照実装（`analysis/drumeval/extract.py` の `render_midi`）と同じ**: 強さ 1〜127 → 目標のピーク dB（`kit.json` の `level_range_db` の範囲で dB に線形）→ ピークが最も近い音を選び、残りの差を音量で合わせる（持ち上げは +12 dB まで）。シンバル以外は、同じ種類の次の打の立ち上がりから 5 ms で前の音を止める（チョーク）。キットの差し替えはロックの試行で受け渡し、音を鳴らすスレッドではメモリ確保・ロック待ち・ファイル入出力をしない |
+| `Source/SampleEngine.h/.cpp` | 音を鳴らすエンジン（`Engine` の最小版）。32 ボイスの固定プール。**鳴らし方は Python の参照実装（`analysis/drumeval/extract.py` の `render_midi`）と同じ**: 強さ 1〜127 → 目標のピーク dB（`kit.json` の `level_range_db` の範囲で dB に線形）→ ピークが最も近い音を選び、残りの差を音量で合わせる（持ち上げは +12 dB まで）。シンバル以外は、同じ種類の次の打の立ち上がりから 5 ms で前の音を止める（チョーク）。鳴らした音は、種類ごとのモノラルのバッファに分けて出す（`renderParts`。その先は `Mixer`）。キットの差し替えはロックの試行で受け渡し、音を鳴らすスレッドではメモリの確保と解放・ロック待ち・ファイル入出力をしない。**キットの寿命**: 差し替えた後も、鳴っている音は、前のキットの音を 5 ms のフェードが終わるまで読む。そこで、鳴っている音（`SampleVoice`）が自分のキットへの参照を持ち、エンジンも、渡されたキットを全部、保管に入れておく（音を鳴らすスレッドが最後の参照を手放すことが無いので、そこでキットが解放されることも無い）。だれも使わなくなったキットは、`releaseUnusedKits` が、音を鳴らすスレッドの外で解放する。サンプリング周波数は、音を鳴らすスレッドがブロックの頭で取り込み、変わったら、鳴っている音を止める |
+| `Source/Mixer.h/.cpp` | 種類ごとのチャンネル（計画書のモジュール `Engine` の「FX チェーン、バス、個別出力」の最小版）。エンジンが種類ごとに分けて出した音（`SampleEngine::renderParts`）を、EQ（ローカット、低域・高域のシェルフ、中域のピーク）→ コンプ → 音量 → 定位 に通し、メインか、その種類の個別の出力に足す。ミュートとソロ。**設定を変えたときの音は、Python の参照実装（`analysis/drumeval/mixer.py`）と同じ式で、同じ結果になる**（`analysis/engine_parity.py` の「ミキサー」。差の最大 5e-7）。鳴っている途中でつまみを動かしたときは、20 ms かけて新しい値に動かす（音が段にならない）。行き先の切り替えは、音量を 0 まで下げてから行う。メモリ確保・ロック・ファイル入出力をしない |
+| `Source/MixParameters.h/.cpp` | ミキサーの設定を、プラグインのパラメータ（ホストのオートメーションと、プロジェクトの保存の対象）にする。種類ごとに 20 個（下の「ミックスと個別出力」の表）。**ID、範囲、刻みは、後から変えない**（変えると、保存したプロジェクトとオートメーションが合わなくなる）。パラメータの値（float）は、その項目の刻みの桁に丸めて使う（ホストが持つ値は、−1.5 が −1.4999992 のように少しずれている。丸めないと、既定の設定でも音量がちょうど 1 倍にならない） |
+| `Source/MixFile.h/.cpp` | ミキサーの設定を、キットのフォルダの `mix.json` に書く・読む（Python の `mixer.save_mix`／`load_mix` と同じ形。項目の名前は `StripSettings` と同じ）。書いていない項目は既定値。読めないファイル（JSON でない、数の所に文字、など）は、理由を返して、設定を変えない。範囲の外の値は、パラメータに書くときに端に寄る |
 | `Source/BuiltInSounds.*` | コード合成の仮の音（`kit.json` が無いときの既定のキット） |
-| `Source/PluginProcessor.*`、`PluginEditor.*` | パラメータ（Gain）、状態の保存（キットのパスを含む）、解析の開始と中止（`startAnalysis`、`cancelAnalysis`）、終わったキットの読み込み。画面は最小版: 「ステムを解析…」、採譜モデルを選ぶ、進み具合と「中止」、「kit.json を読む」「仮の音に戻す」「キットのフォルダを開く」、キットの内訳。ステム・`kit.json`・`.onnx` は画面に落としてもよい。画面の作り込み（4 画面、A/B ボタン、採譜の修正）は段階 4 |
+| `Source/PluginProcessor.*`、`PluginEditor.*` | パラメータ（全体の音量 `gain` ＋ ミキサーの 100 個）、出力（メインと、種類ごとの個別の出力 5 つ）、状態の保存（全部のパラメータと、キットのパス）、解析の開始と中止（`startAnalysis`、`cancelAnalysis`）、終わったキットの読み込み。プロジェクトが覚えていたキットが見つからないときは、仮の音で鳴らし、覚えていた場所は残す（保存し直しても失わない）。使わなくなったキットは、0.5 秒ごとのタイマー（メッセージスレッド）で解放する（`SampleEngine::releaseUnusedKits`）。仮の音のキットを作り直すのは、サンプリング周波数が変わったときだけ。画面は最小版: 上に「ステムを解析…」、採譜モデルを選ぶ、進み具合と「中止」、「kit.json を読む」「仮の音に戻す」「キットのフォルダを開く」、キットの内訳。下にミキサー（`MixerPanel`）。ステム・`kit.json`・`.onnx` は画面に落としてもよい。画面の作り込み（4 画面、A/B ボタン、採譜の修正）は段階 4 |
+| `Source/MixerPanel.h/.cpp` | ミキサーの画面（最小版）。左に、種類ごとの列（音量、定位、M、S、EQ・コンプの入切、個別出力）、右に、選んだ種類の詳細欄（EQ とコンプのつまみ。基本の表示は 6 個、「詳しく」で 13 個）。詳細欄は右の 1 か所だけで、浮き窓は作らない（計画書 5 章）。「キットに保存」「キットから読む」（`mix.json`）。いまのキットに音が無い種類は、薄く出す |
 | `Source/StemAnalysis.h/.cpp` | ステム 1 本 → 結果のフォルダ（`kit.json` と WAV、`hits.mid`、`analysis.json`）を 1 回の呼び出しで通す関数 `analyzeStem`: 音声ファイルを読む（JUCE）→ 採譜 → 解析 → 書き出し。**Python の `analyze_stem.py`（`analyze` → `save_analysis`）と同じフォルダを作る**（`analysis/pipeline_parity.py`）。WAV と FLAC は、整数のまま読んで 2^(bit 数 − 1) で割るので、Python（libsndfile）と同じ値になる（JUCE の単精度での読み方は、32 bit の整数で下の桁が落ちる）。10 分より長いファイルは断る（パート分けのメモリが長さに比例する。3 分で 0.55 GB）。例外は投げず、失敗の理由を文で返す |
 | `Source/AnalysisJob.h/.cpp` | `analyzeStem` を裏のスレッドで動かす（プロセッサーが 1 つ持つ）。進み具合は atomic で渡し、画面はタイマーで読む。終わりは、メッセージスレッドで知らせる。中止のときと、プラグインを閉じるときは、止める合図を出して止まるのを待つ（スレッドを強制終了しない）。パート分けの間は 1 回の更新ごと（3 分の曲で 0.4 秒ほど）に合図を見る。採譜の間（1〜2 秒）は見ない |
 | `Source/Text.h` | `drum::utf8()`。**日本語の文字列を JUCE に渡すときは、これを通す**（`juce::String ("日本語")` や `"日本語" + juce::String` は、バイト列を ASCII として読むので文字化けする。MSVC には `/utf-8` を付けてある） |
@@ -22,19 +26,21 @@
 | `Source/Analysis/KitFile.h/.cpp` | キットをフォルダに書く（`kit.json` と 24 bit の WAV）。Python の `save_kit` と同じ形式・同じ丸め方（libsndfile と同じ）なので、`KitModel` と Python がそのまま読める。JUCE に依らない |
 | `Source/Analysis/MidiFile.h/.cpp`、`AnalysisFile.h/.cpp`（と `JsonText.h`） | 打点の MIDI（`hits.mid`。120 BPM。Python の `write_midi` と同じバイト列）と `analysis.json` を書く。`saveAnalysis` が、結果のフォルダの全体を書く（Python の `save_analysis` と同じ）。JUCE に依らない |
 | `Tools/AnalyzeStem.cpp` | DAW 無しで、プラグインの「ステムを解析」と同じ処理（`analyzeStem`）を通す確認用のコンソールプログラム（ステム → 結果のフォルダ。各段の所要時間も出す）。**Python の `analyze_stem.py` と同じ手順の結果と突き合わせる**（`analysis/pipeline_parity.py`。16／24／32 bit の整数と 32 bit 浮動小数点の WAV、FLAC、ステレオ、日本語の入ったパス、E-GMD の実録音で、キットに選ぶ音は同じ、書き出した 24 bit の WAV は全サンプルが同じ値、`hits.mid` は同じバイト列、`analysis.json` も同じ。Windows（MSVC）と Linux の CI） |
-| `Tools/PluginJobTest.cpp` | プラグインのプロセッサーを画面なしで動かす確認用のコンソールプログラム（DAW の代わり）。音を鳴らす処理（`processBlock`）を別のスレッドで回したまま解析 → キットの差し替え、途中で中止、解析の途中でプロセッサーを壊す（プラグインを閉じる場面）、失敗の知らせ。`--snapshots <フォルダ>` を付けると、画面の各場面を PNG に書く（Linux は `xvfb-run -a` を前に付ける）。`--check-settings` を付けると、採譜モデルの場所を設定ファイルに覚える所も確かめる（その機械の設定ファイルを書き換えて、終わったら元に戻す）。Windows と Linux の CI |
+| `Tools/PluginJobTest.cpp` | プラグインのプロセッサーを画面なしで動かす確認用のコンソールプログラム（DAW の代わり）。音を鳴らす処理（`processBlock`）を別のスレッドで回したまま解析 → キットの差し替え、途中で中止、解析の途中でプロセッサーを壊す（プラグインを閉じる場面）、失敗の知らせ。`--snapshots <フォルダ>` を付けると、画面の各場面を PNG に書く（Linux は `xvfb-run -a` を前に付ける）。`--check-settings` を付けると、採譜モデルの場所を設定ファイルに覚える所も確かめる（その機械の設定ファイルを書き換えて、終わったら元に戻す）。Windows と Linux の CI（`transcribe-parity.yml`。Linux は、メモリ検査とスレッドの検査を付けたビルドでも。`build.yml`） |
 | `Tools/TranscribeTest.cpp` | DAW 無しで採譜を通す確認用のコンソールプログラム（WAV → 対数メル → 推論 → 打点）。途中の値も書き出し、**Python の `transcribe_onnx` と突き合わせる**（`analysis/transcribe_parity.py`。6 通りのサンプリング周波数で、対数メルと確率の差 0、打点も同じ。Windows（MSVC）と Linux の CI で確認、2026-11-17）。`--preload-library <ファイル>` で、別の ONNX Runtime を先に読み込んだ場面を作れる |
 | `Tools/AnalyzeTest.cpp`（と `WavFile.h`） | DAW 無しで解析（パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）を通す確認用のコンソールプログラム（WAV と打点の CSV → キットのフォルダ、合わせ直した打点、パート別の波形）。JUCE を使わない。**Python の `analyze` と突き合わせる**（`analysis/analyze_parity.py`。合成音 3 本と E-GMD の実録音 14 本で、打の数・種類・強さは同じ、時刻の差は 1e-14 秒以下、キットは同じ音を選び、波形の差は 1e-14 以下、書き出した 24 bit の WAV は全サンプルが同じ値。Windows（MSVC）と Linux の CI） |
-| `Tools/KitRenderTest.cpp` | DAW 無しでエンジンを通す確認用のコンソールプログラム（`kit.json` → 8 ビートの MIDI → WAV）。`--events 打点.csv`（1 行に「サンプル位置,ノート番号,強さ」）で任意の打点を鳴らし、音量をそろえずに 32 bit float で書く。CI では Python の `make_demo_kit.py` が作ったキットで毎回通し、**同じ打点を Python の `render_midi` で鳴らした音と 1 サンプル単位で比べる**（`analysis/engine_parity.py`。差の最大 5e-7） |
+| `Tools/PluginMixTest.cpp` | プラグインのプロセッサーを DAW 無しで動かして、ミキサーと出力まわりを確かめる確認用のコンソールプログラム（DAW の代わり）。パラメータ（数、ID、範囲、既定値）、出力の組み合わせ（メインはモノラルかステレオ、個別の出力は無効・モノラル・ステレオ）、個別出力（入にした種類だけがその出力に出て、メインから抜ける。出力が無効ならメインに出る）、音量・定位・ミュート・ソロ・全体の音量、EQ とコンプ（`Mixer` を直に通した音と同じ）、鳴っている途中の変更で音が段にならないこと、状態の保存と復元、`mix.json`、準備したより大きいブロック、SysEx、48 kHz、**キットの差し替えと、鳴っている音**（pluginval の「Automation」と同じ手順 ＝ 準備し直して 1 ブロックだけ処理、を 60 通り。続けて差し替えても、鳴っている音のキットは音が消えるまで残り、消えた後に解放される）、**音を鳴らす処理の中でメモリの確保も解放もしないこと**（glibc の Linux だけ。`malloc` の仲間と `free` の呼び出しを数える）、処理の重さ。13 節、72 項目。メモリ検査やスレッドの検査を付けたビルド（`-DDRUM_SANITIZE=ON`、`-DDRUM_SANITIZE=thread`。下の「検査を付けたビルド」）でも通す。`--snapshots <フォルダ>` を付けると、画面も作って、ミキサーの操作（「キットに保存」「キットから読む」、`kit.json` を落とす）を確かめ、各場面を PNG に書く（Linux は `xvfb-run -a` を前に付ける）。Windows と Linux の CI（Windows は PNG を成果物 `DrumSamplerPlugin-windows-screens` に残す。Linux は、メモリ検査とスレッドの検査を付けたビルドでも） |
+| `Tools/tsan_suppressions.txt` | スレッドの検査（`-DDRUM_SANITIZE=thread`）で除く警告。ONNX Runtime の内側だけ（検査なしでビルドされた配布物なので、その中の同期が検査から見えない）。自分のコードと JUCE からの警告は除かない |
+| `Tools/KitRenderTest.cpp` | DAW 無しでエンジンとミキサーを通す確認用のコンソールプログラム（`kit.json` → 8 ビートの MIDI → WAV）。`--events 打点.csv`（1 行に「サンプル位置,ノート番号,強さ」）で任意の打点を鳴らし、音量をそろえずに 32 bit float で書く。`--mix mix.json` で、ミキサーの設定を読んで、ステレオで書く。CI では Python の `make_demo_kit.py` が作ったキットで毎回通し、**同じ打点を Python の `render_midi`（鳴らし方）と `render_mix`（ミキサーの設定 3 通り）で鳴らした音と 1 サンプル単位で比べる**（`analysis/engine_parity.py run`。差の最大 5e-7。Windows と Linux） |
 
 ## ビルド（Windows、Visual Studio 2022）
 
 ```
 cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
-cmake --build build --config Release --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest AnalyzeStem
+cmake --build build --config Release --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest AnalyzeStem PluginMixTest
 ```
 
-出力: `build/DrumSamplerPlugin_artefacts/Release/VST3/DrumSamplerPlugin.vst3`、`.../Standalone/DrumSamplerPlugin.exe`、`build/KitRenderTest_artefacts/Release/KitRenderTest.exe`、`build/AnalyzeStem_artefacts/Release/AnalyzeStem.exe`
+出力: `build/DrumSamplerPlugin_artefacts/Release/VST3/DrumSamplerPlugin.vst3`、`.../Standalone/DrumSamplerPlugin.exe`、`build/KitRenderTest_artefacts/Release/KitRenderTest.exe`、`build/AnalyzeStem_artefacts/Release/AnalyzeStem.exe`、`build/PluginMixTest_artefacts/Release/PluginMixTest.exe`
 
 - **VST3 はフォルダ**（`DrumSamplerPlugin.vst3`）で、ONNX Runtime の DLL もその中に入る（`Contents\x86_64-win\onnxruntime.dll`。プラグインの本体の隣。ビルドが写す）。DAW に入れるときは、**フォルダごと** `C:\Program Files\Common Files\VST3\` に写す。Standalone も、exe の隣の `onnxruntime.dll` と一緒に使う。DLL が無くても、プラグインは読み込めて MIDI で鳴る。解析だけが「ONNX Runtime のライブラリが無い」で失敗する。
 - ビルドせずに試すなら、GitHub Actions の `build` の成果物 `DrumSamplerPlugin-windows-standalone`（exe と DLL）と `DrumSamplerPlugin-windows-vst3`（フォルダ）を使う。
@@ -68,6 +74,46 @@ build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe data\stems\a07\drum.wav data
 
 `--threads N` でスレッドの数（既定はコアの数）、`--kit-size N` で種類ごとの代表音の数（既定 24）。
 
+### 検査を付けたビルド（確認用。Linux、GCC か Clang）
+
+確認用のプログラム（`PluginMixTest`、`PluginJobTest`）を、誤りをその場で見つける検査を付けてビルドする。2 通りある。
+
+**メモリ検査**（AddressSanitizer と UndefinedBehaviorSanitizer。`-DDRUM_SANITIZE=ON`）
+
+```
+cmake -S plugin -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDRUM_SANITIZE=ON
+cmake --build build-asan --target PluginMixTest PluginJobTest
+export ASAN_OPTIONS=halt_on_error=1:detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+build-asan/PluginMixTest_artefacts/Debug/PluginMixTest out_mix
+build-asan/PluginJobTest_artefacts/Debug/PluginJobTest <ステム.wav> analysis/models/crnn_synth_v0.onnx out_job
+```
+
+解放した後のメモリを読む、配列の外を読み書きする、といった誤りは、ふつうのビルドでは「たまに落ちる」だけで、落ちない回の方が多い。このビルドでは、その場で必ず止まって、読んだ場所と解放した場所が出る。終わりに、解放し忘れも調べる。
+
+**スレッドの検査**（ThreadSanitizer。`-DDRUM_SANITIZE=thread`）
+
+```
+cmake -S plugin -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDRUM_SANITIZE=thread
+cmake --build build-tsan --target PluginMixTest PluginJobTest
+export TSAN_OPTIONS=suppressions=plugin/Tools/tsan_suppressions.txt
+build-tsan/PluginMixTest_artefacts/Debug/PluginMixTest out_mix
+build-tsan/PluginJobTest_artefacts/Debug/PluginJobTest <ステム.wav> analysis/models/crnn_synth_v0.onnx out_job
+```
+
+2 つのスレッドが、鍵を掛けずに同じメモリを読み書きする所（音を鳴らすスレッドと、画面や裏の解析のスレッドの間）を見つける。見つけると「WARNING: ThreadSanitizer: data race」と、両方のスレッドの呼び出しの経路を出して、終了コードが 66 になる。
+
+- `TSAN_OPTIONS` の除外のファイルは、リポジトリの根から走らせるときの相対パス。読めないと、始めに止まる（黙って素通りはしない）。
+- 除外するのは、ONNX Runtime の内側の警告だけ（`Tools/tsan_suppressions.txt`）。ONNX Runtime は検査なしでビルドされた配布物で、その中の作業スレッドの間の同期が検査から見えないので、推論のたびに警告が出る（除外なしで、`PluginJobTest` で 11 件。どれも、読み書きの片方か両方がライブラリの中）。`called_from_lib:` の形の除外は使わない（「掛けていない鍵を外した」という別の警告が 10 件出る）。
+
+**どちらにも共通**
+
+- CI の Linux で毎回通す（`build.yml` の「Linux (ASan + UBSan)」と「Linux (TSan)」。`PluginMixTest` と `PluginJobTest`）。
+- **エンジン、キットの受け渡し、ミキサー、裏の解析とのやり取りに手を入れたら、これを通す。** 2026-12-06 に、差し替えで解放した後のキットを鳴っている音が読む不具合を、メモリ検査で突き止めた（`docs/phase0/結果/2026-12-06_段階3_ミキサーと個別出力.md` の 7）。
+- `PluginMixTest` は、メモリの確保と解放を数える節（12 節）を飛ばす（検査の側が `malloc` を置き換えるので）。70 項目になる。処理の重さ（13 節）の目安は、25% ではなく 100%（検査を付けると、ふつうのビルドの 4〜13 倍の時間が掛かる）。
+- クラウドの 4 コアで、ビルドは 2 つのプログラムを合わせて 2〜4 分（GCC のメモリ検査がいちばん長い）。実行は、GCC のメモリ検査で `PluginMixTest` 8 秒、`PluginJobTest` 30 秒、スレッドの検査で 20 秒と 1 分。
+- GCC 13 と Clang 18 で確かめた（Clang は、検査の実行時ライブラリ `libclang-rt-18-dev` が要る）。MSVC では使えない（CMake が止める）。
+- VST3 の本体（DAW が読み込む形）には、検査を付けていない。確認用のプログラムは、本体と同じソース（`PluginProcessor` 以下）を取り込んでビルドしたもの。
+
 ## ステムを解析して鳴らす（プラグインの中で）
 
 1. プラグイン（VST3 か Standalone）を立ち上げる。
@@ -83,7 +129,9 @@ build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe data\stems\a07\drum.wav data
 6. 「キットのフォルダを開く」でそのフォルダを開き、`hits.mid` を DAW のプラグインのトラックに置く（下の「Python で作ったキットを鳴らす」の 3 と同じ。
    テンポ 120 BPM、トラックの先頭）。元のステムを別のトラックの先頭に置けば、切り替えて聞き比べられる。
 
-- DAW のプロジェクトには、キットの場所（`kit.json` のパス）が保存される。プロジェクトを開き直すと、同じキットが読み込まれる。
+- DAW のプロジェクトには、キットの場所（`kit.json` のパス）と、ミックス（下の節）が保存される。プロジェクトを開き直すと、同じキットが読み込まれる。
+  キットのフォルダが見つからないとき（動かした、別の PC で開いた）は、仮の音で鳴らし、画面に元の場所を出す（場所は覚えたまま。フォルダを戻して開き直せば読める）。
+- 解析が終わっても、ミックスは前のまま（新しいキットのフォルダには `mix.json` が無い）。
 - 「中止」を押すと、3 分の曲で 0.4 秒ほどで止まる（キットは前のまま。結果のフォルダはできない）。解析の途中でプラグインを閉じても、同じように止まってから閉じる。
 - 失敗したとき（採譜モデルの `.json` が無い、音声ファイルを読めない、打点が 1 つも見つからない、10 分より長い、など）は、画面に理由が出る。
 - 所要時間（3 分のステム、44.1 kHz。合成音で学習した 3 種類の小さいモデル）: クラウドの Linux（4 コア）で 16〜20 秒（読み込み 0.1、採譜 1.3、パート分け 14〜17、
@@ -91,6 +139,77 @@ build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe data\stems\a07\drum.wav data
   （2026-12-06。CI で毎回測り、1 分を超えたら落とす）。
   5 種類のモデル（v5）ではパートが増えるぶん、パート分けが長くなる（解析だけの計測で、5 パートのとき 19 秒）。Takahiro の PC と v5 での時間は、まだ測っていない
   （上の `AnalyzeStem.exe` か、プラグインの画面の「所要」で分かる）。
+
+## ミックスと個別出力（Phase 1 の段階 3）
+
+鳴った音は、種類ごとのチャンネルを通る: **EQ → コンプ → 音量 → 定位**。チャンネルは 5 つで固定（キック、スネア、ハイハット、タム、シンバル。`kit.json` の種類の名前で決まる）。
+既定の設定（EQ とコンプは切、0 dB、中央）では、何も通さないのと同じ音がメインの左右に出る（段階 2 までと同じ音。Python の `render_midi` と 1 サンプル単位で同じ）。
+
+画面の下半分がミキサー。
+
+- 左の列（種類ごと）: 音量（縦のスライダー）、定位、**M**（ミュート）、**S**（ソロ。ソロにした種類だけを鳴らす。ミュートはソロより強い）、**EQ**・**コンプ**の入切、**個別出力**。
+  種類の名前を押すと、右の欄がその種類に替わる。いまのキットに音が無い種類は、薄く出る。
+- 右の欄（選んだ種類の EQ とコンプ）: 基本の表示は 6 個（低域・中域・高域、しきい値・比・メイクアップ）。「詳しく」で、残り（ローカット、3 つの周波数、中域の幅、アタック、リリース）も出る。
+- どのつまみも、ダブルクリックで既定値に戻る。数字の欄には、値を打ち込める。
+- 右上の「全体の音量」は、メインの出力にだけ掛かる。
+
+| 項目（パラメータの ID は `<種類>_<下の名前>`。種類は `kick`、`snare`、`hihat`、`tom`、`cymbal`） | 範囲 | 既定値 |
+|---|---|---|
+| `gain` 音量 | −60〜+12 dB | 0 |
+| `pan` 定位 | −1（左）〜+1（右） | 0（中央で左右とも 1 倍、端で片方が √2 倍） |
+| `mute`、`solo` | 入・切 | 切 |
+| `out` 個別出力 | 入・切（オートメーションの対象にしない） | 切 |
+| `eq_on` | 入・切 | 切 |
+| `eq_lowcut` ローカット（12 dB/oct） | 20〜500 Hz（20 は「Off」で、通さない） | Off |
+| `eq_low_gain`、`eq_low_freq` 低域（シェルフ） | ±15 dB、30〜600 Hz | 0 dB、キック 60／スネア 200／ハイハット 300／タム 100／シンバル 300 Hz |
+| `eq_mid_gain`、`eq_mid_freq`、`eq_mid_q` 中域（ピーク） | ±15 dB、100〜8,000 Hz、Q 0.3〜8 | 0 dB、400／1,000／3,000／500／3,000 Hz、0.9 |
+| `eq_high_gain`、`eq_high_freq` 高域（シェルフ） | ±15 dB、1,000〜16,000 Hz | 0 dB、4,000／6,000／10,000／5,000／10,000 Hz |
+| `comp_on` | 入・切 | 切 |
+| `comp_threshold` しきい値 | −60〜0 dB | −18 |
+| `comp_ratio` 比 | 1〜20 : 1 | 4 |
+| `comp_attack`、`comp_release` | 0.1〜100 ms、10〜1,000 ms | 10、120 |
+| `comp_makeup` メイクアップ | 0〜24 dB | 0 |
+
+全部で 101 個（種類ごとに 20 個 × 5 ＋ 全体の音量 `gain`）。ホストのオートメーションで動かせる（個別出力の切り替えを除く）。
+EQ の式は Audio EQ Cookbook（Robert Bristow-Johnson）のもの。コンプは、1 サンプルごとの大きさ（dB）がしきい値を超えた分を比で下げる（折れ目は 6 dB の幅でなだらか。先読みは無い）。
+バスコンプ、リバーブ、センド、歪み、ゲートは、まだ無い（Phase 2 の「エフェクトの当てはめ」で入れる）。
+
+### 個別出力
+
+出力は 6 系統: **Main**（ステレオ）と、**Kick**・**Snare**・**HiHat**・**Tom**・**Cymbal**（どれもステレオ。既定では無効）。
+
+1. DAW の側で、プラグインの出力（Kick など）を有効にする（DAW によって、最初から全部が有効のものと、メニューから有効にするものがある）。
+2. プラグインの画面で、その種類の「個別出力」を入にする。
+
+- 種類を個別の出力に出すのは、**「個別出力」が入で、DAW がその出力を有効にしているときだけ**。それ以外は、メインに出る。DAW の側で出力を有効にしただけでは、メインの音は変わらない（音が消えない）。
+- 「個別出力」が入なのに DAW がその出力を有効にしていないときは、列の下に「メインに出ている」と出る。
+- 個別の出力に出した種類は、メインから抜ける。EQ・コンプ・音量・定位は、個別の出力でも掛かる。全体の音量は掛からない。
+- 個別の出力をモノラルにする DAW では、左右の平均が出る。メインは、モノラルかステレオ。
+- 鳴っている途中で切り替えたときは、その種類の音量をいったん 0 まで下げてから（20 ms）、行き先を替える。
+
+### ミックスの保存
+
+- **DAW のプロジェクト**: 全部のパラメータ（ミックスと、個別出力の入切）と、キットの場所が保存される。
+- **キットのフォルダ**（`mix.json`）: 「キットに保存」で、いまのミックスを `kit.json` の隣に書く。別のプロジェクトで「kit.json を読む」（か、画面に落とす）と、`mix.json` があれば、それも読んで同じミックスで始まる。
+  「キットから読む」は、いまのミックスを `mix.json` の中身で置き換える。プロジェクトを開き直したときは、プロジェクトの方のミックスを使う（`mix.json` は読まない）。
+  個別出力の入切は、`mix.json` には書かない（DAW の配線の話なので、プロジェクトにだけ保存する）。
+- `mix.json` は、種類の名前 → 項目の表（Python の `analysis/drumeval/mixer.py` の `save_mix`／`load_mix` と同じ形。書いていない項目は既定値）:
+
+  ```json
+  {
+    "kick": { "gain_db": -1.5, "pan": 0.0, "mute": false, "solo": false,
+              "eq_on": true, "low_cut_hz": 30.0, "low_gain_db": 4.0, "low_freq": 70.0,
+              "mid_gain_db": -5.0, "mid_freq": 350.0, "mid_q": 1.4, "high_gain_db": 3.0, "high_freq": 4500.0,
+              "comp_on": true, "threshold_db": -14.0, "ratio": 4.0, "attack_ms": 12.0, "release_ms": 90.0, "makeup_db": 3.0 },
+    "snare": { "gain_db": 1.0, "pan": -0.25 }
+  }
+  ```
+
+DAW 無しで、ミックスを掛けた音を聞くなら（`--mix` を付けると、ステレオで書く）:
+
+```
+build\KitRenderTest_artefacts\Release\KitRenderTest.exe data\kits\a04\kit.json out.wav --mix data\kits\a04\mix.json 8
+```
 
 ## Python で作ったキットを鳴らす
 
@@ -122,7 +241,14 @@ build\KitRenderTest_artefacts\Release\KitRenderTest.exe data\stems\a07\kit\kit.j
 pluginval --strictness-level 5 --validate-in-process --validate build/DrumSamplerPlugin_artefacts/Release/VST3/DrumSamplerPlugin.vst3
 ```
 
-GitHub Actions（`.github/workflows/build.yml`）で Windows は pluginval、Linux は `KitRenderTest` の通しと Python の参照実装との一致、macOS はコンパイルの確認。`transcribe-parity.yml` は、Windows と Linux で `TranscribeTest`・`AnalyzeStem`・`PluginJobTest` をビルドして、(1) 採譜を Python と比べ、(2) 別の ONNX Runtime を先に読み込んだ場面でも同じ結果になることを確かめ、(3) 解析の全体（ステム → 結果のフォルダ）を Python と比べ、(4) 3 分のステムの所要時間を測り（1 分を超えたら落とす）、(5) プロセッサーの裏の解析（キットの差し替え、中止、途中で閉じる）を通す。採譜の後の段（パート分け〜キット）の一致は `analyze-parity.yml`。参照実装の側（`analysis/drumeval/extract.py` など）だけを変えたときは `engine-parity.yml` が同じ一致の検査をする。Linux では画面のテストを除いた pluginval（`--skip-gui-tests`）が SUCCESS（2026-11-03、鳴らし方を変えた後の 2026-11-16 も）。
+GitHub Actions（`.github/workflows/build.yml`）で、Windows は pluginval（強さ 5 を、乱数の種を変えて 5 回。強さ 10 を 1 回。どれも合格の条件）、Windows と Linux は Python の参照実装との一致（鳴らし方と、ミキサーの設定 3 通り。`engine_parity.py run`）と `PluginMixTest`（パラメータ、個別出力、状態の保存、キットの差し替え。Linux は、音を鳴らす処理の中でメモリの確保も解放もしないことも。Windows は、ミキサーの画面の操作と PNG も）、Linux は、メモリ検査（ASan と UBSan）を付けたビルドと、スレッドの検査（TSan）を付けたビルドでも `PluginMixTest` と `PluginJobTest`、macOS はコンパイルの確認。`transcribe-parity.yml` は、Windows と Linux で `TranscribeTest`・`AnalyzeStem`・`PluginJobTest` をビルドして、(1) 採譜を Python と比べ、(2) 別の ONNX Runtime を先に読み込んだ場面でも同じ結果になることを確かめ、(3) 解析の全体（ステム → 結果のフォルダ）を Python と比べ、(4) 3 分のステムの所要時間を測り（1 分を超えたら落とす）、(5) プロセッサーの裏の解析（キットの差し替え、中止、途中で閉じる）を通す。採譜の後の段（パート分け〜キット）の一致は `analyze-parity.yml`。参照実装の側（`analysis/drumeval/extract.py`、`mixer.py` など）だけを変えたときは `engine-parity.yml` が同じ一致の検査をする。Linux では画面のテストを除いた pluginval（`--skip-gui-tests`）が SUCCESS（2026-11-03、鳴らし方を変えた後の 2026-11-16 も。その回のこと。段階 3 の後は、Linux では通していない）。
+
+**CI で pluginval を呼ぶときの注意**（2026-12-06）: `pluginval.exe` はウィンドウを持つアプリで、PowerShell は、そういうプログラムを `&` だけで呼ぶと、終わるのを待たず、終了コードも受け取らない。このため、2026-12-06 まで、CI の段は pluginval が途中で落ちても緑のままだった。キットのエンジンを入れてからの 14 回のうち 2 回、「Automation」の検査の途中で落ちていた（差し替えで解放した後のキットを、鳴っている音が読む。直した。`docs/phase0/結果/2026-12-06_段階3_ミキサーと個別出力.md` の 7）。いまの段は:
+
+- 出力をパイプに通して終わるのを待ち、**終了コードが 0 で、出力に「SUCCESS」の行がある**ことの両方を確かめる。
+- 最初に、無いプラグインを検査させて、この確かめ方が失敗を拾えることを確かめる。
+- 乱数の種を変えて 5 回（`--random-seed`。前に落ちた 2 回の種と、毎回違う種で 3 回）。まれに落ちる不具合は、1 回では見逃す。
+- 手元で同じ種を試すなら: `pluginval --strictness-level 5 --validate-in-process --random-seed 0xfced9d --validate <.vst3>`。PowerShell では、CI と同じように、後ろに `2>&1 | Tee-Object -FilePath log.txt | Out-Host` を付けて終わるのを待たせ、`$LASTEXITCODE` を見る（落ちた回は −1073741819 ＝ アクセス違反、通った回は 0 で、最後に「SUCCESS」の行が出る）。
 
 ## ライセンスの注意
 
@@ -137,4 +263,14 @@ GitHub Actions（`.github/workflows/build.yml`）で Windows は pluginval、Lin
 - 所要時間（v5 の大きさのモデルで、3 分の曲が 1 分以内か）。
 - 実際の DAW の中での動き（ファイルを選ぶ窓、画面に落とす操作、プロジェクトの保存と開き直し、他のプラグインと同時に使ったときの ONNX Runtime の読み込み）。
 
-次は、段階 3（エンジン: パートごとの EQ・コンプ、バス、個別出力、`KitModel` の保存）と、段階 4（UI の最小版: ① 解析 ② キット の 2 画面、A/B ボタン、採譜の修正、MIDI の書き出し）。順番は `docs/plan/Phase1作業順.md`。
+段階 3（エンジン: 種類ごとの EQ・コンプ・音量・定位、個別出力、ミックスの保存）も、クラウドと CI で確かめられる所まで済んだ（`docs/phase0/結果/2026-12-06_段階3_ミキサーと個別出力.md`）。段階 3 の判定は「pluginval、主要 DAW で動く」。pluginval は、まれに落ちていた原因（上の「pluginval」の節）を直した後、CI の Windows で、強さ 5 の 5 回と強さ 10 が通っている。残るのは、実際の DAW での確認（`docs/phase0/手元での評価の手順.md` の 8）:
+
+- DAW が、個別の出力（Kick など）を有効にできるか。有効にして「個別出力」を入にすると、その種類がそこに出て、メインから抜けるか。
+- オートメーション（音量、EQ のつまみ）で、音が段にならないか。
+- プロジェクトの保存と開き直しで、ミックスと個別出力の入切が戻るか。
+- 音を鳴らしながら、キットを続けて読み直す、DAW のサンプリング周波数やバッファの大きさを変える、で落ちないか（直した不具合の確かめ）。
+- Windows の DAW の中での画面の見え方（字の大きさ、つまみ）。CI の成果物 `DrumSamplerPlugin-windows-screens` に、Windows で描いた PNG がある（配置は Linux と同じで、日本語は化けていない。カタカナが幅の狭い字で出る）。
+
+バスコンプ、リバーブ、センドは、段階 3 には入れていない（Phase 2 の「エフェクトの当てはめ」と一緒に入れる。当てはめる先は、いまのチェーン ＝ `analysis/drumeval/mixer.py`）。
+
+次は、段階 4（UI の最小版: ① 解析 ② キット の 2 画面、A/B ボタン、採譜の修正、MIDI の書き出し）。順番は `docs/plan/Phase1作業順.md`。

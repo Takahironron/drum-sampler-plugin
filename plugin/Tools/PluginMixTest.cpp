@@ -21,10 +21,12 @@
 //  11. キットの差し替えと、鳴っている音: pluginval の「Automation」と同じ手順（準備し直して 1 ブロックだけ、を繰り返す）。
 //      続けて差し替えても、鳴っている音のキットは、音が消えるまで残り、消えた後に解放される
 //  12. 音を鳴らす処理（processBlock）の中で、メモリを確保も解放もしない（glibc の Linux だけ。malloc と free の呼び出しを数える）
-//  13. 処理の重さ: 全部の種類の EQ とコンプを入れて、個別の出力も全部使ったときの、実時間に対する割合（目安を出す。25% を超えたら不合格）
+//  13. 処理の重さ: 全部の種類の EQ とコンプを入れて、個別の出力も全部使ったときの、実時間に対する割合（目安を出す。25% を超えたら不合格。
+//      検査を付けたビルドは、速さを見るビルドではないので、100% を超えたら不合格）
 //
-// メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）を付けたビルド（cmake -DDRUM_SANITIZE=ON）でも通す（CI の Linux）。
-// 読んではいけないメモリ（解放した後のキットなど）を読むと、その場で止まる。
+// メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer。cmake -DDRUM_SANITIZE=ON）を付けたビルドと、スレッドの検査
+// （ThreadSanitizer。-DDRUM_SANITIZE=thread）を付けたビルドでも通す（CI の Linux）。読んではいけないメモリ（解放した後のキットなど）を
+// 読むと、その場で止まる。2 つのスレッドが、鍵を掛けずに同じメモリを読み書きすると、警告が出て、終了コードが 0 でなくなる。
 //
 // 音は、このプログラムが作業フォルダに書くキット（種類ごとに、高さの違う減衰するサイン波）を使う。
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -52,8 +54,16 @@
 
 // ---- メモリの確保と解放の見張り（glibc だけ）: malloc の仲間と free を自分の関数に置き換えて、見張っている間の呼び出しを数える ----
 // operator new と delete も、JUCE の HeapBlock（AudioBuffer、Array、String）も、最後は malloc の仲間と free を呼ぶ。
-// メモリ検査（ASan）を付けたビルドでは、検査の側が malloc を置き換えるので、数えない。
-#if defined (__GLIBC__) && ! defined (__SANITIZE_ADDRESS__)
+// メモリ検査（ASan）やスレッドの検査（TSan）を付けたビルドでは、検査の側が malloc を置き換えるので、数えない
+// （置き換えが重なると、TSan のビルドは起動した所で落ちる）。検査を付けたことは、GCC はマクロで、Clang は __has_feature で知らせる。
+#if defined (__SANITIZE_ADDRESS__) || defined (__SANITIZE_THREAD__)
+ #define DRUM_BUILT_WITH_SANITIZER 1
+#elif defined (__has_feature)
+ #if __has_feature (address_sanitizer) || __has_feature (thread_sanitizer)
+  #define DRUM_BUILT_WITH_SANITIZER 1
+ #endif
+#endif
+#if defined (__GLIBC__) && ! defined (DRUM_BUILT_WITH_SANITIZER)
  #define DRUM_WATCH_ALLOCATIONS 1
  #include <cerrno>
 extern "C"
@@ -1223,7 +1233,7 @@ namespace
                    "ここまでの processBlock の中で、メモリを確保も解放もしていない（確保 " + std::to_string (allocated) + " 回、解放 " + std::to_string (freed) + " 回）");
         }
        #else
-        std::cout << "  （この環境では数えない。glibc の Linux で、メモリ検査を付けていないビルドだけ）" << std::endl;
+        std::cout << "  （この環境では数えない。glibc の Linux で、メモリ検査やスレッドの検査を付けていないビルドだけ）" << std::endl;
        #endif
 
         std::cout << "13. 処理の重さ" << std::endl;
@@ -1264,9 +1274,16 @@ namespace
             run(); // 1 回目は、慣らし
             const double took = std::min (run(), run());
             const double share = took / (numBlocks * blockSize / sampleRate);
-            check (loudest > 0.1 && share < 0.25,
+            // 検査を付けたビルドは、ふつうのビルドの 4〜13 倍の時間が掛かる（クラウドで、1.1% が、メモリ検査で 4.8%、スレッドの検査で 14.3%）。
+            // 計算機が遅い回に、検査と関係の無い所で落ちないように、実時間に間に合わないときだけ不合格にする
+           #if defined (DRUM_BUILT_WITH_SANITIZER)
+            const int limitPercent = 100;
+           #else
+            const int limitPercent = 25;
+           #endif
+            check (loudest > 0.1 && 100.0 * share < limitPercent,
                    "全部の種類の EQ とコンプを入れた 20 秒を、" + juce::String (took, 3).toStdString() + " 秒で処理（実時間の "
-                       + juce::String (100.0 * share, 2).toStdString() + "%。目安は 25% 未満）");
+                       + juce::String (100.0 * share, 2).toStdString() + "%。目安は " + std::to_string (limitPercent) + "% 未満）");
         }
 
         if (snapshotText.isNotEmpty())

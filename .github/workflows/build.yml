@@ -2,7 +2,8 @@
 # Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認、macOS は Phase 5 に備えたコンパイルの確認だけ。
 # Windows と Linux では、エンジンとミキサーを Python の参照実装と突き合わせ（engine_parity）、プロセッサーのパラメータ・個別出力・
 # 状態の保存を DAW 無しで確かめる（PluginMixTest）。Windows では、ミキサーの画面の操作も確かめて、画面を PNG に書く。
-# Linux では、メモリ検査（ASan と UBSan）を付けたビルドでも PluginMixTest を通す（sanitizers）。
+# Linux では、メモリ検査（ASan と UBSan）を付けたビルドと、スレッドの検査（TSan）を付けたビルドでも、PluginMixTest と、
+# 裏の解析のテスト（PluginJobTest）を通す（sanitizers）。
 name: build
 
 on:
@@ -217,13 +218,26 @@ jobs:
       - name: Plugin mixer (parameters, separate outputs, state, no allocation while processing)
         run: ./build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest build/plugin_mix_test
 
-  # メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）を付けて、プロセッサーのテストを通す。解放した後のメモリを読む、
-  # 配列の外を読み書きする、解放し忘れる、といった誤りを、その場で止めて見つける。ふつうのビルドでは、こういう誤りで落ちるかどうかが
-  # 運になる（2026-12-06: 差し替えで解放したキットを、フェードの途中の音が読んでいた。Windows の pluginval が 14 回のうち 2 回だけ落ちた）。
-  # PluginMixTest は、pluginval の「Automation」と同じ手順（準備し直して 1 ブロックだけ、を繰り返す）も通す
+  # 検査を付けたビルドで、プロセッサーのテスト（PluginMixTest）と、裏の解析のテスト（PluginJobTest）を通す。
+  # ・メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）: 解放した後のメモリを読む、配列の外を読み書きする、解放し忘れる、
+  #   といった誤りを、その場で止めて見つける。ふつうのビルドでは、こういう誤りで落ちるかどうかが運になる（2026-12-06: 差し替えで
+  #   解放したキットを、フェードの途中の音が読んでいた。Windows の pluginval が 14 回のうち 2 回だけ落ちた）。
+  # ・スレッドの検査（ThreadSanitizer）: 2 つのスレッドが、鍵を掛けずに同じメモリを読み書きする所を見つける（音を鳴らすスレッドと、
+  #   画面や裏の解析のスレッドの間）。ONNX Runtime は検査なしでビルドされた配布物なので、その内側の警告だけを除く
+  #   （plugin/Tools/tsan_suppressions.txt）。
+  # PluginMixTest は、pluginval の「Automation」と同じ手順（準備し直して 1 ブロックだけ、を繰り返す）も通す。
+  # PluginJobTest は、音を鳴らす処理を回したまま裏で解析して、キットの差し替え、途中で中止、解析の途中で閉じる、を通す
   sanitizers:
-    name: Linux (ASan + UBSan)
+    name: Linux (${{ matrix.name }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ASan + UBSan
+            sanitize: "ON"
+          - name: TSan
+            sanitize: thread
     steps:
       - uses: actions/checkout@v4
 
@@ -233,27 +247,65 @@ jobs:
           sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxinerama-dev \
             libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev
 
-      # ふつうのビルド（linux）とは、キャッシュを分ける（JUCE の道具のビルドの設定が違う）
+      # ふつうのビルド（linux）とは、キャッシュを分ける（JUCE の道具のビルドの設定が違う）。検査の種類ごとにも分ける
       - name: Cache JUCE and ONNX Runtime (FetchContent)
         uses: actions/cache@v4
         with:
           path: |
             build/_deps
             !build/_deps/onnxruntime_prebuilt-subbuild/**/*.zip
-          key: juce-ort-sanitizers-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt', 'plugin/cmake/**') }}
+          key: juce-ort-sanitizers-${{ matrix.sanitize }}-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt', 'plugin/cmake/**') }}
 
       - name: Configure
-        run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDRUM_SANITIZE=ON
+        run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDRUM_SANITIZE=${{ matrix.sanitize }}
 
       - name: Build
-        run: cmake --build build --target PluginMixTest
+        run: cmake --build build --target PluginMixTest PluginJobTest
 
-      # 誤りが 1 つでもあれば、その場で止まって、終了コードが 0 でなくなる。終わりに、解放し忘れも調べる
-      - name: Plugin mixer under the sanitizers
+      # 検査を付けたプログラムは、アドレスの乱数の幅（vm.mmap_rnd_bits）が 28 より広い Linux で、起動した所で止まることがあるという
+      # （要確認: 記憶にある話で、このランナーで止まるのを見たわけではない。念のための段。いまの値をログに出して、28 以下なら何もしない）
+      - name: Keep address-space randomisation within what the sanitizers handle
+        run: |
+          bits=$(sysctl -n vm.mmap_rnd_bits)
+          echo "vm.mmap_rnd_bits = $bits"
+          if [ "$bits" -gt 28 ]; then sudo sysctl vm.mmap_rnd_bits=28; fi
+
+      # メモリ検査は、誤りが 1 つでもあれば、その場で止まって、終了コードが 0 でなくなる。終わりに、解放し忘れも調べる。
+      # スレッドの検査は、警告を全部出してから、終了コード 66 で終わる（除外のファイルが読めないときは、始めに止まる）
+      - name: Plugin mixer under the sanitizer
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
         run: ./build/PluginMixTest_artefacts/Debug/PluginMixTest build/plugin_mix_test
+
+      # 裏の解析のテストに使うステム（16 秒の合成音。transcribe-parity で pipeline_parity.py が書くものと同じ。onnxruntime は要らない）
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Make a stem for the analysis job
+        run: |
+          pip install -r analysis/requirements.txt
+          mkdir -p "build/job_stem/日本語のフォルダ"
+          python - "build/job_stem/日本語のフォルダ/mono_44100.wav" <<'EOF'
+          import sys
+          sys.path.insert(0, "analysis")
+          import soundfile as sf
+          from transcribe_parity import make_stem
+
+          x, sr = make_stem("mono_44100", 16.0, 5)
+          sf.write(sys.argv[1], x, sr, subtype="PCM_16")
+          print(f"書き出した: {sys.argv[1]}（{len(x) / sr:.1f} 秒、{sr} Hz）")
+          EOF
+
+      - name: Plugin analysis job under the sanitizer
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
+        run: |
+          ./build/PluginJobTest_artefacts/Debug/PluginJobTest "build/job_stem/日本語のフォルダ/mono_44100.wav" \
+            analysis/models/crnn_synth_v0.onnx build/plugin_job_test --check-settings
 
   macos:
     name: macOS (compile check)

@@ -17,17 +17,32 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
-# メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）を付けてビルドする。確認用のプログラムを通して、解放した後のメモリを
-# 読む、配列の外を読み書きする、といった誤りを、その場で止めて見つける（GCC と Clang。CI の Linux で PluginMixTest を通す）。
+# 検査を付けてビルドする（確認用。GCC と Clang）。確認用のプログラムを通して、誤りをその場で止めて見つける。
+#   -DDRUM_SANITIZE=ON      メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）: 解放した後のメモリを読む、配列の外を
+#                           読み書きする、解放し忘れる、など。CI の Linux で PluginMixTest と PluginJobTest を通す
+#   -DDRUM_SANITIZE=thread  スレッドの検査（ThreadSanitizer）: 2 つのスレッドが、同期なしで同じ場所を読み書きする。
+#                           走らせるときは TSAN_OPTIONS=suppressions=plugin/Tools/tsan_suppressions.txt（ONNX Runtime の内側の警告を除く）
 #   cmake -S plugin -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDRUM_SANITIZE=ON
-#   cmake --build build-asan --target PluginMixTest
-option(DRUM_SANITIZE "メモリ検査（ASan と UBSan）を付けてビルドする（確認用）" OFF)
+#   cmake --build build-asan --target PluginMixTest PluginJobTest
+set(DRUM_SANITIZE "OFF" CACHE STRING "検査を付けてビルドする（確認用）: OFF、ON（ASan と UBSan）、thread（TSan）")
+set_property(CACHE DRUM_SANITIZE PROPERTY STRINGS OFF ON thread)
 if(DRUM_SANITIZE)
     if(MSVC)
         message(FATAL_ERROR "DRUM_SANITIZE は GCC と Clang で使う")
     endif()
-    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=address,undefined)
+    string(TOUPPER "${DRUM_SANITIZE}" DRUM_SANITIZE_KIND)
+    if(DRUM_SANITIZE_KIND STREQUAL "THREAD")
+        # -O1 が効くのは、解析のライブラリ（drum_analysis、drum_transcriber。スレッドの検査を付けると遅いので、少し最適化する）。
+        # JUCE を使う側（プラグインの本体、確認用のプログラム）は、JUCE の Debug の設定（-O0）が後ろに付くので、最適化なしのまま
+        add_compile_options(-fsanitize=thread -O1 -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=thread)
+    elseif(DRUM_SANITIZE_KIND MATCHES "^(ON|TRUE|YES|Y|1)$")
+        add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+        add_link_options(-fsanitize=address,undefined)
+    else()
+        # 知らない値を、黙ってメモリ検査として扱わない（「スレッドの検査を通した」つもりで、別の検査を通していた、にならないように）
+        message(FATAL_ERROR "DRUM_SANITIZE は OFF、ON、thread のどれか（渡された値: ${DRUM_SANITIZE}）")
+    endif()
 endif()
 
 set(JUCE_GIT_TAG "8.0.15" CACHE STRING "取ってくる JUCE のタグ")
