@@ -187,6 +187,8 @@ def save_hits_midi(hits: Iterable[Hit], path: str | Path, bpm: float = 120.0, of
     DAW に読み込んで元の音と並べて確かめたり、キットを読み込んだプラグインを鳴らしたりするのに使う。強さが無い打は 100。
     `offset_sec` を足すと、切り出した区間の時刻をファイルの先頭からの時刻に戻せる。
     時刻の刻みは 1 拍の 960 分の 1（120 BPM で約 0.5 ms）。
+    プラグイン側（C++ の `plugin/Source/Analysis/MidiFile.cpp` の `hitsToMidi`）が、同じバイト列のファイルを書く
+    （`analysis/analyze_parity.py` で突き合わせる）。変えるときは両方を変える。
     """
     import mido
 
@@ -197,7 +199,7 @@ def save_hits_midi(hits: Iterable[Hit], path: str | Path, bpm: float = 120.0, of
     tr.append(mido.MetaMessage("set_tempo", tempo=mido.bpm2tempo(bpm), time=0))
     events = []
     for h in hits:
-        tick = int(round((h.time + offset_sec) * bpm / 60.0 * tpb))
+        tick = max(0, int(round((h.time + offset_sec) * bpm / 60.0 * tpb)))  # 先頭より前の時刻は、先頭に寄せる
         note = COARSE_TO_NOTE.get(to_coarse(h.cls), 39)
         vel = h.velocity or 100
         events.append((tick, 1, mido.Message("note_on", channel=9, note=note, velocity=vel, time=0)))

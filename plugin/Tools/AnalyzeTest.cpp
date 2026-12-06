@@ -2,11 +2,12 @@
 // 確認用のプログラム（DAW 無しで解析を通す）。JUCE も ONNX Runtime も使わない（打点は Python かプラグインの採譜が出したものを渡す）。
 //
 // 使い方:
-//   AnalyzeTest <in.wav> <hits.csv> <出力フォルダ> [--threads N] [--kit-size N] [--wav]
+//   AnalyzeTest <in.wav> <hits.csv> <出力フォルダ> [--threads N] [--kit-size N] [--midi-offset 秒] [--wav]
 //
 // hits.csv は 1 行 1 打の「時刻（秒）,種類（kick／snare／hihat／tom／cymbal）」。数で始まらない行（見出し）は読み飛ばす。
 // 出力フォルダにできるもの:
-//   kit/             キット（kit.json と WAV。Python の save_kit と同じ形式。プラグインと Python がそのまま読める）
+//   kit/             解析の結果のフォルダ（kit.json と WAV、hits.mid、analysis.json。Python の save_analysis と同じ形。
+//                    プラグインと Python がそのまま読める）。--midi-offset の秒数は、hits.mid の時刻に足す
 //   hits.csv         合わせ直した打点（時刻,種類,強さ,ピーク dB,分離の確からしさ）。値の無い欄は空
 //   kit_samples.f64  キットの音（float64。丸める前の値。info.json の kit_lengths の順に並べたもの）
 //   parts.f64        パート別の波形（float64。info.json の names の順に、1 パートずつ並べたもの。最後は残差）
@@ -16,8 +17,8 @@
 //   <パート>.wav     --wav を付けたとき（聞く用。32 bit 浮動小数点）
 //
 // Python の参照実装（analysis/drumeval/analyzer.py の analyze）と突き合わせるためのもの（analysis/analyze_parity.py）。
+#include "../Source/Analysis/AnalysisFile.h"
 #include "../Source/Analysis/Analyzer.h"
-#include "../Source/Analysis/KitFile.h"
 #include "../Source/Analysis/Parallel.h"
 #include "WavFile.h"
 
@@ -75,6 +76,7 @@ int main (int argc, char** argv)
     std::vector<std::string> positional;
     AnalysisOptions options;
     bool writeWavs = false;
+    double midiOffset = 0.0;
     for (int i = 1; i < argc; ++i)
     {
         const std::string arg = argv[i];
@@ -82,6 +84,8 @@ int main (int argc, char** argv)
             options.numThreads = std::atoi (argv[++i]);
         else if (arg == "--kit-size" && i + 1 < argc)
             options.kitSize = std::atoi (argv[++i]);
+        else if (arg == "--midi-offset" && i + 1 < argc)
+            midiOffset = std::strtod (argv[++i], nullptr);
         else if (arg == "--wav")
             writeWavs = true;
         else
@@ -89,7 +93,7 @@ int main (int argc, char** argv)
     }
     if (positional.size() != 3)
     {
-        std::cerr << "使い方: AnalyzeTest <in.wav> <hits.csv> <出力フォルダ> [--threads N] [--kit-size N] [--wav]\n";
+        std::cerr << "使い方: AnalyzeTest <in.wav> <hits.csv> <出力フォルダ> [--threads N] [--kit-size N] [--midi-offset 秒] [--wav]\n";
         return 2;
     }
     const std::filesystem::path wavPath (positional[0]), hitsPath (positional[1]), outDir (positional[2]);
@@ -164,10 +168,12 @@ int main (int argc, char** argv)
         }
     }
 
-    // キット（製品の形式と、丸める前の値）
-    if (! saveKit (analysis.kit, outDir / "kit", error))
+    // キット・MIDI・まとめ（製品の形式）と、キットの音の丸める前の値
+    AnalysisFileInfo fileInfo;
+    fileInfo.offsetSec = midiOffset;
+    if (! saveAnalysis (analysis, outDir / "kit", fileInfo, error))
     {
-        std::cerr << "キットを書けない: " << error << "\n";
+        std::cerr << "解析の結果を書けない: " << error << "\n";
         return 1;
     }
     size_t numKitSamples = 0;

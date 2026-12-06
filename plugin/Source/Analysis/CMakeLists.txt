@@ -38,6 +38,11 @@ add_library(drum_analysis STATIC
     Analyzer.h
     KitFile.cpp
     KitFile.h
+    MidiFile.cpp
+    MidiFile.h
+    AnalysisFile.cpp
+    AnalysisFile.h
+    JsonText.h
 )
 target_include_directories(drum_analysis PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(drum_analysis PUBLIC cxx_std_17)

@@ -22,6 +22,7 @@
     - 打点: 数、種類、強さ（1〜127。同じ値）、時刻、ピーク（dB）、分離の確からしさ、音が無くて除いた打の数
     - キット: 選んだ音（元の時刻）、波形（丸める前の値）、ピーク、特徴、特徴の平均と標準偏差、強さの範囲、
       書き出したファイル（`kit.json` と 24 bit の WAV。C++ の `saveKit` と Python の `save_kit`）
+    - 打点の MIDI（`hits.mid`。バイト列が同じか。C++ の `hitsToMidi` と Python の `save_hits_midi`）と、まとめ（`analysis.json`）
   倍精度どうしで、差は丸めの分だけのはず（足す順や、対数・三角関数の最後の桁の違い）。
 """
 
@@ -38,8 +39,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit  # noqa: E402
-from drumeval.analyzer import analyze  # noqa: E402
-from drumeval.extract import save_kit  # noqa: E402
+from drumeval.analyzer import analyze, save_analysis  # noqa: E402
 from drumeval.labels import COARSE_CLASSES, load_hits, load_hits_csv, to_coarse  # noqa: E402
 from drumeval.synth import random_pattern, render  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
@@ -48,6 +48,7 @@ WAVE_TOLERANCE = 1e-9  # 波形の差の上限（振幅 1 に対して）。丸�
 STATS_TOLERANCE = 1e-8  # kept／claimed の差の上限（その曲の最大値に対する比）
 TIME_TOLERANCE = 1e-9  # 打点の時刻の差の上限（秒）
 VALUE_TOLERANCE = 1e-8  # ピーク（dB）、分離の確からしさ、特徴、強さの範囲の差の上限
+MIDI_OFFSETS = {"fewtoms_48000": 1.25}  # hits.mid の時刻に足す秒数（解析した区間がファイルの途中から始まるとき）。書いていないステムは 0
 SYNTH_STEMS = (("toms_44100", 20.0), ("fewtoms_48000", 12.0), ("small_22050", 9.0))  # (名前_サンプリング周波数, 秒)
 
 
@@ -111,8 +112,10 @@ def python_reference(work: Path, name: str) -> dict:
         hit_levels=_or_nan(a.levels_db), hit_confidence=_or_nan(a.confidence),
         kit_samples=np.concatenate(kit_samples) if kit_samples else np.zeros(0),
     )
-    save_kit(a.kit, work / f"python_kit_{name}")
-    meta = {"sr": sr, "seconds": a.duration, "names": names, "hits": len(a.hits), "dropped": a.n_dropped,
+    # キット・MIDI・まとめ（製品の形式）。MIDI の時刻に足す秒数は、1 本だけ 0 でない値にする（その経路も通す）
+    midi_offset = MIDI_OFFSETS.get(name, 0.0)
+    save_analysis(a, work / f"python_kit_{name}", offset_sec=midi_offset)
+    meta = {"sr": sr, "seconds": a.duration, "names": names, "hits": len(a.hits), "dropped": a.n_dropped, "midi_offset": midi_offset,
             "kit_lengths": {c: [int(s.size) for layer in layers for s in layer.samples] for c, layers in a.kit.parts.items()},
             "timings_sec": a.timings}
     (work / f"python_{name}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -230,6 +233,36 @@ def _compare_kit(work: Path, name: str, ref, cpp_dir: Path, info: dict, meta: di
                       f"24 bit の WAV で値の違うサンプル {n_wav_diff} / {n_wav}")
 
 
+def _compare_files(work: Path, name: str, cpp_dir: Path) -> tuple[list[str], str]:
+    """`hits.mid`（バイト列が同じか）と `analysis.json`（所要時間のほかの値が同じか）。"""
+    problems: list[str] = []
+    py_dir, cpp_kit_dir = work / f"python_kit_{name}", cpp_dir / "kit"
+    want_mid, got_mid = (py_dir / "hits.mid").read_bytes(), (cpp_kit_dir / "hits.mid").read_bytes() if (cpp_kit_dir / "hits.mid").exists() else b""
+    if got_mid != want_mid:
+        n_diff = sum(a != b for a, b in zip(got_mid, want_mid)) + abs(len(got_mid) - len(want_mid))
+        problems.append(f"hits.mid が違う（C++ {len(got_mid)} バイト、Python {len(want_mid)} バイト、違うバイト {n_diff}）")
+    if not (cpp_kit_dir / "analysis.json").exists():
+        return problems + ["analysis.json が無い"], ""
+    want = json.loads((py_dir / "analysis.json").read_text(encoding="utf-8"))
+    got = json.loads((cpp_kit_dir / "analysis.json").read_text(encoding="utf-8"))
+    if set(got) != set(want):
+        problems.append(f"analysis.json の項目が違う（C++ {sorted(got)}、Python {sorted(want)}）")
+    for key in ("sr", "offset_sec", "model", "hits", "dropped_silent_hits", "kit"):
+        if got.get(key) != want[key]:
+            problems.append(f"analysis.json の {key} が違う（C++ {got.get(key)}、Python {want[key]}）")
+    if abs(got.get("seconds", -1.0) - want["seconds"]) > 1e-12:
+        problems.append("analysis.json の seconds が違う")
+    # 丸めた値（確からしさの中央値は小数 3 桁、強さの範囲は 2 桁）。丸める前の差は 1e-9 程度なので、まず同じ値になる
+    for key, step in (("confidence_median", 0.001), ("level_range_db", 0.01)):
+        if set(got.get(key, {})) != set(want[key]):
+            problems.append(f"analysis.json の {key} の種類が違う")
+        elif (d := max((_max_diff(got[key][c], want[key][c]) for c in want[key]), default=0.0)) > step + 1e-9:
+            problems.append(f"analysis.json の {key} の差 {d:.3g}")
+    if set(got.get("timings_sec", {})) != set(want["timings_sec"]):
+        problems.append(f"analysis.json の timings_sec の項目が違う（C++ {sorted(got.get('timings_sec', {}))}）")
+    return problems, f"hits.mid {len(want_mid)} バイト: {'同じ' if got_mid == want_mid else '違う'}、analysis.json: {'同じ' if not problems else '違う'}"
+
+
 def compare(work: Path, name: str) -> tuple[bool, str]:
     ref = np.load(work / f"python_{name}.npz")
     meta = json.loads((work / f"python_{name}.json").read_text(encoding="utf-8"))
@@ -259,7 +292,8 @@ def compare(work: Path, name: str) -> tuple[bool, str]:
         if not d <= STATS_TOLERANCE:
             problems.append(f"{key} の差 {d:.2e} > {STATS_TOLERANCE:g}")
     lines = [f"{name}: {info['seconds']:.1f} 秒、パート {len(names)}: 波形の差の最大 {d_wave:.2e}、kept／claimed の差の最大（比） {d_stats:.2e}"]
-    for found, line in (_compare_hits(ref, cpp_dir, info, meta), _compare_kit(work, name, ref, cpp_dir, info, meta)):
+    for found, line in (_compare_hits(ref, cpp_dir, info, meta), _compare_kit(work, name, ref, cpp_dir, info, meta),
+                        _compare_files(work, name, cpp_dir)):
         problems += found
         if line:
             lines.append("    " + line)
@@ -295,6 +329,8 @@ def cmd_run(work: Path, tool: Path, seed: int, stems_dir: Path | None, max_stems
         return 1
     for name in stem_names(work):
         cmd = [str(tool), str(work / f"{name}.wav"), str(work / f"{name}_hits.csv"), str(work / f"cpp_{name}")]
+        if MIDI_OFFSETS.get(name):
+            cmd += ["--midi-offset", repr(MIDI_OFFSETS[name])]
         if threads > 0:
             cmd += ["--threads", str(threads)]
         r = subprocess.run(cmd)
