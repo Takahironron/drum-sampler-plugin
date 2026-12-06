@@ -48,7 +48,7 @@
 - 解析は Python（PyTorch、librosa など）で試作し、精度を確かめてから C++／ONNX に移す。音源側は最初から JUCE で書く。
 - pluginval で VST3 を自動検査、GitHub Actions で Windows と macOS のビルド、解析の精度は固定の評価用ステム集で毎回測る（回帰テスト）。回帰テストは CI の analysis-regression（StemGMD 12 曲と E-GMD 14 本。基準は `analysis/regression_baseline.json`、比べるのは `analysis/check_regression.py`）。解析を直して数字が良くなったら、`--update` で基準を更新してコミットする。
 - Takahiro の評価用ステム（区分 A、CD 曲）はクラウドに無い。パート分け・切り出し・再現を変えるときは、先にクラウドで E-GMD と StemGMD の標本（下の表）で前後を測り、それから Takahiro に区分 A での実行と聞き比べを頼む。
-- **プラグインで鳴る音は、MIDI（時刻・種類・強さ）だけでキットを鳴らした音。** 物差しは `run_eval.py` の「MIDI だけで鳴らす」（`rerender_midi.wav`。キットは `extract.build_kit_by_level`）。方式 C（`rerender_parts.wav`）は MIDI に無い情報を使う（打ごとの音色と、位置の合わせ直し。距離は代表音の選びの乱数で、12 曲平均が ±0.03 揺れる）。キックやスネアだけの違いは、混ざった音の距離ではなく表の「種類ごとの距離」で見る。鳴らし方の決まり（キットと MIDI の約束）は `analysis/README.md`。Python の `render_midi` と C++ の `SampleEngine` は 1 サンプル単位で一致させてあり（CI の engine-parity）、変えるときは両方を変える。採譜の入口（間引き・対数メル・打点を拾う）も Python（`drumeval/features.py`、`infer.py`）と C++（`plugin/Source/Analysis/`）で一致させてある（CI の transcribe-parity）。採譜の後の段（パート分け、打点の合わせ直し、切り出し、キット、強さ）も Python（`drumeval/analyzer.py` の `analyze`）と C++（`plugin/Source/Analysis/` の `analyze`）で一致させてある（CI の analyze-parity。打の数・種類・強さとキットの音の選びは同じ、時刻と波形の差は丸めの分だけ）。変えるときは両方を変える。
+- **プラグインで鳴る音は、MIDI（時刻・種類・強さ）だけでキットを鳴らした音。** 物差しは `run_eval.py` の「MIDI だけで鳴らす」（`rerender_midi.wav`。キットは `extract.build_kit_by_level`）。方式 C（`rerender_parts.wav`）は MIDI に無い情報を使う（打ごとの音色と、位置の合わせ直し。距離は代表音の選びの乱数で、12 曲平均が ±0.03 揺れる）。キックやスネアだけの違いは、混ざった音の距離ではなく表の「種類ごとの距離」で見る。鳴らし方の決まり（キットと MIDI の約束）は `analysis/README.md`。Python の `render_midi` と C++ の `SampleEngine` は 1 サンプル単位で一致させてあり（CI の engine-parity）、変えるときは両方を変える。採譜の入口（間引き・対数メル・打点を拾う）も Python（`drumeval/features.py`、`infer.py`）と C++（`plugin/Source/Analysis/`）で一致させてある（CI の transcribe-parity）。採譜の後の段（パート分け、打点の合わせ直し、切り出し、キット、強さ）も Python（`drumeval/analyzer.py` の `analyze`）と C++（`plugin/Source/Analysis/` の `analyze`）で一致させてある（CI の analyze-parity。打の数・種類・強さとキットの音の選びは同じ、時刻と波形の差は丸めの分だけ）。変えるときは両方を変える。プラグインの「ステムを解析」が通る経路の全体（音声ファイルの読み方、モデルの json、結果のフォルダ `kit.json`・WAV・`hits.mid`・`analysis.json`）も、Python（`analyze_stem.py` と同じ `analyze` → `save_analysis`）と C++（`plugin/Source/StemAnalysis.cpp` の `analyzeStem`）で一致させてある（CI の transcribe-parity の中の pipeline parity。24 bit の WAV は全サンプルが同じ値、`hits.mid` は同じバイト列）。
 - **E-GMD の配布物は、正解の MIDI と音がファイルごとにずれているものがある**（test 分割の全部 5,271 本で、31% が 10 ms 以上、9% が 50 ms 以上）。学習と採点の前に `analysis/egmd_offsets.py` で測って直す（`label_offsets.csv`、評価用フォルダは `label_offset.txt`）。v5 までのモデルは直さないラベルで学習した。v5 の M0-1（E-GMD test の 60 本）は、直さない正解で 0.773、直した正解で 0.819（2026-11-17）。これは曲ごとの平均（その種類の打が無い曲を 0 か 1 と数える）で、打をまとめて数えると 0.898（2026-12-06）。`eval_egmd.py` は両方を出す。打をまとめた値を主に見る。これより前の記録の E-GMD の数字は、直さない正解のもの。`train_transcriber.py` は、使うトラックにずれを測っていないものがあると学習を始めない。
 
 ### 機能の網羅（計画書4章）
@@ -102,6 +102,8 @@
 - **実時間処理**: オーディオスレッドでメモリの確保、ロック、ファイル入出力、推論をしない。
 - **ONNX Runtime のテレメトリを切る**: 公式の配布物（C++ 版も pip 版も、1.31.0 で確認）は、利用状況を Microsoft に送る機能が既定で有効。Python では `onnxruntime` を直接 import せず `drumeval.infer.import_onnxruntime` を使う。C++ は `loadOnnxRuntime`（`OnnxRuntimeLoader`）が読み込みの前に環境変数を置き、`Transcriber` が API でも切る（Windows の配布物は方式が違い、API の方が効く。`docs/phase0/ライセンス一覧.md` の 6）。
 - **ONNX Runtime にリンクしない**: プラグインは DAW のプロセスの中で動くので、リンクすると Windows の System32 の古い `onnxruntime.dll` や他のプラグインの版を掴む。`loadOnnxRuntime` で、プラグインの本体の隣に置いたライブラリを絶対パスで読み込む（ビルドが写す）。ONNX Runtime のヘッダーを読む .cpp は `drum_transcriber`（`ORT_API_MANUAL_INIT` を定義）に入れる。
+- **解析は裏のスレッドで、止められる形で**: プラグインの解析は `AnalysisJob`（`plugin/Source/AnalysisJob.*`）が裏のスレッドで動かす。止めるとき（中止、プラグインを閉じる）は、合図を出して止まるのを待つ（スレッドを強制終了しない）。解析に段を足すときは、進み具合を受け取る関数を呼んで、false が返ったら止める（いまは、3 分の曲で中止が 0.4 秒で効く。中止と、解析の途中で閉じる場面は、CI の `plugin/Tools/PluginJobTest.cpp` が毎回通す）。
+- **JUCE に渡す日本語の文字列は `drum::utf8()` を通す**（`plugin/Source/Text.h`）: `juce::String ("日本語")`、`"日本語" + juce::String`、`juce::TextButton { "日本語" }` は、バイト列を ASCII として読むので文字化けする。確認用のプログラムの出力は、UTF-8 の `std::string` のまま `std::cout` に書く（Windows は `Tools/Console.h` の `useUtf8Console`、引数は `wmain` で受ける）。
 - 範囲が膨らんだら、追加の要望は機能 C に入れて次の版で判断する（R6）。
 
 ## 資料の場所
@@ -124,7 +126,9 @@
 | Python と C++ のエンジンの一致の検査 | `analysis/engine_parity.py`（CI: `build.yml` の Linux、`engine-parity.yml`） |
 | Python と C++ の採譜の一致の検査 | `analysis/transcribe_parity.py`、`plugin/Tools/TranscribeTest.cpp`（CI: `transcribe-parity.yml`、Windows と Linux） |
 | Python と C++ の解析（パート分け〜キット）の一致の検査 | `analysis/analyze_parity.py`、`plugin/Tools/AnalyzeTest.cpp`（CI: `analyze-parity.yml`、Windows と Linux） |
-| JUCE のプラグイン（kit.json を読んで MIDI で鳴らす。解析の C++ 版は `plugin/Source/Analysis/`。プラグイン本体からはまだ呼んでいない） | `plugin/`（`plugin/README.md`） |
+| Python と C++ の解析の全体（ステム → 結果のフォルダ）の一致の検査と、3 分のステムの所要時間（1 分以内） | `analysis/pipeline_parity.py`（`run`、`time`）、`plugin/Tools/AnalyzeStem.cpp`（CI: `transcribe-parity.yml`、Windows と Linux） |
+| プラグインの裏の解析（キットの差し替え、中止、解析の途中で閉じる）の確認。画面の PNG も書ける | `plugin/Tools/PluginJobTest.cpp`（CI: `transcribe-parity.yml`、Windows と Linux） |
+| JUCE のプラグイン（ステムを裏のスレッドで解析してキットを作り、MIDI で鳴らす。kit.json も読める。解析の C++ 版は `plugin/Source/Analysis/`、通しの関数は `plugin/Source/StemAnalysis.*`、裏のスレッドは `AnalysisJob.*`。採譜モデルはまだ同梱せず、画面で選ぶ） | `plugin/`（`plugin/README.md`） |
 | 市販ドラム音源の機能比較（25製品×32機能、出典48件、ジャンル別キット） | `docs/research/ドラム音源_機能比較.xlsx` |
 | 物理モデリング系プラグイン46件＋D3 先行事例の比較 | `docs/research/ドラム音源プラグイン比較.xlsx`（生成スクリプトは無い。元データは D1_products.md の表A〜C） |
 | 機能比較 Excel の生成スクリプト（データはスクリプト内） | `scripts/build_feature_matrix.py`（`pip install openpyxl` の後 `python scripts/build_feature_matrix.py`） |
