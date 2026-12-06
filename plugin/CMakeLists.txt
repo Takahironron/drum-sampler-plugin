@@ -67,11 +67,14 @@ juce_add_plugin(DrumSamplerPlugin
     VST3_CATEGORIES             Instrument Drum Sampler
 )
 
-target_sources(DrumSamplerPlugin PRIVATE
+# プラグインのソース（確認用のプログラム PluginJobTest も同じものを使う）
+set(DRUM_PLUGIN_SOURCES
     Source/PluginProcessor.cpp
     Source/PluginProcessor.h
     Source/PluginEditor.cpp
     Source/PluginEditor.h
+    Source/AnalysisJob.cpp
+    Source/AnalysisJob.h
     Source/BuiltInSounds.cpp
     Source/BuiltInSounds.h
     Source/KitModel.cpp
@@ -82,6 +85,7 @@ target_sources(DrumSamplerPlugin PRIVATE
     Source/StemAnalysis.h
     Source/Text.h
 )
+target_sources(DrumSamplerPlugin PRIVATE ${DRUM_PLUGIN_SOURCES})
 drum_use_utf8(DrumSamplerPlugin)
 
 target_compile_definitions(DrumSamplerPlugin PUBLIC
@@ -134,3 +138,13 @@ target_compile_definitions(AnalyzeStem PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=
 target_link_libraries(AnalyzeStem PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 drum_use_utf8(AnalyzeStem)
 drum_copy_onnxruntime(AnalyzeStem)
+
+# プラグインのプロセッサーを画面なしで動かして、裏の解析（AnalysisJob）を通す確認用のコンソールプログラム:
+# 解析 → キットの差し替え、途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ。
+#   cmake --build build --target PluginJobTest
+juce_add_console_app(PluginJobTest PRODUCT_NAME "PluginJobTest")
+target_sources(PluginJobTest PRIVATE Tools/PluginJobTest.cpp ${DRUM_PLUGIN_SOURCES})
+target_compile_definitions(PluginJobTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="DrumSamplerPlugin")
+target_link_libraries(PluginJobTest PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+drum_use_utf8(PluginJobTest)
+drum_copy_onnxruntime(PluginJobTest)

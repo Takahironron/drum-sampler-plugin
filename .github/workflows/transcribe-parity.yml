@@ -1,6 +1,7 @@
 # プラグイン側の採譜（C++: 間引き → 対数メル → ONNX Runtime → 打点を拾う）と、解析の全体（音声ファイルを読む → 採譜 →
 # パート分け → 切り出し → キット → 結果のフォルダ。プラグインの「ステムを解析」と同じ処理）が、Python の参照実装と同じ結果を
-# 出すかを確かめる。
+# 出すかを確かめる。プラグインのプロセッサーを画面なしで動かして、裏のスレッドでの解析（キットの差し替え、途中で中止、
+# 解析の途中で閉じる）も確かめる。
 # Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認。
 name: transcribe-parity
 
@@ -8,14 +9,8 @@ on:
   push:
     branches: ["main", "claude/**"]
     paths:
-      - "plugin/Source/Analysis/**"
-      - "plugin/Source/StemAnalysis.*"
-      - "plugin/Source/Text.h"
-      - "plugin/Tools/TranscribeTest.cpp"
-      - "plugin/Tools/AnalyzeStem.cpp"
-      - "plugin/Tools/Console.h"
-      - "plugin/CMakeLists.txt"
-      - "plugin/cmake/**"
+      - "plugin/**"
+      - "!plugin/**/*.md"
       - "analysis/drumeval/**"
       - "analysis/stft_distance.py"
       - "analysis/requirements.txt"
@@ -26,14 +21,8 @@ on:
       - ".github/workflows/transcribe-parity.yml"
   pull_request:
     paths:
-      - "plugin/Source/Analysis/**"
-      - "plugin/Source/StemAnalysis.*"
-      - "plugin/Source/Text.h"
-      - "plugin/Tools/TranscribeTest.cpp"
-      - "plugin/Tools/AnalyzeStem.cpp"
-      - "plugin/Tools/Console.h"
-      - "plugin/CMakeLists.txt"
-      - "plugin/cmake/**"
+      - "plugin/**"
+      - "!plugin/**/*.md"
       - "analysis/drumeval/**"
       - "analysis/stft_distance.py"
       - "analysis/requirements.txt"
@@ -73,8 +62,8 @@ jobs:
       - name: Configure
         run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
-      - name: Build TranscribeTest and AnalyzeStem
-        run: cmake --build build --target TranscribeTest AnalyzeStem
+      - name: Build TranscribeTest, AnalyzeStem and PluginJobTest
+        run: cmake --build build --target TranscribeTest AnalyzeStem PluginJobTest
 
       - uses: actions/setup-python@v5
         with:
@@ -99,6 +88,13 @@ jobs:
       - name: Pipeline parity (stem → kit folder)
         run: python analysis/pipeline_parity.py run build/pipeline_parity --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem
 
+      # プラグインのプロセッサーを画面なしで動かす（DAW の代わり）: 音を鳴らす処理を回したまま裏で解析 → キットの差し替え、
+      # 途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ。ステムは、上の検査が作った 16 秒の合成音
+      - name: Plugin analysis job (background thread, cancel, close while analysing)
+        run: |
+          build/PluginJobTest_artefacts/Release/PluginJobTest "build/pipeline_parity/日本語のフォルダ/mono_44100.wav" \
+            analysis/models/crnn_synth_v0.onnx build/plugin_job_test
+
   windows:
     name: Windows（C++ の採譜 vs Python）
     runs-on: windows-2022
@@ -119,8 +115,8 @@ jobs:
       - name: Configure
         run: cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
 
-      - name: Build TranscribeTest and AnalyzeStem
-        run: cmake --build build --config Release --target TranscribeTest AnalyzeStem
+      - name: Build TranscribeTest, AnalyzeStem and PluginJobTest
+        run: cmake --build build --config Release --target TranscribeTest AnalyzeStem PluginJobTest
 
       - uses: actions/setup-python@v5
         with:
@@ -153,4 +149,12 @@ jobs:
         shell: pwsh
         run: |
           python analysis/pipeline_parity.py run build/pipeline_parity --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # プラグインのプロセッサーを画面なしで動かす（DAW の代わり）: 音を鳴らす処理を回したまま裏で解析 → キットの差し替え、
+      # 途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ。ステムは、上の検査が作った 16 秒の合成音
+      - name: Plugin analysis job (background thread, cancel, close while analysing)
+        shell: pwsh
+        run: |
+          & "build/PluginJobTest_artefacts/Release/PluginJobTest.exe" "build/pipeline_parity/日本語のフォルダ/mono_44100.wav" analysis/models/crnn_synth_v0.onnx build/plugin_job_test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

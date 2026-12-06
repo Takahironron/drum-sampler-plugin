@@ -5,9 +5,12 @@
 #include "Analysis/OnnxRuntimeLoader.h"
 #include "Text.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <exception>
+#include <new>
 #include <numeric>
 #include <string>
 

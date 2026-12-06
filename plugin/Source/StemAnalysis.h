@@ -24,9 +24,12 @@ namespace drum
     /** モデルの json（.onnx と同じ名前の .json。対数メルの設定、種類、しきい値）を読む。Python の `drumeval.infer.load_meta` と同じ。 */
     bool readModelInfo (const juce::File& jsonFile, analysis::ModelInfo& info, juce::String& error);
 
+    /** 解析できるステムの長さの上限（秒）。パート分けが、3 分のステムで 0.6〜0.8 GB のメモリを使う（長さに比例する）。 */
+    constexpr double maxStemSeconds = 600.0;
+
     /** 音声ファイルを、モノラル（チャンネルの平均）の倍精度で読む。WAV と FLAC は、Python の `load_mono`（libsndfile）と同じ値になる
         （整数の形式は 2^(bit 数 − 1) で割るだけで、単精度を経由しない）。`maxSeconds` より長いファイルは、読まずに失敗にする。 */
-    bool readMono (const juce::File& file, std::vector<double>& mono, int& sampleRate, juce::String& error, double maxSeconds = 1200.0);
+    bool readMono (const juce::File& file, std::vector<double>& mono, int& sampleRate, juce::String& error, double maxSeconds = maxStemSeconds);
 
     /** juce::File → std::filesystem::path（Windows は UTF-16、ほかは UTF-8。日本語のパスをそのまま渡す）。空の File は空のパス。 */
     std::filesystem::path toStdPath (const juce::File& file);

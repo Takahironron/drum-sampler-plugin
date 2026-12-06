@@ -1,0 +1,275 @@
+// プラグインのプロセッサーを画面なしで動かして、裏の解析（Source/AnalysisJob）を通す確認用のプログラム（DAW の代わり）。
+//
+// 使い方:
+//   PluginJobTest <ステム（WAV。10 秒以上）> <model.onnx> <作業フォルダ> [--snapshots <フォルダ>]
+//
+// `--snapshots` を付けると、画面（PluginEditor）も作り、各場面の見た目を PNG に書く（DAW 無しで画面を確かめる。
+// Linux は X サーバーが要るので、画面の無い機械では `xvfb-run -a PluginJobTest …`）。
+//
+// 確かめること（1 つでも外れたら終了コード 1）:
+//   1. 解析を始めると、音を鳴らす処理（processBlock。別のスレッドで回し続ける）を止めずに裏で進み、進み具合が増えていき、
+//      終わるとキットが差し替わって、MIDI で鳴る
+//   2. 途中で中止すると、すぐ止まり、キットは前のまま、結果のフォルダはできない
+//   3. 解析の途中でプロセッサーを壊しても（DAW でプラグインを閉じる場面）、止まるのを待って、落ちない
+//   4. 採譜モデルが無い、ステムが音声ファイルでない、のときは、理由の付いた失敗になる
+//
+// ONNX Runtime は、このプログラムの隣に置いた共有ライブラリを読み込む（ビルドが写す）。
+#include <juce_audio_utils/juce_audio_utils.h>
+
+#include "../Source/PluginProcessor.h"
+#include "../Source/Text.h"
+#include "Console.h"
+
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+
+namespace
+{
+    int failures = 0;
+
+    // 文は UTF-8 の std::string で組み立てる（juce::String (const char*) は ASCII として読むので、日本語をそのまま渡さない）
+    void check (bool ok, const std::string& what)
+    {
+        std::cout << (ok ? "  ○ " : "  × ") << what << std::endl;
+        if (! ok)
+            ++failures;
+    }
+
+    std::string text (const juce::String& s) { return s.toStdString(); }
+    std::string number (double value, int decimals) { return juce::String (value, decimals).toStdString(); }
+
+    double nowSeconds() { return juce::Time::getMillisecondCounterHiRes() / 1000.0; }
+
+    /** 音を鳴らすスレッドの代わり: processBlock を回し続け、ときどきノートを入れる。出力のピークと、回した回数を覚える。 */
+    class AudioRunner
+    {
+    public:
+        explicit AudioRunner (DrumSamplerAudioProcessor& p) : processor (p), thread ([this] { run(); }) {}
+
+        ~AudioRunner()
+        {
+            stop.store (true);
+            thread.join();
+        }
+
+        int blocks() const noexcept { return numBlocks.load(); }
+        float takePeak() noexcept { return peak.exchange (0.0f); }
+
+    private:
+        void run()
+        {
+            const int notes[] = { 36, 38, 42 };
+            juce::AudioBuffer<float> buffer (2, 512);
+            for (int block = 0; ! stop.load(); ++block)
+            {
+                juce::MidiBuffer midi;
+                if (block % 30 == 0)
+                    midi.addEvent (juce::MidiMessage::noteOn (10, notes[(block / 30) % 3], static_cast<juce::uint8> (100)), 0);
+                processor.processBlock (buffer, midi);
+                const float magnitude = buffer.getMagnitude (0, buffer.getNumSamples());
+                if (magnitude > peak.load())
+                    peak.store (magnitude);
+                numBlocks.fetch_add (1);
+                std::this_thread::sleep_for (std::chrono::milliseconds (2));
+            }
+        }
+
+        DrumSamplerAudioProcessor& processor;
+        std::atomic<bool> stop { false };
+        std::atomic<int> numBlocks { 0 };
+        std::atomic<float> peak { 0.0f };
+        std::thread thread; // 最後に置く（ほかのメンバーができてから始める）
+    };
+
+    /** メッセージを配りながら、条件が成り立つまで待つ。時間切れなら false。 */
+    template <typename Condition>
+    bool pumpUntil (Condition&& done, double timeoutSeconds)
+    {
+        const double start = nowSeconds();
+        while (! done())
+        {
+            if (nowSeconds() - start > timeoutSeconds)
+                return false;
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (10);
+        }
+        return true;
+    }
+
+    void pumpFor (double seconds)
+    {
+        const double end = nowSeconds() + seconds;
+        pumpUntil ([end] { return nowSeconds() >= end; }, seconds + 1.0);
+    }
+
+    /** 画面の見た目を PNG に書く（`--snapshots` のとき）。 */
+    void saveSnapshot (juce::Component* component, const juce::File& folder, const char* name)
+    {
+        if (component == nullptr)
+            return;
+        pumpFor (0.15); // 画面がタイマーで状態を読むのを待つ
+        const auto image = component->createComponentSnapshot (component->getLocalBounds(), true, 2.0f);
+        const auto file = folder.getChildFile (name);
+        file.deleteFile();
+        juce::FileOutputStream out (file);
+        if (out.openedOk())
+            juce::PNGImageFormat().writeImageToStream (image, out);
+    }
+
+    int run (juce::StringArray args)
+    {
+        drum::tools::useUtf8Console();
+        juce::String snapshotText;
+        const int snapshotsAt = args.indexOf ("--snapshots");
+        if (snapshotsAt >= 0 && snapshotsAt + 1 < args.size())
+        {
+            snapshotText = args[snapshotsAt + 1];
+            args.removeRange (snapshotsAt, 2);
+        }
+        if (args.size() != 3)
+        {
+            std::cerr << "使い方: PluginJobTest <ステム（WAV。10 秒以上）> <model.onnx> <作業フォルダ> [--snapshots <フォルダ>]" << std::endl;
+            return 2;
+        }
+        const juce::ScopedJuceInitialiser_GUI juceInitialiser; // メッセージの仕組みを用意する（画面は作らない）
+        const auto cwd = juce::File::getCurrentWorkingDirectory();
+        const auto stem = cwd.getChildFile (args[0]);
+        const auto model = cwd.getChildFile (args[1]);
+        const auto work = cwd.getChildFile (args[2]);
+        work.deleteRecursively();
+        work.createDirectory();
+        const auto snapshots = snapshotText.isNotEmpty() ? cwd.getChildFile (snapshotText) : juce::File();
+        if (snapshots != juce::File())
+            snapshots.createDirectory();
+        juce::String error;
+
+        {
+            DrumSamplerAudioProcessor processor;
+            processor.setRateAndBufferSizeDetails (44100.0, 512);
+            processor.prepareToPlay (44100.0, 512);
+            // 画面（`--snapshots` のときだけ作る）。プロセッサーより先に壊れるよう、後に置く
+            std::unique_ptr<juce::AudioProcessorEditor> editor (snapshots != juce::File() ? processor.createEditor() : nullptr);
+            AudioRunner audio (processor);
+            pumpFor (0.5);
+            check (audio.takePeak() > 1.0e-3f, "仮の音が鳴る");
+            const auto builtIn = processor.currentKit();
+            saveSnapshot (editor.get(), snapshots, "1_start.png");
+
+            std::cout << "1. 解析して、キットを差し替える" << std::endl;
+            const auto job1 = work.getChildFile ("job1");
+            const int blocksBefore = audio.blocks();
+            const double start1 = nowSeconds();
+            const bool started1 = processor.startAnalysis (stem, model, job1, error); // 引数の評価の順は決まっていないので、先に呼んでおく
+            check (started1, "解析を始められる " + text (error));
+            check (processor.analysisStatus().running, "始めた直後は「解析の途中」");
+            juce::String second;
+            const bool startedSecond = processor.startAnalysis (stem, model, work.getChildFile ("job1b"), second);
+            check (! startedSecond && second.isNotEmpty(), "途中にもう 1 つは始められない（" + text (second) + "）");
+            double lastProgress = 0.0;
+            bool progressNeverWentBack = true, sawSeparating = false, tookSnapshot = false;
+            const bool finished1 = pumpUntil ([&]
+            {
+                const auto status = processor.analysisStatus();
+                if (status.running)
+                {
+                    if (status.progress < lastProgress)
+                        progressNeverWentBack = false;
+                    lastProgress = status.progress;
+                    if (status.stage == drum::AnalysisStage::separating)
+                        sawSeparating = true;
+                    if (! tookSnapshot && status.progress > 0.3)
+                    {
+                        tookSnapshot = true;
+                        saveSnapshot (editor.get(), snapshots, "2_analysing.png");
+                    }
+                }
+                return ! status.running;
+            }, 600.0);
+            const double seconds1 = nowSeconds() - start1;
+            check (finished1, "解析が終わる（" + number (seconds1, 1) + " 秒）");
+            check (progressNeverWentBack && sawSeparating && lastProgress > 0.5, "進み具合が増えていく（最後に見た値 " + number (lastProgress, 2) + "）");
+            check (audio.blocks() - blocksBefore > 20, "解析の間も、音を鳴らす処理が回り続ける（" + std::to_string (audio.blocks() - blocksBefore) + " ブロック）");
+            check (processor.currentKitFile() == job1.getChildFile ("kit.json") && processor.currentKit() != builtIn, "できたキットが読み込まれる");
+            check (job1.getChildFile ("hits.mid").existsAsFile() && job1.getChildFile ("analysis.json").existsAsFile(), "hits.mid と analysis.json ができる");
+            check (processor.analysisFolder() == job1, "結果のフォルダを覚えている");
+            std::cout << "    " << processor.analysisMessage().replace ("\n", "\n    ").toRawUTF8() << std::endl;
+            audio.takePeak();
+            pumpFor (1.0);
+            check (audio.takePeak() > 1.0e-3f, "解析したキットが MIDI で鳴る");
+            const auto analysedKit = processor.currentKit();
+            saveSnapshot (editor.get(), snapshots, "3_done.png");
+
+            std::cout << "2. 途中で中止する" << std::endl;
+            const auto job2 = work.getChildFile ("job2");
+            error.clear();
+            const bool started2 = processor.startAnalysis (stem, model, job2, error);
+            check (started2, "もう一度始められる " + text (error));
+            const bool reached = pumpUntil ([&] { const auto s = processor.analysisStatus(); return ! s.running || s.stage == drum::AnalysisStage::separating; }, 120.0);
+            check (reached && processor.analysisStatus().running, "パート分けの途中まで進む");
+            const double cancelAt = nowSeconds();
+            processor.cancelAnalysis();
+            check (processor.analysisStatus().cancelling, "中止の合図を出した後は「中止している」");
+            const bool stopped = pumpUntil ([&] { return ! processor.analysisStatus().running; }, 60.0);
+            const double cancelSeconds = nowSeconds() - cancelAt;
+            check (stopped && cancelSeconds < 5.0, "中止すると、すぐ止まる（" + number (cancelSeconds, 2) + " 秒）");
+            check (processor.analysisMessage().startsWith (drum::utf8 ("解析を中止した")), "知らせ: " + text (processor.analysisMessage()));
+            check (processor.currentKit() == analysedKit && ! job2.getChildFile ("kit.json").exists(), "キットは前のまま。結果のフォルダはできない");
+            saveSnapshot (editor.get(), snapshots, "4_cancelled.png");
+
+            std::cout << "4. 失敗の知らせ" << std::endl;
+            const bool startedWithoutModel = processor.startAnalysis (stem, work.getChildFile ("no_such_model.onnx"), work.getChildFile ("job4"), error);
+            check (! startedWithoutModel && error.isNotEmpty(), "採譜モデルが無いときの知らせ: " + text (error));
+            const bool startedNotAudio = processor.startAnalysis (model.withFileExtension (".json"), model, work.getChildFile ("job5"), error);
+            check (startedNotAudio, "音声ファイルでないものを渡す");
+            const bool failed = pumpUntil ([&] { return ! processor.analysisStatus().running; }, 60.0);
+            check (failed && processor.analysisMessage().startsWith (drum::utf8 ("解析に失敗")) && processor.currentKit() == analysedKit,
+                   "知らせ: " + text (processor.analysisMessage()));
+            saveSnapshot (editor.get(), snapshots, "5_failed.png");
+        }
+
+        std::cout << "3. 解析の途中で、プロセッサーを壊す" << std::endl;
+        const auto job3 = work.getChildFile ("job3");
+        double destroySeconds = 0.0;
+        {
+            auto processor = std::make_unique<DrumSamplerAudioProcessor>();
+            processor->setRateAndBufferSizeDetails (44100.0, 512);
+            processor->prepareToPlay (44100.0, 512);
+            error.clear();
+            const bool started3 = processor->startAnalysis (stem, model, job3, error);
+            check (started3, "解析を始められる " + text (error));
+            const bool reached = pumpUntil ([&] { const auto s = processor->analysisStatus(); return ! s.running || s.stage == drum::AnalysisStage::separating; }, 120.0);
+            check (reached && processor->analysisStatus().running, "パート分けの途中まで進む");
+            const double destroyAt = nowSeconds();
+            processor.reset();
+            destroySeconds = nowSeconds() - destroyAt;
+        }
+        check (destroySeconds < 5.0, "止まるのを待って壊れる（" + number (destroySeconds, 2) + " 秒）");
+        pumpFor (0.3); // 壊した後に、残っていた知らせが届いても落ちない
+        check (! job3.getChildFile ("kit.json").exists(), "結果のフォルダはできない");
+
+        std::cout << (failures == 0 ? "合格" : "不合格") << std::endl;
+        return failures == 0 ? 0 : 1;
+    }
+}
+
+// Windows は、引数を UTF-16 で受け取る（日本語のファイル名を、コンソールの文字コードに依らず正しく受け取る）
+#if defined (_WIN32)
+int wmain (int argc, wchar_t** argv)
+{
+    juce::StringArray args;
+    for (int i = 1; i < argc; ++i)
+        args.add (juce::String (argv[i]));
+    return run (args);
+}
+#else
+int main (int argc, char** argv)
+{
+    juce::StringArray args;
+    for (int i = 1; i < argc; ++i)
+        args.add (juce::String (juce::CharPointer_UTF8 (argv[i])));
+    return run (args);
+}
+#endif

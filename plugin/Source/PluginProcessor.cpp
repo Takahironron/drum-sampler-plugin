@@ -1,7 +1,10 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "Text.h"
 
 #include <cmath>
+
+using drum::utf8;
 
 DrumSamplerAudioProcessor::DrumSamplerAudioProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
@@ -9,7 +12,10 @@ DrumSamplerAudioProcessor::DrumSamplerAudioProcessor()
 {
     gainParam = state.getRawParameterValue ("gain");
     useBuiltInKit();
+    analysisJob.onFinished = [this] (const drum::StemAnalysisResult& result) { analysisFinished (result); };
 }
+
+DrumSamplerAudioProcessor::~DrumSamplerAudioProcessor() = default; // analysisJob が、裏のスレッドが止まるのを待ってから壊れる
 
 juce::AudioProcessorValueTreeState::ParameterLayout DrumSamplerAudioProcessor::createLayout()
 {
@@ -30,6 +36,7 @@ void DrumSamplerAudioProcessor::useBuiltInKit()
     engine.setKit (model);
     state.state.setProperty ("kitPath", "", nullptr);
     updateLatency();
+    ++revisionCounter;
 }
 
 void DrumSamplerAudioProcessor::updateLatency()
@@ -51,7 +58,135 @@ bool DrumSamplerAudioProcessor::loadKit (const juce::File& kitJson, juce::String
     engine.setKit (model);
     state.state.setProperty ("kitPath", kitJson.getFullPathName(), nullptr);
     updateLatency();
+    ++revisionCounter;
     return true;
+}
+
+// ---- 解析（ステム → キット） ----
+
+juce::PropertiesFile& DrumSamplerAudioProcessor::settings()
+{
+    if (settingsFile == nullptr)
+    {
+        // Windows: %APPDATA%\DrumSamplerPlugin\DrumSamplerPlugin.settings、macOS: ~/Library/Application Support/DrumSamplerPlugin/、
+        // Linux: ~/.config/DrumSamplerPlugin/
+        juce::PropertiesFile::Options options;
+        options.applicationName = "DrumSamplerPlugin";
+        options.filenameSuffix = ".settings";
+        options.folderName = "DrumSamplerPlugin";
+        options.osxLibrarySubFolder = "Application Support";
+        options.millisecondsBeforeSaving = -1; // 変えたときに自分で保存する（タイマーを使わない）
+        settingsFile = std::make_unique<juce::PropertiesFile> (options);
+    }
+    return *settingsFile;
+}
+
+juce::File DrumSamplerAudioProcessor::transcriberModel()
+{
+    auto path = settings().getValue ("transcriberModel");
+    if (path.isEmpty())
+    {
+        // ほかのプラグイン（同じ曲の別のトラックなど）が、このプラグインを開いた後で選んだかもしれない。設定ファイルを読み直す
+        settings().reload();
+        path = settings().getValue ("transcriberModel");
+    }
+    return path.isNotEmpty() && juce::File::isAbsolutePath (path) ? juce::File (path) : juce::File();
+}
+
+void DrumSamplerAudioProcessor::setTranscriberModel (const juce::File& onnx)
+{
+    settings().setValue ("transcriberModel", onnx.getFullPathName());
+    settings().saveIfNeeded();
+    ++revisionCounter;
+}
+
+juce::File DrumSamplerAudioProcessor::kitsFolder()
+{
+    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("DrumSamplerPlugin").getChildFile ("Kits");
+}
+
+bool DrumSamplerAudioProcessor::startAnalysis (const juce::File& stem, juce::String& error)
+{
+    const auto model = transcriberModel();
+    if (model == juce::File())
+    {
+        error = utf8 ("採譜モデル（.onnx）を先に選ぶ");
+        return false;
+    }
+    // 結果のフォルダの名前: <ステムのあるフォルダ>_<ステムの名前>_<日時>（ステムの名前はどの曲も drums.wav のことがある）
+    auto name = juce::File::createLegalFileName (stem.getParentDirectory().getFileName() + "_" + stem.getFileNameWithoutExtension());
+    name = name.substring (0, 60).trim() + "_" + juce::Time::getCurrentTime().formatted ("%Y%m%d_%H%M%S");
+    return startAnalysis (stem, model, kitsFolder().getChildFile (name), error);
+}
+
+bool DrumSamplerAudioProcessor::startAnalysis (const juce::File& stem, const juce::File& model, const juce::File& outputDir, juce::String& error)
+{
+    if (analysisJob.isRunning())
+    {
+        error = utf8 ("前の解析の途中（終わるのを待つか、中止する）");
+        return false;
+    }
+    if (! stem.existsAsFile())
+    {
+        error = utf8 ("ステムのファイルが無い: ") + stem.getFullPathName();
+        return false;
+    }
+    if (! model.existsAsFile())
+    {
+        error = utf8 ("採譜モデル（.onnx）が無い: ") + model.getFullPathName();
+        return false;
+    }
+    drum::StemAnalysisRequest request;
+    request.stem = stem;
+    request.model = model;
+    request.outputDir = outputDir;
+    if (! analysisJob.start (request))
+    {
+        error = utf8 ("解析のスレッドを始められない");
+        return false;
+    }
+    lastAnalysisMessage = {};
+    ++revisionCounter;
+    return true;
+}
+
+void DrumSamplerAudioProcessor::analysisFinished (const drum::StemAnalysisResult& result)
+{
+    // メッセージスレッド（AnalysisJob が、裏のスレッドが終わってから呼ぶ）
+    const auto stemName = analysisJob.request().stem.getFileName();
+    if (result.ok)
+    {
+        juce::String error;
+        if (loadKit (result.kitFile, error))
+        {
+            lastAnalysisFolder = result.kitFile.getParentDirectory();
+            juce::String hits;
+            for (int c = 0; c < drum::analysis::numCoarseClasses; ++c)
+                if (result.hits[(size_t) c] > 0)
+                    hits << (hits.isEmpty() ? "" : utf8 ("、")) << drum::analysis::className (c) << " " << result.hits[(size_t) c];
+            lastAnalysisMessage = utf8 ("解析した: ") + stemName + utf8 ("（") + juce::String (result.seconds, 1) + utf8 (" 秒）  所要 ")
+                                  + juce::String (result.totalSeconds, 1) + utf8 (" 秒（採譜 ") + juce::String (result.transcribeSeconds, 1)
+                                  + utf8 ("、パート分け ") + juce::String (result.separationSeconds, 1) + utf8 ("、キット ")
+                                  + juce::String (result.extractionSeconds, 1) + utf8 ("）\n打の数: ") + hits;
+            if (result.numDropped > 0)
+                lastAnalysisMessage += utf8 ("（音が無くて除いた打 ") + juce::String (result.numDropped) + utf8 ("）");
+            // キットの場所は、プラグインの状態（プロジェクトに保存される）の一部
+            updateHostDisplay (juce::AudioProcessor::ChangeDetails().withNonParameterStateChanged (true));
+        }
+        else
+        {
+            lastAnalysisMessage = utf8 ("解析はできたが、キットを読めない: ") + error;
+        }
+    }
+    else if (result.cancelled)
+    {
+        lastAnalysisMessage = utf8 ("解析を中止した: ") + stemName;
+    }
+    else
+    {
+        lastAnalysisMessage = utf8 ("解析に失敗: ") + result.error;
+    }
+    ++revisionCounter;
 }
 
 void DrumSamplerAudioProcessor::prepareToPlay (double sampleRate, int)
