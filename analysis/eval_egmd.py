@@ -110,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--by-kit", action="store_true", help="キットごとの M0-1 も出す（電子系のキットが弱いかを見る）")
     ap.add_argument("--worst", type=int, default=0, metavar="N", help="M0-1 の低い曲を N 本、ずれ・確かさ・キットと一緒に出す（ずれの直し方が合っていない曲を探す）")
     ap.add_argument("--diagnose", action="store_true", help="ハイハットとシンバルの取りこぼし・誤検出の内訳（小さい打か、同時の打か、混同か）を出す")
-    ap.add_argument("--sweep", action="store_true", help="しきい値 0.3〜0.8 で種類ごとの F を出す")
+    ap.add_argument("--sweep", action="store_true", help="しきい値 0.3〜0.8 で種類ごとの F を出す（曲ごとの平均と、打をまとめた値）。しきい値を選ぶのは検証の分割で（--split validation）")
     ap.add_argument("--min-velocity", type=int, default=0, help="この velocity 未満の正解の打を評価から外す（例: 40。ゴーストノートを除いた F 値）。"
                     "外した打に対応する推定（±50 ms）も数えない")
     ap.add_argument("--seed", type=int, default=0)
@@ -138,6 +138,8 @@ def main(argv: list[str] | None = None) -> int:
     offsets = []
     by_kit: dict[str, list[float]] = {}
     sweep: dict[float, dict[str, list[float]]] = {t: {c: [] for c in classes} for t in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8)}
+    sweep_pooled = {t: {c: [0, 0, 0] for c in classes} for t in sweep}  # 正解の打、推定の打、対応の付いた打
+    by_type: dict[str, list[float]] = {"beat": [], "fill": []}
     diag = {c: {"fn_quiet": 0, "fn_loud": 0, "fn_masked": 0, "fn_free": 0, "fp_other": {}, "fp_none": 0, "n_ref": 0, "n_est": 0} for c in ("hihat", "cymbal", "snare")}
     for tr in tracks:
         x = load_audio(tr.audio, cfg.sr, 0.0, args.seconds)
@@ -150,6 +152,10 @@ def main(argv: list[str] | None = None) -> int:
                 s_t = transcription_scores(hits, pick_hits(prob, cfg, classes, t), classes)
                 for c in classes:
                     sweep[t][c].append(s_t[c].f_measure)
+                    sweep_pooled[t][c][0] += s_t[c].n_ref
+                    sweep_pooled[t][c][1] += s_t[c].n_est
+                    if s_t[c].n_ref and s_t[c].n_est:
+                        sweep_pooled[t][c][2] += int(round(s_t[c].recall * s_t[c].n_ref))
         if args.diagnose:
             _diagnose(hits, est, diag)
         s = transcription_scores(hits, est, classes)
@@ -164,6 +170,9 @@ def main(argv: list[str] | None = None) -> int:
                 pooled[c]["hit"] += int(round(s[c].recall * s[c].n_ref))
         m0_track = float(np.mean([s[c].f_measure for c in M0_CLASSES if c in s]))
         by_kit.setdefault(tr.kit or "?", []).append(m0_track)
+        for kind in by_type:  # E-GMD のファイル名: …_<テンポ>_<beat か fill>_<拍子>_<キット番号>.midi
+            if f"_{kind}_" in tr.key:
+                by_type[kind].append(m0_track)
         off_ms, sharp = (measured[tr.key][0] * 1000.0, measured[tr.key][1]) if tr.key in measured else (None, 0.0)
         if off_ms is not None and sharp >= MIN_SHARPNESS:
             by_offset["shifted" if abs(off_ms) >= 10.0 else "aligned"].append(m0_track)
@@ -200,6 +209,9 @@ def main(argv: list[str] | None = None) -> int:
 
         print(f"正解のずれ（label_offsets.csv）が 10 ms 以上の曲の M0-1: {_mean(by_offset['shifted'])}、10 ms 未満の曲: {_mean(by_offset['aligned'])}"
               "  ← 直した後も「10 ms 以上」の側だけ低ければ、ずれの直し方が合っていない疑い（--worst 10 で曲を見る）")
+    if by_type["beat"] and by_type["fill"]:
+        # フィル（数秒の短い曲）は打が少なく、その種類の打が無いことも多い。曲ごとの平均は、こういう曲の 0／1 の点に引かれる
+        print(f"ビートの曲の M0-1: {np.mean(by_type['beat']):.3f}（{len(by_type['beat'])} 本）、フィルの曲: {np.mean(by_type['fill']):.3f}（{len(by_type['fill'])} 本）")
     if args.worst > 0:
         print(f"M0-1 の低い曲（下位 {args.worst}）:")
         for v, text in sorted(per_track, key=lambda t: t[0])[: args.worst]:
@@ -211,9 +223,25 @@ def main(argv: list[str] | None = None) -> int:
         for kit, vals in sorted(by_kit.items(), key=lambda kv: np.mean(kv[1])):
             print(f"  {np.mean(vals):.3f}  ({len(vals)})  {kit}")
     if args.sweep:
-        print("しきい値ごとの F:")
+        print("しきい値ごとの F（曲ごとの平均）:")
         for t, d in sweep.items():
             print(f"  thr {t:.1f}: " + " ".join(f"{c} {np.mean(d[c]):.3f}" for c in classes))
+
+        def _pooled_f(counts: list[int]) -> float:
+            ref_n, est_n, hit_n = counts
+            pp = hit_n / est_n if est_n else 0.0
+            rr = hit_n / ref_n if ref_n else 0.0
+            return 2 * pp * rr / (pp + rr) if pp + rr > 0 else 0.0
+
+        # 打をまとめた値は、打の無い曲での 0／1 の点に引かれない。曲ごとの平均は、打の無い曲で誤検出を 1 つ出すと 0 点になるので、
+        # 高いしきい値（誤検出が少ない方）に寄る
+        print("しきい値ごとの F（打をまとめた値。P／R は種類の後ろのかっこの中）:")
+        for t, d in sweep_pooled.items():
+            print(f"  thr {t:.1f}: " + " ".join(
+                f"{c} {_pooled_f(d[c]):.3f}（{(d[c][2] / d[c][1] if d[c][1] else 0.0):.2f}／{(d[c][2] / d[c][0] if d[c][0] else 0.0):.2f}）" for c in classes))
+        best = {c: max(sweep_pooled, key=lambda t: _pooled_f(sweep_pooled[t][c])) for c in classes}
+        print("打をまとめた値が最も高いしきい値: " + " ".join(f"{c} {best[c]:.1f}" for c in classes)
+              + "（今のモデルの設定: " + (" ".join(f"{c} {thr.get(c, 0.5):.1f}" for c in classes) if isinstance(thr, dict) else f"{thr:.1f}") + "）")
     if args.diagnose:
         print("誤りの内訳（正解は MIDI。小さい打 = velocity < 40、同時 = 30 ms 以内にキックかスネア）:")
         for c, d in diag.items():

@@ -124,9 +124,13 @@ def test_train_egmd_and_eval(tmp_path):
     # 曲ごとの平均（打の無い曲を 1 と数える）とは別に、打をまとめた値と、ずれの大きさで分けた M0-1 も出す
     assert "打をまとめた値" in r.stdout and "まとめた M0-1" in r.stdout and "打のある曲" in r.stdout
     assert "10 ms 以上の曲の M0-1" in r.stdout
-    r = subprocess.run([sys.executable, str(ev), str(out), str(root), "--split", "validation", "--seconds", "5", "--worst", "1"],
+    r = subprocess.run([sys.executable, str(ev), str(out), str(root), "--split", "validation", "--seconds", "5", "--worst", "1", "--sweep"],
                        capture_output=True, text=True)
-    assert r.returncode == 0 and "M0-1 の低い曲（下位 1）" in r.stdout and "ずれ " in r.stdout
+    assert r.returncode == 0, r.stderr
+    assert "M0-1 の低い曲（下位 1）" in r.stdout and "ずれ " in r.stdout
+    # しきい値ごとの F は、曲ごとの平均と、打をまとめた値（P／R つき）の両方。まとめた値が最も高いしきい値も出す
+    assert "しきい値ごとの F（曲ごとの平均）" in r.stdout and "しきい値ごとの F（打をまとめた値" in r.stdout
+    assert "打をまとめた値が最も高いしきい値: kick " in r.stdout and "今のモデルの設定" in r.stdout
     r = subprocess.run([sys.executable, str(ev), str(out), str(root), "--split", "validation", "--seconds", "5", "--no-label-offsets"],
                        capture_output=True, text=True)
     assert r.returncode == 0 and "直さない（--no-label-offsets）" in r.stdout

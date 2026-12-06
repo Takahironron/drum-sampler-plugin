@@ -119,10 +119,13 @@ python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir dat
 E-GMD の test 分割（正解は MIDI なので本当の F 値。ただし電子ドラムの音に対して）:
 
 ```
-python analysis\eval_egmd.py analysis\models\crnn_egmd_v5.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --by-kit --diagnose --sweep
+python analysis\eval_egmd.py analysis\models\crnn_egmd_v6.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --by-kit --worst 10 --diagnose --sweep
+python analysis\eval_egmd.py analysis\models\crnn_egmd_v6.onnx D:\data\e-gmd-v1.0.0 --split validation --max-tracks 160 --sweep
 ```
 
-`--by-kit` でキットごとの M0-1 も出る（電子系のキットが弱いかを見る）。
+- 1 行目が本番の数字。**「打をまとめた値」を主に見る**（全部の曲の打を足して数える）。上の表（曲ごとの平均）は、その種類の打が無い曲を 0 か 1 と数えるので、フィルのような短い曲に引かれる。v5 の基準は、曲ごとの平均で M0-1 0.819、打をまとめた値で 0.898（キック 0.971、スネア 0.855、ハイハット 0.868。`結果/2026-12-06_EGMD_v5の基準_直した正解での内訳.md`）。
+- `--by-kit` でキットごとの M0-1、`--worst 10` で低い曲（ずれ・確かさ・キットつき）、`--diagnose` で取りこぼしと誤検出の内訳、`--sweep` でしきい値ごとの F（曲ごとの平均と、打をまとめた値）。
+- 2 行目は、しきい値を選び直すためのもの。**しきい値は検証の分割で選ぶ**（test で選ぶと、test の数字が甘くなる）。出力の最後の「打をまとめた値が最も高いしきい値」が、モデルの設定（`.json` の `thresholds`）と違えば、書き換えるかを決める。しきい値は `.json` にあるので、学習し直さずに替えられる。
 
 区分 A の実ステム（疑似正解に対する目安）:
 
@@ -130,7 +133,7 @@ python analysis\eval_egmd.py analysis\models\crnn_egmd_v5.onnx D:\data\e-gmd-v1.
 python analysis\run_eval.py data\stems --model analysis\models\crnn_egmd_v5.onnx --render --out data\results\YYYY-MM-DD_egmd_v5.md
 ```
 
-出てきた数字（E-GMD test の M0-1、区分 A の M0-1）を貼ってもらえれば、`docs/phase0/結果/` に記録する。M0-1 の目安は 0.85。
+出てきた数字（E-GMD test の M0-1、区分 A の M0-1）を貼ってもらえれば、`docs/phase0/結果/` に記録する。M0-1 の目安は 0.85（曲ごとの平均で決めた目安。v5 は曲ごとの平均で 0.819、打をまとめた値で 0.898）。
 
 ## 5. 実ステムへの微調整（疑似ラベル、leave-one-out）
 
