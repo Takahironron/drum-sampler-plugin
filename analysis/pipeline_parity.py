@@ -13,6 +13,7 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
     AnalyzeStem 作業フォルダ/日本語のフォルダ/<名前>.wav 作業フォルダ/日本語のフォルダ/cpp_<名前> --model <model.onnx>     # ステムごとに
     python pipeline_parity.py check 作業フォルダ        # 比べる（違えば終了コード 1）
     python pipeline_parity.py run   作業フォルダ --tool <AnalyzeStem の実行ファイル>     # 上の 3 つを続けて行う
+    python pipeline_parity.py time  作業フォルダ --tool <AnalyzeStem の実行ファイル> [--seconds 180] [--limit 60]     # 所要時間を測る
 
 - 検査用のステムは合成音の 3 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点。
   整数の WAV も、Python（libsndfile）と C++（JUCE で整数のまま読んで 2^31 で割る）は同じ値を読む。
@@ -21,6 +22,9 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
   （`--max-stems` 本、頭から `--stem-seconds` 秒）。
 - 比べるもの: `kit.json`（選んだ音の元の時刻、ピーク、特徴、強さの範囲）、24 bit の WAV、`hits.mid`（バイト列）、`analysis.json`。
 - Python と C++ の ONNX Runtime の版が違うと、確率の最後の桁が変わって、しきい値の際の打が食い違うことがある（CI は同じ版にそろえる）。
+- `time` は、長い合成のステム（既定は 3 分）を C++ のプログラムだけで解析して、所要時間（プログラムの起動から終了まで）を出す。
+  `--limit` 秒を超えたら終了コード 1（Phase 1 段階 2 の判定「3 分の曲を 1 分以内で解析」。CI は Windows と Linux で毎回測る）。
+  同梱の合成音のモデルは 3 種類（キック・スネア・ハイハット）なので、5 種類のモデルより、パート分けの計算が軽い。
 """
 
 from __future__ import annotations
@@ -128,14 +132,49 @@ def cmd_run(work: Path, model: Path, tool: Path, seed: int, stems_dir: Path | No
     return cmd_check(work)
 
 
+def cmd_time(work: Path, model: Path, tool: Path, seed: int, seconds: float, limit: float, threads: int) -> int:
+    """長い合成のステムを C++ のプログラムで解析して、所要時間を出す。`limit` 秒（0 より大きいとき）を超えたら 1 を返す。"""
+    import os
+    import shutil
+    import subprocess
+
+    import soundfile as sf
+
+    folder = work / SUBFOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    wav, out_dir = folder / "long.wav", folder / "cpp_long"
+    x, sr = make_stem("mono_44100", seconds, seed + 7)
+    sf.write(wav, x, sr, subtype="PCM_16")
+    shutil.rmtree(out_dir, ignore_errors=True)
+    cmd = [str(tool), str(wav), str(out_dir), "--model", str(model)]
+    if threads > 0:
+        cmd += ["--threads", str(threads)]
+    t0 = time.perf_counter()
+    r = subprocess.run(cmd)
+    elapsed = time.perf_counter() - t0
+    if r.returncode != 0:
+        print(f"{tool.name} が失敗した（終了コード {r.returncode}）")
+        return 1
+    hits = json.loads((out_dir / "analysis.json").read_text(encoding="utf-8"))["hits"]
+    print(f"{x.shape[0] / sr:.0f} 秒のステム（{sr} Hz、打 {sum(hits.values())}: " + " ".join(f"{c} {n}" for c, n in hits.items())
+          + f"）の解析: {elapsed:.1f} 秒（プログラムの起動から終了まで。この計算機のコアの数 {os.cpu_count()}"
+          + (f"、スレッド {threads}" if threads > 0 else "") + "）")
+    if limit > 0 and elapsed > limit:
+        print(f"上限の {limit:.0f} 秒を超えた")
+        return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("make", "check", "run"))
+    ap.add_argument("command", choices=("make", "check", "run", "time"))
     ap.add_argument("work_dir", help="検査用のステムと、Python・C++ の結果を置くフォルダ")
     ap.add_argument("--model", default=str(DEFAULT_MODEL), help="ONNX の採譜モデル（同じ名前の .json が要る）")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--tool", default=None, help="AnalyzeStem の実行ファイル（run）")
-    ap.add_argument("--threads", type=int, default=0, help="AnalyzeStem のスレッドの数（run。0 ならコアの数）")
+    ap.add_argument("--tool", default=None, help="AnalyzeStem の実行ファイル（run、time）")
+    ap.add_argument("--threads", type=int, default=0, help="AnalyzeStem のスレッドの数（run、time。0 ならコアの数）")
+    ap.add_argument("--seconds", type=float, default=180.0, help="所要時間を測るステムの長さ（time）")
+    ap.add_argument("--limit", type=float, default=0.0, help="所要時間の上限（秒。time。超えたら終了コード 1。0 なら測るだけ）")
     ap.add_argument("--stems-dir", default=None, help="本物の録音でも比べるときの、評価用のステムのフォルダ（例: data/egmd_stems）")
     ap.add_argument("--max-stems", type=int, default=2)
     ap.add_argument("--stem-seconds", type=float, default=30.0)
@@ -144,10 +183,12 @@ def main(argv: list[str] | None = None) -> int:
     stems_dir = Path(args.stems_dir) if args.stems_dir else None
     if args.command == "make":
         return cmd_make(work, Path(args.model), args.seed, stems_dir, args.max_stems, args.stem_seconds)
+    if args.command in ("run", "time") and not args.tool:
+        ap.error(f"{args.command} には --tool が要る")
     if args.command == "run":
-        if not args.tool:
-            ap.error("run には --tool が要る")
         return cmd_run(work, Path(args.model), Path(args.tool), args.seed, stems_dir, args.max_stems, args.stem_seconds, args.threads)
+    if args.command == "time":
+        return cmd_time(work, Path(args.model), Path(args.tool), args.seed, args.seconds, args.limit, args.threads)
     return cmd_check(work)
 
 

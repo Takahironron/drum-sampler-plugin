@@ -88,6 +88,11 @@ jobs:
       - name: Pipeline parity (stem → kit folder)
         run: python analysis/pipeline_parity.py run build/pipeline_parity --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem
 
+      # Phase 1 段階 2 の判定（3 分の曲を 1 分以内で解析）: 3 分の合成のステムを解析して、所要時間を出す。1 分を超えたら落とす。
+      # 同梱の合成音のモデルは 3 種類なので、5 種類のモデルより、パート分けが軽い（ログの数字は目安）
+      - name: Analysis time (3-minute stem, within 1 minute)
+        run: python analysis/pipeline_parity.py time build/pipeline_time --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem --limit 60
+
       # プラグインのプロセッサーを画面なしで動かす（DAW の代わり）: 音を鳴らす処理を回したまま裏で解析 → キットの差し替え、
       # 途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ。ステムは、上の検査が作った 16 秒の合成音
       - name: Plugin analysis job (background thread, cancel, close while analysing)
@@ -149,6 +154,14 @@ jobs:
         shell: pwsh
         run: |
           python analysis/pipeline_parity.py run build/pipeline_parity --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Phase 1 段階 2 の判定（3 分の曲を 1 分以内で解析）: 3 分の合成のステムを解析して、所要時間を出す。1 分を超えたら落とす。
+      # 同梱の合成音のモデルは 3 種類なので、5 種類のモデルより、パート分けが軽い（ログの数字は目安）
+      - name: Analysis time (3-minute stem, within 1 minute)
+        shell: pwsh
+        run: |
+          python analysis/pipeline_parity.py time build/pipeline_time --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem.exe --limit 60
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # プラグインのプロセッサーを画面なしで動かす（DAW の代わり）: 音を鳴らす処理を回したまま裏で解析 → キットの差し替え、
