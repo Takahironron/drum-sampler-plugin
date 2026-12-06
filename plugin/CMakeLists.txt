@@ -17,6 +17,19 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+# メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）を付けてビルドする。確認用のプログラムを通して、解放した後のメモリを
+# 読む、配列の外を読み書きする、といった誤りを、その場で止めて見つける（GCC と Clang。CI の Linux で PluginMixTest を通す）。
+#   cmake -S plugin -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDRUM_SANITIZE=ON
+#   cmake --build build-asan --target PluginMixTest
+option(DRUM_SANITIZE "メモリ検査（ASan と UBSan）を付けてビルドする（確認用）" OFF)
+if(DRUM_SANITIZE)
+    if(MSVC)
+        message(FATAL_ERROR "DRUM_SANITIZE は GCC と Clang で使う")
+    endif()
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined)
+endif()
+
 set(JUCE_GIT_TAG "8.0.15" CACHE STRING "取ってくる JUCE のタグ")
 set(JUCE_SOURCE_DIR "" CACHE PATH "手元の JUCE を使うときのフォルダ（空なら FetchContent）")
 

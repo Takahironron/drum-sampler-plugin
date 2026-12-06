@@ -22,9 +22,20 @@ DrumSamplerAudioProcessor::DrumSamplerAudioProcessor()
         stripParams[(size_t) s] = drum::mix::attach (state, s);
     useBuiltInKit();
     analysisJob.onFinished = [this] (const drum::StemAnalysisResult& result) { analysisFinished (result); };
+    startTimer (500); // 使い終わったキットの解放（timerCallback）
 }
 
-DrumSamplerAudioProcessor::~DrumSamplerAudioProcessor() = default; // analysisJob が、裏のスレッドが止まるのを待ってから壊れる
+DrumSamplerAudioProcessor::~DrumSamplerAudioProcessor()
+{
+    stopTimer();
+    // analysisJob が、裏のスレッドが止まるのを待ってから壊れる
+}
+
+void DrumSamplerAudioProcessor::timerCallback()
+{
+    // 差し替える前のキットは、鳴っていた音が消えるまでエンジンが生かしている。消えた後の解放は、ここで（メッセージスレッド）
+    engine.releaseUnusedKits();
+}
 
 juce::AudioProcessorValueTreeState::ParameterLayout DrumSamplerAudioProcessor::createLayout()
 {
@@ -41,7 +52,7 @@ void DrumSamplerAudioProcessor::installBuiltInKit()
 {
     // 仮の音（合成）を、いまのサンプリング周波数で作って鳴らす。プロジェクトに保存する状態（キットの場所）には触らない
     auto model = kit::KitModel::makeBuiltIn (currentSampleRate);
-    previousKit = kitForDisplay;
+    builtInKitRate = currentSampleRate;
     kitForDisplay = model;
     kitFile = juce::File();
     engine.setKit (model);
@@ -70,7 +81,6 @@ bool DrumSamplerAudioProcessor::loadKit (const juce::File& kitJson, juce::String
     auto model = std::make_shared<kit::KitModel>();
     if (! model->loadFromJson (kitJson, error))
         return false;
-    previousKit = kitForDisplay;
     kitForDisplay = model;
     kitFile = kitJson;
     missingKit = {};
@@ -261,8 +271,10 @@ void DrumSamplerAudioProcessor::prepareToPlay (double sampleRate, int samplesPer
     mixer.prepare (sampleRate, samplesPerBlock); // いまの設定と行き先から始める（動かしていく途中の値にしない）
     masterGain.reset (sampleRate, 0.02);
     masterGain.setCurrentAndTargetValue (masterGainNow());
-    if (kitFile == juce::File() && kitForDisplay != nullptr && kitForDisplay->name() == "Built-in")
-        installBuiltInKit(); // 合成の仮の音はサンプリング周波数に合わせて作り直す（見つからなかったキットの場所は、覚えたまま）
+    // 合成の仮の音は、サンプリング周波数に合わせて作り直す（周波数が変わったときだけ。見つからなかったキットの場所は、覚えたまま）
+    if (kitFile == juce::File() && kitForDisplay != nullptr && kitForDisplay->name() == "Built-in"
+        && ! juce::approximatelyEqual (builtInKitRate, sampleRate))
+        installBuiltInKit();
     updateLatency();
 }
 

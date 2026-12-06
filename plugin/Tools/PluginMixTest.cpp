@@ -18,8 +18,13 @@
 //   8. 状態の保存と復元: 全部のパラメータとキットの場所。キットが見つからないときは、仮の音で鳴らし、場所を覚えておく
 //   9. ミックスの設定を、キットのフォルダ（mix.json）に書く・読む
 //  10. 準備したより大きいブロック、ノートオン以外の MIDI（SysEx など）、別のサンプリング周波数
-//  11. 音を鳴らす処理（processBlock）の中で、メモリを確保しない（glibc の Linux だけ。malloc の呼び出しを数える）
-//  12. 処理の重さ: 全部の種類の EQ とコンプを入れて、個別の出力も全部使ったときの、実時間に対する割合（目安を出す。25% を超えたら不合格）
+//  11. キットの差し替えと、鳴っている音: pluginval の「Automation」と同じ手順（準備し直して 1 ブロックだけ、を繰り返す）。
+//      続けて差し替えても、鳴っている音のキットは、音が消えるまで残り、消えた後に解放される
+//  12. 音を鳴らす処理（processBlock）の中で、メモリを確保も解放もしない（glibc の Linux だけ。malloc と free の呼び出しを数える）
+//  13. 処理の重さ: 全部の種類の EQ とコンプを入れて、個別の出力も全部使ったときの、実時間に対する割合（目安を出す。25% を超えたら不合格）
+//
+// メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）を付けたビルド（cmake -DDRUM_SANITIZE=ON）でも通す（CI の Linux）。
+// 読んではいけないメモリ（解放した後のキットなど）を読むと、その場で止まる。
 //
 // 音は、このプログラムが作業フォルダに書くキット（種類ごとに、高さの違う減衰するサイン波）を使う。
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -45,8 +50,9 @@
 #include <string>
 #include <vector>
 
-// ---- メモリ確保の見張り（glibc だけ）: malloc の仲間を自分の関数に置き換えて、見張っている間の呼び出しを数える ----
-// operator new も、JUCE の HeapBlock（AudioBuffer、Array、String）も、最後は malloc の仲間を呼ぶ。
+// ---- メモリの確保と解放の見張り（glibc だけ）: malloc の仲間と free を自分の関数に置き換えて、見張っている間の呼び出しを数える ----
+// operator new と delete も、JUCE の HeapBlock（AudioBuffer、Array、String）も、最後は malloc の仲間と free を呼ぶ。
+// メモリ検査（ASan）を付けたビルドでは、検査の側が malloc を置き換えるので、数えない。
 #if defined (__GLIBC__) && ! defined (__SANITIZE_ADDRESS__)
  #define DRUM_WATCH_ALLOCATIONS 1
  #include <cerrno>
@@ -60,12 +66,18 @@ extern "C"
 }
 namespace
 {
-    thread_local int allocationWatchDepth = 0; // 0 より大きい間、このスレッドの確保を数える
+    thread_local int allocationWatchDepth = 0; // 0 より大きい間、このスレッドの確保と解放を数える
     std::atomic<int> watchedAllocations { 0 };
+    std::atomic<int> watchedFrees { 0 };
     void countAllocation() noexcept
     {
         if (allocationWatchDepth > 0)
             watchedAllocations.fetch_add (1, std::memory_order_relaxed);
+    }
+    void countFree (void* p) noexcept
+    {
+        if (p != nullptr && allocationWatchDepth > 0)
+            watchedFrees.fetch_add (1, std::memory_order_relaxed);
     }
 }
 extern "C"
@@ -84,7 +96,7 @@ extern "C"
         *out = p;
         return 0;
     }
-    void free (void* p) { __libc_free (p); }
+    void free (void* p) { countFree (p); __libc_free (p); }
 }
 #else
  #define DRUM_WATCH_ALLOCATIONS 0
@@ -92,6 +104,7 @@ namespace
 {
     int allocationWatchDepth = 0;
     std::atomic<int> watchedAllocations { 0 };
+    std::atomic<int> watchedFrees { 0 };
 }
 #endif
 
@@ -1072,12 +1085,116 @@ namespace
             check (fast->getLatencySamples() == 96 && peak (busChannel (*fast, out, 0, 0)) > 0.3, "48 kHz でも鳴る（遅れは 96 サンプル）");
         }
 
-        std::cout << "11. 音を鳴らす処理の中のメモリ確保" << std::endl;
+        std::cout << "11. キットの差し替えと、鳴っている音" << std::endl;
+        {
+            // pluginval の「Automation」と同じ手順（2026-12-06、CI の Windows で pluginval が 16 回のうち 2 回、ここで黙って落ちていた。
+            // 準備のたびに仮の音のキットを作り直していて、フェードの途中の音が、解放した後のキットを読んでいた）:
+            // 設定（サンプリング周波数 × ブロックの大きさ）ごとに、準備し直して、1 ブロックだけを 32 サンプルずつに分けて処理する。
+            // 頭でノートオン、分けたブロックごとに、オートメーションできるパラメータを 10 個、でたらめな値にする。
+            // 後半の 2 巡は、準備のたびにキットも差し替える（1 回か、続けて 2 回）。フェード（5 ms）が終わらないうちに、次の差し替えが来る。
+            // 読んではいけないメモリを読んでいないかは、メモリ検査を付けたビルド（-DDRUM_SANITIZE=ON。CI の Linux）で、この手順を通して確かめる
+            auto p = makeProcessor ({});
+            juce::Array<juce::AudioProcessorParameter*> automatable;
+            for (auto* parameter : p->getParameters())
+                if (parameter->isAutomatable())
+                    automatable.add (parameter);
+            juce::Random random (0xfced9d);
+            const int notes[] = { 36, 38, 42 };
+            int badValues = 0, config = 0;
+            double loudest = 0.0;
+            for (int round = 0; round < 4; ++round)
+                for (double rate : { 44100.0, 48000.0, 96000.0 })
+                    for (int blockSize : { 64, 128, 256, 512, 1024 })
+                    {
+                        p->releaseResources();
+                        if (round >= 2)
+                        {
+                            juce::String error;
+                            if (config % 2 == 0)
+                                p->loadKit (kitJson, error);
+                            if (config % 3 != 1)
+                                p->useBuiltInKit();
+                        }
+                        prepare (*p, stereo, round % 2 == 0 ? noAux : allAux, rate, blockSize);
+                        const int channels = p->getTotalNumOutputChannels();
+                        juce::AudioBuffer<float> block (channels, blockSize);
+                        juce::MidiBuffer midi;
+                        midi.addEvent (juce::MidiMessage::noteOn (1 + random.nextInt (16), notes[config++ % 3], (juce::uint8) 64), 10);
+                        for (int done = 0; done < blockSize; done += 32)
+                        {
+                            for (int k = 0; k < 10; ++k)
+                                automatable[random.nextInt (automatable.size())]->setValueNotifyingHost (random.nextFloat());
+                            const int n = juce::jmin (32, blockSize - done);
+                            juce::AudioBuffer<float> view (block.getArrayOfWritePointers(), channels, done, n);
+                            for (int ch = 0; ch < channels; ++ch)
+                                for (int i = 0; i < n; ++i)
+                                    view.setSample (ch, i, random.nextFloat() * 2.0f - 1.0f);
+                            {
+                                const AllocationWatch watch;
+                                p->processBlock (view, midi);
+                            }
+                            midi.clear();
+                        }
+                        for (int ch = 0; ch < channels; ++ch)
+                            for (int i = 0; i < blockSize; ++i)
+                            {
+                                const float v = block.getSample (ch, i);
+                                if (! std::isfinite (v))
+                                    ++badValues;
+                                else
+                                    loudest = std::max (loudest, (double) std::abs (v));
+                            }
+                    }
+            check (badValues == 0 && loudest > 0.01 && loudest < 100.0,
+                   "pluginval の「Automation」と同じ手順（" + std::to_string (config) + " 通りの準備。1 ブロックずつ、32 サンプルに分けて、パラメータを動かす）で、"
+                       "数でない値が出ない（いちばん大きい値 " + fixed (loudest, 2) + "）");
+
+            // キットを続けて差し替えても（間にブロックが無くても、フェードの途中でも）、鳴っている音は、自分のキットを読み続ける。
+            // 前のキットは、音が消えるまで残り、消えた後に解放される
+            const std::vector<Event> ring { { 0, noteFor[cymbal] } }; // 長く鳴る音（1.2 秒）
+            auto plain = makeProcessor (kitJson);
+            prepare (*plain, stereo, noAux);
+            const auto reference = busChannel (*plain, render (*plain, ring, 2048, 64), 0, 0);
+
+            auto swapped = makeProcessor (kitJson);
+            prepare (*swapped, stereo, noAux);
+            const std::weak_ptr<const kit::KitModel> first = swapped->currentKit();
+            Signal heard = busChannel (*swapped, render (*swapped, ring, 1024, 64), 0, 0);
+            const auto append = [&] (int numSamples)
+            {
+                const auto more = busChannel (*swapped, render (*swapped, {}, numSamples, 64), 0, 0);
+                heard.insert (heard.end(), more.begin(), more.end());
+            };
+            juce::String error;
+            swapped->loadKit (kitJson, error); // 続けて 2 回（間にブロックが無い）
+            const std::weak_ptr<const kit::KitModel> second = swapped->currentKit();
+            swapped->useBuiltInKit();
+            const bool aliveBeforeBlock = ! first.expired();
+            append (64); // 差し替えのブロック。前の音は、ここから 5 ms（220 サンプル）で消える
+            swapped->loadKit (kitJson, error); // フェードの途中で、さらに 2 回
+            swapped->useBuiltInKit();
+            const int waiting = swapped->releaseUnusedKits(); // 使っている間は、解放しない
+            const bool aliveWhileFading = ! first.expired();
+            append (960);
+            const int left = swapped->releaseUnusedKits();
+
+            const int fade = (int) (kit::SampleEngine::chokeFadeSeconds * sampleRate);
+            Signal expected (reference);
+            for (int i = 1024; i < (int) expected.size(); ++i)
+                expected[(size_t) i] = i < 1024 + fade ? expected[(size_t) i] * (1.0f - (float) (i - 1024) / (float) fade) : 0.0f;
+            check (aliveBeforeBlock && aliveWhileFading && waiting >= 1,
+                   "キットを続けて差し替えても、鳴っている音のキットは、音が消えるまで残る（解放を待っている古いキット " + std::to_string (waiting) + " 個）");
+            check (peak (Signal (reference.begin() + 1024, reference.begin() + 1024 + fade)) > 0.1 && same (heard, expected),
+                   "差し替えた後、前のキットの音が、5 ms かけて消える（差 " + sci (maxDiff (heard, expected)) + "）");
+            check (first.expired() && second.expired() && left == 0, "音が消えた後は、前のキットを解放する（残り " + std::to_string (left) + " 個）");
+        }
+
+        std::cout << "12. 音を鳴らす処理の中の、メモリの確保と解放" << std::endl;
        #if DRUM_WATCH_ALLOCATIONS
         {
-            // 見張りそのものが働いていることを確かめる: malloc と new を 1 回ずつ。コンパイラーは、使わない確保を消してよいので
+            // 見張りそのものが働いていることを確かめる: malloc と free、new と delete を 1 回ずつ。コンパイラーは、使わない確保を消してよいので
             // （GCC 15 は、中身を使わない std::vector の確保を消した）、ポインターを volatile の変数に置いて、消せなくする
-            const int before = watchedAllocations.load();
+            const int allocatedBefore = watchedAllocations.load(), freedBefore = watchedFrees.load();
             {
                 const AllocationWatch watch;
                 static void* volatile keep = nullptr;
@@ -1087,26 +1204,29 @@ namespace
                 delete[] static_cast<int*> (keep);
                 keep = nullptr;
             }
-            const int probed = watchedAllocations.load() - before;
-            // キットを差し替えた直後のブロックも含める
+            const int probedAllocations = watchedAllocations.load() - allocatedBefore, probedFrees = watchedFrees.load() - freedBefore;
+            // キットを差し替えた直後のブロックも含める（続けて 2 回差し替えると、2026-12-06 までは、音を鳴らす処理の中で前のキットを解放していた）
             auto p = makeProcessor (kitJson);
             prepare (*p, stereo, allAux);
-            const int beforeSwap = watchedAllocations.load();
+            const int beforeSwap = watchedAllocations.load() + watchedFrees.load();
             render (*p, events, 4096);
             juce::String error;
             p->loadKit (kitJson, error);
             p->useBuiltInKit();
             render (*p, events, 4096);
-            const int duringSwap = watchedAllocations.load() - beforeSwap;
-            const int total = watchedAllocations.load() - probed;
-            check (probed == 2, "見張りが働いている（わざと malloc と new で確保すると、2 回と数える。数えた回数 " + std::to_string (probed) + "）");
-            check (total == 0 && duringSwap == 0, "ここまでの processBlock の中で、メモリを確保していない（" + std::to_string (total) + " 回）");
+            const int duringSwap = watchedAllocations.load() + watchedFrees.load() - beforeSwap;
+            const int allocated = watchedAllocations.load() - probedAllocations, freed = watchedFrees.load() - probedFrees;
+            check (probedAllocations == 2 && probedFrees == 2,
+                   "見張りが働いている（わざと malloc と new で確保して、free と delete で解放すると、2 回ずつと数える。数えた回数 "
+                       + std::to_string (probedAllocations) + " と " + std::to_string (probedFrees) + "）");
+            check (allocated == 0 && freed == 0 && duringSwap == 0,
+                   "ここまでの processBlock の中で、メモリを確保も解放もしていない（確保 " + std::to_string (allocated) + " 回、解放 " + std::to_string (freed) + " 回）");
         }
        #else
-        std::cout << "  （この環境では数えない。glibc の Linux だけ）" << std::endl;
+        std::cout << "  （この環境では数えない。glibc の Linux で、メモリ検査を付けていないビルドだけ）" << std::endl;
        #endif
 
-        std::cout << "12. 処理の重さ" << std::endl;
+        std::cout << "13. 処理の重さ" << std::endl;
         {
             // いちばん重い設定: 5 つの種類の EQ（ローカットも）とコンプを全部入れて、個別の出力も全部使う。16 分音符で全部の種類を鳴らす
             auto p = makeProcessor (kitJson);

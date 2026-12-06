@@ -1,13 +1,16 @@
 #include "SampleEngine.h"
 
+#include <algorithm>
 #include <cmath>
+#include <iterator>
 
 namespace kit
 {
     std::atomic<juce::int64> SampleVoice::counter { 0 };
 
-    void SampleVoice::start (const Sample* s, double hostRate, float g, int part, int strip) noexcept
+    void SampleVoice::start (const std::shared_ptr<const KitModel>& owner, const Sample* s, double hostRate, float g, int part, int strip) noexcept
     {
+        kitRef = owner; // 参照の数を増やすだけ（メモリの確保もロックも無い）
         sample = s;
         position = 0.0;
         increment = s->sampleRate / hostRate;
@@ -17,6 +20,13 @@ namespace kit
         ownerPart = part;
         stripIndex = strip;
         startOrder = ++counter;
+    }
+
+    void SampleVoice::stop() noexcept
+    {
+        // キットへの参照を手放す。最後の 1 つはエンジンの保管（SampleEngine::kept）が持つので、ここでキットが解放されることは無い
+        sample = nullptr;
+        kitRef.reset();
     }
 
     void SampleVoice::choke (int delaySamples, int fadeSamples) noexcept
@@ -39,7 +49,7 @@ namespace kit
             const int idx = (int) position;
             if (idx >= n)
             {
-                sample = nullptr;
+                stop();
                 return;
             }
             float g = gain;
@@ -52,7 +62,7 @@ namespace kit
                 // フェード: 1 から始まり、fadeLength サンプル目で 0（そこで止める）
                 if (fadePos >= fadeLength)
                 {
-                    sample = nullptr;
+                    stop();
                     return;
                 }
                 g *= 1.0f - (float) fadePos / (float) fadeLength;
@@ -67,8 +77,7 @@ namespace kit
 
     void SampleEngine::prepare (double hostRate) noexcept
     {
-        sampleRate = hostRate;
-        updateTimings();
+        requestedRate.store (hostRate);
     }
 
     void SampleEngine::updateTimings() noexcept
@@ -79,22 +88,49 @@ namespace kit
 
     void SampleEngine::setKit (std::shared_ptr<const KitModel> newKit)
     {
-        const juce::SpinLock::ScopedLockType lock (pendingLock);
-        pendingKit = std::move (newKit);
+        if (newKit == nullptr)
+            return;
+        {
+            // 先に保管へ入れる（音を鳴らすスレッドが持つキットは、いつも保管にも入っている）
+            const juce::ScopedLock keep (keptLock);
+            if (std::find (kept.begin(), kept.end(), newKit) == kept.end())
+                kept.push_back (newKit);
+        }
+        {
+            const juce::SpinLock::ScopedLockType lock (pendingLock);
+            pendingKit.swap (newKit);
+        }
+        newKit.reset(); // 取り込まれないまま差し替えられた、前の保留（あれば）
+        releaseUnusedKits();
     }
 
-    std::shared_ptr<const KitModel> SampleEngine::currentKit() const
+    int SampleEngine::releaseUnusedKits()
     {
-        return kit;
+        // 参照が保管の 1 つだけになったキットは、もうだれも使っていない（保管からしか参照を作れないので、この後に使われることも無い）
+        std::vector<std::shared_ptr<const KitModel>> unused; // 解放は、ロックの外で
+        const juce::ScopedLock keep (keptLock);
+        const auto firstUnused = std::stable_partition (kept.begin(), kept.end(), [] (const auto& k) { return k.use_count() > 1; });
+        unused.assign (std::make_move_iterator (firstUnused), std::make_move_iterator (kept.end()));
+        kept.erase (firstUnused, kept.end());
+        return juce::jmax (0, (int) kept.size() - 1);
     }
 
     void SampleEngine::beginBlock() noexcept
     {
+        const double rate = requestedRate.load();
+        if (! juce::exactlyEqual (rate, sampleRate))
+        {
+            for (auto& v : voices)
+                v.stop();
+            sampleRate = rate;
+            updateTimings();
+        }
+
         const juce::SpinLock::ScopedTryLockType lock (pendingLock);
         if (lock.isLocked() && pendingKit != nullptr)
         {
-            // 古いキットの解放（shared_ptr の減算）は音を鳴らすスレッドで起きうるが、最後の参照はメッセージスレッド側が持つ設計
-            kit = pendingKit;
+            // 前のキットは、ここでは解放されない（保管が参照を持っている）。鳴っている音は、自分のキットを読みながら 5 ms で消える
+            kit = std::move (pendingKit);
             pendingKit = nullptr;
             updateTimings();
             for (auto& v : voices)
@@ -142,7 +178,7 @@ namespace kit
                 if (v.startedAt() < target->startedAt())
                     target = &v;
         }
-        target->start (&s, sampleRate, gain, partIndex, part->strip);
+        target->start (kit, &s, sampleRate, gain, partIndex, part->strip);
     }
 
     void SampleEngine::renderParts (juce::AudioBuffer<float>& parts, int numSamples) noexcept

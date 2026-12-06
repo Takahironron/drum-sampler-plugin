@@ -4,6 +4,8 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
+#include <vector>
 
 // 音を鳴らすエンジン（計画書のモジュール `Engine` の最小版: SampleVoice、強さに合う音の選択、チョーク）。
 // 鳴った音は、種類（kick、snare、hihat、tom、cymbal）ごとのモノラルの音として出す。その後の音量・定位・EQ・コンプと、
@@ -17,12 +19,24 @@
 //   3. 音量を目標に合わせる。持ち上げるのは maxBoostDb まで、下げる側は制限しない。
 //   4. 音は頭から鳴らす。立ち上がりは leadSeconds 後に来る（プラグインはこの長さを遅れとしてホストに伝える）。
 //   5. チョーク: 同じ種類の次の打の立ち上がり（ノートオンから leadSeconds 後）から、前の音を chokeFadeSeconds で止める（シンバル以外）。
+//
+// キットの寿命: キットを差し替えても、鳴っている音は、前のキットの音を最後まで（差し替えのときは 5 ms のフェードが終わるまで）読む。
+// だから、キットは「使っているものが参照を持つ」形で生かしておく:
+//   - 鳴っている音（SampleVoice）は、自分の音を持つキットへの参照を持つ。
+//   - エンジンは、渡されたキットを全部、保管（kept）にも入れておく。音を鳴らすスレッドが参照を手放しても、保管の参照が残るので、
+//     音を鳴らすスレッドの中でキットが解放されることは無い。
+//   - だれも使わなくなったキット（参照が保管の 1 つだけ）は、`releaseUnusedKits` が解放する（音を鳴らすスレッド以外から呼ぶ）。
+// 2026-12-06 までは、プロセッサーが「1 つ前のキット」だけを持っていて、差し替えが 2 回続くと、フェードの途中の音が、解放した後の
+// キットを読んでいた（CI の Windows の pluginval が、16 回のうち 2 回、ここで落ちた。docs/phase0/結果/2026-12-06_段階3_ミキサーと個別出力.md）。
 namespace kit
 {
     class SampleVoice
     {
     public:
-        void start (const Sample* s, double hostRate, float gain, int ownerPart, int strip) noexcept;
+        // owner は、s を持つキット（鳴っている間、参照を持つ）
+        void start (const std::shared_ptr<const KitModel>& owner, const Sample* s, double hostRate, float gain, int ownerPart, int strip) noexcept;
+        // すぐに止めて、キットへの参照を手放す
+        void stop() noexcept;
         // delaySamples 後から、fadeSamples かけて止める。すでに止めている途中なら何もしない
         void choke (int delaySamples, int fadeSamples) noexcept;
         // dest（モノラル）の頭から numSamples の分だけ、この音を足す
@@ -35,6 +49,7 @@ namespace kit
         static std::atomic<juce::int64> counter;
 
     private:
+        std::shared_ptr<const KitModel> kitRef; // sample を持つキット（鳴っている間だけ）
         const Sample* sample = nullptr;
         double position = 0.0;
         double increment = 1.0;
@@ -54,19 +69,27 @@ namespace kit
         static constexpr double maxBoostDb = 12.0;        // Python の MAX_BOOST_DB
         static constexpr double chokeFadeSeconds = 0.005; // Python の CHOKE_FADE_SEC
 
+        // ---- 音を鳴らすスレッド以外から（メッセージスレッド、ホストの準備の呼び出し） ----
+
+        // サンプリング周波数。音を鳴らすスレッドは、次のブロックの頭で取り込む。変わったときは、鳴っている音を止める
+        // （音の進む速さを、前の周波数で決めてあるので）
         void prepare (double hostRate) noexcept;
 
-        // メッセージスレッドから呼ぶ。音を鳴らすスレッドは次のブロックで新しいキットに切り替える
+        // 鳴らすキットを差し替える。音を鳴らすスレッドは、次のブロックの頭で新しいキットに切り替え、鳴っている音を 5 ms で止める
         void setKit (std::shared_ptr<const KitModel> kit);
 
-        // 音を鳴らすスレッドから。velocity は MIDI の強さ（1〜127）
+        // だれも使わなくなったキットを解放する。まだ解放できない古いキット（鳴っている音が読んでいる、まだ切り替えていない、
+        // ほかのだれかが参照を持っている）の数を返す。いまのキットは数えない
+        int releaseUnusedKits();
+
+        // ---- 音を鳴らすスレッドから ----
+
+        void beginBlock() noexcept; // ブロックの頭で呼ぶ: サンプリング周波数と、保留中のキットを取り込む
+        // velocity は MIDI の強さ（1〜127）
         void noteOn (int midiNote, int velocity) noexcept;
         // 鳴っている音を numSamples の分だけ進めて、種類ごとの音に足す（parts のチャンネル = 種類の番号、位置は頭から）。
         // parts は numStrips 以上のチャンネルと、numSamples 以上の長さが要る
         void renderParts (juce::AudioBuffer<float>& parts, int numSamples) noexcept;
-        void beginBlock() noexcept; // 保留中のキットを取り込む
-
-        std::shared_ptr<const KitModel> currentKit() const; // メッセージスレッド用（表示）
 
     private:
         void updateTimings() noexcept;
@@ -75,6 +98,9 @@ namespace kit
         std::shared_ptr<const KitModel> kit;          // 音を鳴らすスレッドが持つ
         std::shared_ptr<const KitModel> pendingKit;   // ロックで守る受け渡し
         juce::SpinLock pendingLock;
+        std::vector<std::shared_ptr<const KitModel>> kept; // 渡されたキット（だれも使わなくなるまで）。keptLock で守る
+        juce::CriticalSection keptLock;                    // 音を鳴らすスレッドは取らない
+        std::atomic<double> requestedRate { 44100.0 };     // prepare が置き、音を鳴らすスレッドが取り込む
         double sampleRate = 44100.0;
         int leadSamples = 0;   // ノートオンから立ち上がりまで（キットの leadSeconds）
         int fadeSamples = 220; // チョークのフェード

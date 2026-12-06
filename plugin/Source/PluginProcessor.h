@@ -18,7 +18,8 @@
 //
 // プロジェクトに保存するもの（getStateInformation）: 全部のパラメータ（ミキサーの設定を含む）と、キットの場所（kit.json のパス）。
 // キットの音そのものは、キットのフォルダにある（プロジェクトには入れない。計画書 3.7 の「参照する方式」）。
-class DrumSamplerAudioProcessor final : public juce::AudioProcessor
+class DrumSamplerAudioProcessor final : public juce::AudioProcessor,
+                                        private juce::Timer
 {
 public:
     DrumSamplerAudioProcessor();
@@ -54,6 +55,9 @@ public:
     bool loadKit (const juce::File& kitJson, juce::String& error);
     void useBuiltInKit();
     std::shared_ptr<const kit::KitModel> currentKit() const { return kitForDisplay; }
+    /** 差し替える前のキットのうち、もうだれも使っていないもの（鳴っていた音が消えた後）を解放する。まだ解放できない数を返す。
+        ふだんはタイマーが呼ぶ（0.5 秒ごと。音を鳴らすスレッドの中では解放しない）。 */
+    int releaseUnusedKits() { return engine.releaseUnusedKits(); }
     juce::File currentKitFile() const { return kitFile; }
     /** プロジェクトが覚えていたキットが見つからなかったとき、その場所（仮の音で鳴らしている）。見つかっていれば空。 */
     juce::String missingKitPath() const { return missingKit; }
@@ -96,6 +100,7 @@ public:
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
     void installBuiltInKit();
+    void timerCallback() override;
     void updateLatency();
     void analysisFinished (const drum::StemAnalysisResult& result);
     juce::PropertiesFile& settings();
@@ -110,8 +115,9 @@ private:
     kit::SampleEngine engine;
     kit::Mixer mixer;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> masterGain { 1.0f };
-    std::shared_ptr<const kit::KitModel> kitForDisplay; // メッセージスレッドが持つ参照（表示と解放の責任）
-    std::shared_ptr<const kit::KitModel> previousKit;   // 差し替え後も音を鳴らすスレッドが使い終わるまで保持
+    std::shared_ptr<const kit::KitModel> kitForDisplay; // メッセージスレッドが持つ参照（表示用）。差し替える前のキットは、エンジンが、
+                                                        // 鳴っている音が使い終わるまで生かしておく（SampleEngine.h の「キットの寿命」）
+    double builtInKitRate = 0.0;                        // 仮の音のキットを作ったときのサンプリング周波数
     juce::File kitFile;
     juce::String missingKit;
     double currentSampleRate = 44100.0;

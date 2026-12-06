@@ -2,6 +2,7 @@
 # Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認、macOS は Phase 5 に備えたコンパイルの確認だけ。
 # Windows と Linux では、エンジンとミキサーを Python の参照実装と突き合わせ（engine_parity）、プロセッサーのパラメータ・個別出力・
 # 状態の保存を DAW 無しで確かめる（PluginMixTest）。Windows では、ミキサーの画面の操作も確かめて、画面を PNG に書く。
+# Linux では、メモリ検査（ASan と UBSan）を付けたビルドでも PluginMixTest を通す（sanitizers）。
 name: build
 
 on:
@@ -64,8 +65,9 @@ jobs:
       # 受け取らない。2026-12-06 まで、この段は pluginval が途中で落ちても緑のままだった（16 回のうち 2 回、「Automation」の途中で
       # 落ちていた。原因は、解放した後のキットを読むこと。plugin/Source/SampleEngine.h の「キットの寿命」）。
       # 出力をパイプに通して終わるのを待ち、終了コードが 0 で、出力に「SUCCESS」の行があることの両方を確かめる。
-      # 最初に、無いプラグインを検査させて、この確かめ方が失敗を拾えることを確かめる。本番は、乱数の種を変えて 3 回:
-      # 落ちた 2 回の種（0xfced9d、0x1fe51d6）と、毎回違う種
+      # 最初に、無いプラグインを検査させて、この確かめ方が失敗を拾えることを確かめる。本番は、乱数の種を変えて 5 回:
+      # 落ちた 2 回の種（0xfced9d、0x1fe51d6）と、毎回違う種で 3 回（落ちるかどうかは、pluginval が選ぶノートとメモリの並びで決まり、
+      # 1 回では見逃す。直す前のコード（419a114）では、3 回のうち 2 回が、終了コード -1073741819（アクセス違反）で落ちた）
       - name: Run pluginval
         shell: pwsh
         run: |
@@ -87,7 +89,9 @@ jobs:
           $runs = @(
             @{ name = "seed_fced9d"; extra = @("--random-seed", "0xfced9d") },
             @{ name = "seed_1fe51d6"; extra = @("--random-seed", "0x1fe51d6") },
-            @{ name = "random_seed"; extra = @() }
+            @{ name = "random_seed_1"; extra = @() },
+            @{ name = "random_seed_2"; extra = @() },
+            @{ name = "random_seed_3"; extra = @() }
           )
           $failed = @()
           foreach ($run in $runs) {
@@ -97,6 +101,21 @@ jobs:
             Write-Host "::error::pluginval が SUCCESS で終わらなかった: $($failed -join ', ')"
             exit 1
           }
+
+      # 参考: いちばん厳しい設定（強さ 10。でたらめな値を長く入れる検査、別のスレッドからの状態の読み書きなどが加わる）。
+      # 合格の条件は強さ 5（上の段）。ここは、落ちてもジョブを止めない（何が落ちるかを知るため。結果は記録に書く）
+      - name: Run pluginval at strictness 10 (informational)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Continue"
+          $vst3 = "build/DrumSamplerPlugin_artefacts/${{ env.BUILD_TYPE }}/VST3/DrumSamplerPlugin.vst3"
+          $log = "pluginval-logs/console_strictness_10.txt"
+          & "pluginval/pluginval.exe" --strictness-level 10 --validate-in-process --timeout-ms 300000 --output-dir pluginval-logs --validate $vst3 2>&1 | Tee-Object -FilePath $log | Out-Host
+          $code = $LASTEXITCODE
+          $success = [bool] (Select-String -Path $log -Pattern '^\s*SUCCESS\s*$' -Quiet)
+          Write-Host "pluginval (strictness 10): exit code $code, SUCCESS line: $success"
+          if (-not (($code -eq 0) -and $success)) { exit 1 }
 
       # 同じキットと打点から、C++ のエンジン（SampleEngine と Mixer）と Python の参照実装（render_midi、render_mix）が同じ音を出すか。
       # 鳴らし方だけと、ミキサーの設定 3 通り（EQ・コンプ・音量・定位、ミュートとソロ）
@@ -194,6 +213,44 @@ jobs:
       # 音を鳴らす処理の中でメモリを確保しないこと（malloc の呼び出しを数える。Linux だけ）
       - name: Plugin mixer (parameters, separate outputs, state, no allocation while processing)
         run: ./build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest build/plugin_mix_test
+
+  # メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）を付けて、プロセッサーのテストを通す。解放した後のメモリを読む、
+  # 配列の外を読み書きする、解放し忘れる、といった誤りを、その場で止めて見つける。ふつうのビルドでは、こういう誤りで落ちるかどうかが
+  # 運になる（2026-12-06: 差し替えで解放したキットを、フェードの途中の音が読んでいた。Windows の pluginval が 16 回のうち 2 回だけ落ちた）。
+  # PluginMixTest は、pluginval の「Automation」と同じ手順（準備し直して 1 ブロックだけ、を繰り返す）も通す
+  sanitizers:
+    name: Linux (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install JUCE dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxinerama-dev \
+            libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev
+
+      # ふつうのビルド（linux）とは、キャッシュを分ける（JUCE の道具のビルドの設定が違う）
+      - name: Cache JUCE and ONNX Runtime (FetchContent)
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/_deps
+            !build/_deps/onnxruntime_prebuilt-subbuild/**/*.zip
+          key: juce-ort-sanitizers-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt', 'plugin/cmake/**') }}
+
+      - name: Configure
+        run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDRUM_SANITIZE=ON
+
+      - name: Build
+        run: cmake --build build --target PluginMixTest
+
+      # 誤りが 1 つでもあれば、その場で止まって、終了コードが 0 でなくなる。終わりに、解放し忘れも調べる
+      - name: Plugin mixer under the sanitizers
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ./build/PluginMixTest_artefacts/Debug/PluginMixTest build/plugin_mix_test
 
   macos:
     name: macOS (compile check)
