@@ -117,14 +117,20 @@ void DrumSamplerAudioProcessorEditor::chooseModel (bool thenChooseStem)
                               if (! file.withFileExtension (".json").existsAsFile())
                                   showMessage (utf8 ("採譜モデルと同じ名前の .json が隣に無い: ") + file.withFileExtension (".json").getFullPathName());
                               else if (thenChooseStem)
-                                  // この呼び出しが戻ってから、次の選ぶ窓を開く（いまの窓の処理の中で、窓そのものを作り直さない）
-                                  juce::MessageManager::callAsync ([safe = juce::Component::SafePointer<DrumSamplerAudioProcessorEditor> (this)]
+                              {
+                                  // この呼び出しが戻ってから、次の選ぶ窓を開く（いまの窓の処理の中で、窓そのものを作り直さない）。
+                                  // SafePointer は、ラムダの外で作る（入れ子のラムダの取り込みの中の this を、MSVC は外側のラムダと読む）
+                                  const juce::Component::SafePointer<DrumSamplerAudioProcessorEditor> safe (this);
+                                  juce::MessageManager::callAsync ([safe]
                                   {
                                       if (safe != nullptr)
                                           safe->chooseStem();
                                   });
+                              }
                               else
+                              {
                                   showMessage ({});
+                              }
                           });
 }
 
