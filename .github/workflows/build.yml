@@ -262,12 +262,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # xvfb は、画面の操作の確認と、pluginval に使う仮の画面
+      # xvfb は、画面の操作の確認と、pluginval に使う仮の画面。
+      # fonts-ipafont-gothic は、日本語の字（IPA ゴシック）。GitHub の計算機には日本語の字が無く、画面の日本語を描けない。このジョブは
+      # Debug のビルドなので、描けない字があるたびに JUCE の assert が出る（bd24048 の回は、2 つのテストで 1,006 行）。下の最後の段で
+      # 「JUCE の assert が 1 行も出ていないこと」を確かめるので、字を入れておく
       - name: Install JUCE dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev xvfb
+            libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev xvfb fonts-ipafont-gothic
 
       # ふつうのビルド（linux）とは、キャッシュを分ける（JUCE の道具のビルドの設定が違う）。検査の種類ごとにも分ける
       - name: Cache JUCE and ONNX Runtime (FetchContent)
@@ -287,22 +290,36 @@ jobs:
       # メモリ検査は、誤りが 1 つでもあれば、その場で止まって、終了コードが 0 でなくなる。終わりに、解放し忘れも調べる。
       # スレッドの検査は、警告を全部出してから、終了コード 66 で終わる（除外のファイルが読めないときは、始めに止まる）。
       # 画面も作って、操作を通す（--snapshots。仮の画面 xvfb の上で）: 画面のコードの、配列の外の読み書きや、消した部品に触る誤りも、
-      # その場で止まる
+      # その場で止まる。
+      # 解放し忘れの検査で除くのは、fontconfig（字を探す OS のライブラリ）が、自分の全体の設定を作るときの確保だけ
+      # （plugin/Tools/lsan_suppressions.txt。Ubuntu 26.04 の fontconfig 2.17.1 で、画面を作るテストの終わりに「320 バイト、3 件」と出る。
+      # 解放し忘れではなく、検査の見落とし。除いた分は、終わりに「Suppressions used」の表で出る。除外のファイルは、報告が 1 件でも
+      # あるときにだけ読まれて、読めなければ、そこで止まる）。
+      # 出力は、ファイルにも残す（最後の段で、JUCE の assert が出ていないことを確かめる）
       - name: Plugin mixer under the sanitizer
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          LSAN_OPTIONS: suppressions=plugin/Tools/lsan_suppressions.txt
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
-        run: xvfb-run -a ./build/PluginMixTest_artefacts/Debug/PluginMixTest build/plugin_mix_test --snapshots build/mix_screens
+        run: |
+          set -o pipefail
+          mkdir -p build/sanitizer-logs
+          xvfb-run -a ./build/PluginMixTest_artefacts/Debug/PluginMixTest build/plugin_mix_test --snapshots build/mix_screens 2>&1 \
+            | tee build/sanitizer-logs/mix.log
 
       # プレビューと打点の手直し: 音を鳴らす処理を別のスレッドで回したまま、打点の手直し・A/B・位置・ステムとキットの差し替え・
       # 状態の保存と復元（別のスレッドから）を重ねる場面も通す。最後に、画面の操作（タブ、打点のレーン、詳細欄、キットのパッド）
       - name: Plugin preview under the sanitizer
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          LSAN_OPTIONS: suppressions=plugin/Tools/lsan_suppressions.txt
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
-        run: xvfb-run -a ./build/PluginPreviewTest_artefacts/Debug/PluginPreviewTest build/plugin_preview_test --snapshots build/preview_screens
+        run: |
+          set -o pipefail
+          xvfb-run -a ./build/PluginPreviewTest_artefacts/Debug/PluginPreviewTest build/plugin_preview_test --snapshots build/preview_screens 2>&1 \
+            | tee build/sanitizer-logs/preview.log
 
       # 裏の解析のテストに使うステム（16 秒の合成音。transcribe-parity で pipeline_parity.py が書くものと同じ。onnxruntime は要らない）
       - uses: actions/setup-python@v5
@@ -326,11 +343,35 @@ jobs:
       - name: Plugin analysis job under the sanitizer
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          LSAN_OPTIONS: suppressions=plugin/Tools/lsan_suppressions.txt
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
         run: |
+          set -o pipefail
           ./build/PluginJobTest_artefacts/Debug/PluginJobTest "build/job_stem/日本語のフォルダ/mono_44100.wav" \
-            analysis/models/crnn_synth_v0.onnx build/plugin_job_test --check-settings
+            analysis/models/crnn_synth_v0.onnx build/plugin_job_test --check-settings 2>&1 | tee build/sanitizer-logs/job.log
+
+      # JUCE の assert: Debug のビルドでは、JUCE の使い方の誤りや、描けない字を、「JUCE Assertion failure in <ファイル>:<行>」の行で
+      # 知らせる。出ても、プログラムは止まらず、テストは通ってしまう。3 つのテストの出力に 1 行でもあれば、不合格にする
+      # （手元で、日本語の字を隠して走らせると、同じ行が出て、この段が落ちることを確かめた）
+      - name: No JUCE assertions in the three runs
+        run: |
+          total=0
+          for name in mix preview job; do
+            log=build/sanitizer-logs/$name.log
+            if [ ! -f "$log" ]; then
+              echo "::error::テストの出力が無い: $log"
+              exit 1
+            fi
+            n=$(grep -c 'JUCE Assertion failure' "$log" || true)
+            echo "$name: JUCE の assert $n 行"
+            total=$((total + n))
+          done
+          if [ "$total" -ne 0 ]; then
+            cat build/sanitizer-logs/*.log | grep 'JUCE Assertion failure' | sort | uniq -c
+            echo "::error::JUCE の assert が $total 行出た（上が、場所ごとの数）"
+            exit 1
+          fi
 
       # ---- ここから下は、メモリ検査の回だけ ----
       # メモリ検査を付けた VST3 の本体（DAW が読み込む形）を、pluginval（Linux 版。Windows の検査と同じ版）に通す。

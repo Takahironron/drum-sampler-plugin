@@ -1,0 +1,16 @@
+# 解放し忘れの検査（LeakSanitizer。メモリ検査を付けたビルド cmake -DDRUM_SANITIZE=ON の終わりに走る）で除く報告。
+#   ASAN_OPTIONS=halt_on_error=1:detect_leaks=1 LSAN_OPTIONS=suppressions=plugin/Tools/lsan_suppressions.txt \
+#       xvfb-run -a build-asan/PluginMixTest_artefacts/Debug/PluginMixTest out_mix --snapshots out_png
+#
+# 除くのは、fontconfig（字を探す、OS のライブラリ。検査なしでビルドされている）が、自分の「全体の設定」を作るときの確保だけ。
+# 解放し忘れではなく、検査の見落とし（2026-12-06、CI の Ubuntu 26.04 ＝ fontconfig 2.17.1 で、画面を作るテストの終わりに
+# 「320 バイト、3 件」と出た。クラウドの Ubuntu 24.04 ＝ 2.15.0 では出ない）:
+#   - fontconfig 2.17 から、FcDefaultSubstitute（JUCE が、字を探すたびに呼ぶ）は FcConfigSetDefaultSubstitute (NULL, …) で、
+#     最初の 1 回に、fontconfig の全体の設定を作る。この設定は、プロセスが終わるまで fontconfig が持っている。
+#   - その設定は、設定ファイル（70-no-bitmaps-except-emoji.conf）の <rejectfont><pattern>（項目が 2 つ）を持つ。fontconfig の
+#     パターンは、項目の入れ物（16 個ぶん ＝ 256 バイト）を、ポインターではなく「自分からの隔たり」で指す（elts_offset）ので、
+#     検査は、入れ物（256 バイト）と、その先の値 2 つ（32 バイト × 2）を、だれも指していないと数える。合わせて 320 バイト、3 件。
+# 名前で当てるのは、その関数の下での確保だけ。自分のコードと JUCE が fontconfig のものを解放し忘れたとき（呼び出しの経路に
+# この関数が無い）は、除かれずに報告される。自分のコードと JUCE からの報告は、ここに足して消さない。
+# 経緯と、確かめたこと・確かめていないこと: docs/phase0/結果/2026-12-06_段階4_画面とプレビュー.md
+leak:FcConfigSetDefaultSubstitute
