@@ -30,7 +30,8 @@ namespace drum::analysis
     class Transcriber
     {
     public:
-        /** `modelBytes` は .onnx の中身。読めなければ std::runtime_error を投げる。 */
+        /** `modelBytes` は .onnx の中身。読めなければ std::runtime_error を投げる。
+            先に `loadOnnxRuntime`（OnnxRuntimeLoader.h）で ONNX Runtime を読み込んでおく（まだなら std::runtime_error）。 */
         Transcriber (const void* modelBytes, size_t modelSize, ModelInfo info, int numThreads = 0);
         ~Transcriber();
 

@@ -76,9 +76,14 @@ target_link_libraries(DrumSamplerPlugin PRIVATE
     juce::juce_recommended_warning_flags
 )
 
-# 解析の C++ 版のうち、JUCE にも ONNX Runtime にも依らない部分（パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）と、
-# その確認用のプログラム AnalyzeTest。
-# このフォルダだけでもビルドできる（Source/Analysis/CMakeLists.txt の頭の説明）
+# ONNX Runtime（MIT。採譜の推論に使う）。NuGet の公式パッケージを取ってくる（cmake/OnnxRuntime.cmake）。リンクはせず、
+# 共有ライブラリを実行ファイルやプラグインの本体の隣に写して、実行時に読み込む。
+# 手元のものを使うなら -DONNXRUNTIME_ROOT=<include と lib のあるフォルダ>。
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/OnnxRuntime.cmake")
+
+# 解析の C++ 版（JUCE に依らない）: drum_analysis（パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）、
+# drum_transcriber（採譜）、確認用のプログラム AnalyzeTest。
+# drum_analysis と AnalyzeTest は、このフォルダだけでもビルドできる（Source/Analysis/CMakeLists.txt の頭の説明）
 add_subdirectory(Source/Analysis)
 
 # DAW 無しでエンジンを通す確認用のコンソールプログラム（kit.json → WAV）
@@ -93,28 +98,10 @@ target_compile_definitions(KitRenderTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CUR
 target_link_libraries(KitRenderTest PRIVATE juce::juce_audio_utils PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 
 # 採譜（ONNX Runtime）を通す確認用のコンソールプログラム（WAV → 対数メル → 推論 → 打点）。Python の参照実装と突き合わせる
-# （analysis/transcribe_parity.py）。ONNX Runtime（MIT）は NuGet の公式パッケージを取ってくる（cmake/OnnxRuntime.cmake）。
-# 手元のものを使うなら -DONNXRUNTIME_ROOT=<include と lib のあるフォルダ>。
-#   cmake -S plugin -B build -DDRUM_WITH_ONNXRUNTIME=ON ...
+# （analysis/transcribe_parity.py）。
 #   cmake --build build --target TranscribeTest
-option(DRUM_WITH_ONNXRUNTIME "採譜（ONNX Runtime）を使うプログラムをビルドする" OFF)
-
-if(DRUM_WITH_ONNXRUNTIME)
-    include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/OnnxRuntime.cmake")
-
-    juce_add_console_app(TranscribeTest PRODUCT_NAME "TranscribeTest")
-    target_sources(TranscribeTest PRIVATE
-        Tools/TranscribeTest.cpp
-        Source/Analysis/Features.cpp
-        Source/Analysis/Features.h
-        Source/Analysis/Transcriber.cpp
-        Source/Analysis/Transcriber.h
-    )
-    target_compile_definitions(TranscribeTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0)
-    target_link_libraries(TranscribeTest PRIVATE juce::juce_audio_utils onnxruntime PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
-    if(WIN32) # 実行ファイルの隣に DLL を置く
-        add_custom_command(TARGET TranscribeTest POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${ONNXRUNTIME_LIBRARY_DIR}/onnxruntime.dll" "$<TARGET_FILE_DIR:TranscribeTest>"
-            VERBATIM)
-    endif()
-endif()
+juce_add_console_app(TranscribeTest PRODUCT_NAME "TranscribeTest")
+target_sources(TranscribeTest PRIVATE Tools/TranscribeTest.cpp)
+target_compile_definitions(TranscribeTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0)
+target_link_libraries(TranscribeTest PRIVATE juce::juce_audio_utils drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+drum_copy_onnxruntime(TranscribeTest)

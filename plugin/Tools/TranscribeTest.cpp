@@ -1,7 +1,11 @@
 // ドラムのステム（WAV）を採譜して、途中の値と打点を書き出す確認用のプログラム（DAW 無しで解析の入口を通す）。
 //
 // 使い方:
-//   TranscribeTest <model.onnx> <in.wav> <出力フォルダ> [--threads N]
+//   TranscribeTest <model.onnx> <in.wav> <出力フォルダ> [--threads N] [--preload-library <ファイル>]
+//
+// ONNX Runtime は、このプログラムの隣に置いた共有ライブラリを実行時に読み込む（ビルドが写す。Source/Analysis/OnnxRuntimeLoader.h）。
+// `--preload-library` は、先に別の ONNX Runtime を読み込んでおく（DAW の中で、他のプラグインや Windows が別の版を読み込んでいる
+// 場面を作る。それでも隣のライブラリを使うことの確認用）。
 //
 // 出力フォルダにできるもの:
 //   features.f32   対数メル（float32、行優先の [フレーム × メル]）
@@ -13,6 +17,7 @@
 // Python の参照実装（analysis/drumeval/infer.py の transcribe_onnx）と突き合わせるためのもの（analysis/transcribe_parity.py）。
 #include <juce_audio_utils/juce_audio_utils.h>
 
+#include "../Source/Analysis/OnnxRuntimeLoader.h"
 #include "../Source/Analysis/Transcriber.h"
 
 #include <iostream>
@@ -109,7 +114,7 @@ int main (int argc, char** argv)
         args.add (juce::String (juce::CharPointer_UTF8 (argv[i])));
     if (args.size() < 3)
     {
-        std::cerr << "使い方: TranscribeTest <model.onnx> <in.wav> <出力フォルダ> [--threads N]" << std::endl;
+        std::cerr << "使い方: TranscribeTest <model.onnx> <in.wav> <出力フォルダ> [--threads N] [--preload-library <ファイル>]" << std::endl;
         return 2;
     }
     const auto cwd = juce::File::getCurrentWorkingDirectory();
@@ -146,6 +151,36 @@ int main (int argc, char** argv)
         std::cerr << "出力フォルダを作れない: " << outDir.getFullPathName() << std::endl;
         return 1;
     }
+
+    juce::DynamicLibrary preloaded; // プログラムが終わるまで読み込んだままにする
+    const int preloadAt = args.indexOf ("--preload-library");
+    if (preloadAt >= 0 && preloadAt + 1 < args.size())
+    {
+        if (! preloaded.open (args[preloadAt + 1]))
+        {
+            std::cerr << "先に読み込むライブラリを読み込めない: " << args[preloadAt + 1].toRawUTF8() << std::endl;
+            return 1;
+        }
+        // OrtApiBase の 2 つ目の関数が、版の文字列を返す（onnxruntime_c_api.h）
+        struct ApiBaseHead
+        {
+            const void* (*getApi) (juce::uint32);
+            const char* (*getVersionString)();
+        };
+        using GetApiBase = const ApiBaseHead* (*)();
+        const auto getApiBase = reinterpret_cast<GetApiBase> (preloaded.getFunction ("OrtGetApiBase"));
+        const auto* base = getApiBase != nullptr ? getApiBase() : nullptr;
+        std::cout << "先に読み込んだ別の ONNX Runtime: " << args[preloadAt + 1].toRawUTF8() << "（版 "
+                  << (base != nullptr ? base->getVersionString() : "不明") << "）" << std::endl;
+    }
+
+    std::string loadError;
+    if (! loadOnnxRuntime ({}, loadError)) // このプログラムの隣に置いた共有ライブラリを読み込む（ビルドが写す）
+    {
+        std::cerr << loadError << std::endl;
+        return 1;
+    }
+    std::cout << "ONNX Runtime " << onnxRuntimeVersion() << "（" << pathToUtf8 (onnxRuntimeLocation()) << "）" << std::endl;
 
     try
     {

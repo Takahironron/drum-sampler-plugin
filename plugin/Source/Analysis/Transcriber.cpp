@@ -1,31 +1,16 @@
 #include "Transcriber.h"
 
+#include "OnnxRuntimeLoader.h"
+
+// ORT_API_MANUAL_INIT はビルドの設定で定義する（ONNX Runtime をリンクせず、OnnxRuntimeLoader が実行時に読み込む）
 #include <onnxruntime_cxx_api.h>
 
-#include <cstdlib>
 #include <stdexcept>
 
 namespace drum::analysis
 {
-    namespace
-    {
-        /** ONNX Runtime の公式の配布物（1.31.0 で確認）は、利用状況を Microsoft に送る機能（テレメトリ）が既定で有効
-            （配布物の Privacy.md）。初期化の前に環境変数 ORT_DISABLE_TELEMETRY=1 を置くと、そのプロセスでは送信の仕組みも
-            端末の識別子も作られない。利用者の同意なしに外へ送らないよう、必ず切る。 */
-        bool disableTelemetryBeforeInit()
-        {
-           #if defined (_WIN32)
-            _putenv_s ("ORT_DISABLE_TELEMETRY", "1");
-           #else
-            setenv ("ORT_DISABLE_TELEMETRY", "1", 1);
-           #endif
-            return true;
-        }
-    }
-
     struct Transcriber::Impl
     {
-        bool telemetryOff = disableTelemetryBeforeInit(); // env より前に初期化する（メンバーの並びの順）
         Ort::Env env { ORT_LOGGING_LEVEL_WARNING, "drum-transcriber" };
         Ort::SessionOptions options;
         std::unique_ptr<Ort::Session> session;
@@ -33,11 +18,16 @@ namespace drum::analysis
     };
 
     Transcriber::Transcriber (const void* modelBytes, size_t modelSize, ModelInfo info, int numThreads)
-        : impl_ (std::make_unique<Impl>()), info_ (std::move (info))
+        : info_ (std::move (info))
     {
+        // ONNX Runtime を読み込む前に API を呼ぶと落ちる。利用状況の送信を切る環境変数も、loadOnnxRuntime が読み込みの前に置く
+        if (! isOnnxRuntimeLoaded())
+            throw std::runtime_error ("ONNX Runtime を読み込んでいない（先に loadOnnxRuntime を呼ぶ）");
         try
         {
-            impl_->env.DisableTelemetryEvents(); // 環境変数に加えて、API でも切る
+            impl_ = std::make_unique<Impl>();
+            // 利用状況の送信を、API でも切る（Windows の配布物は ETW に書く方式で、環境変数を見ない。docs/phase0/ライセンス一覧.md の 6）
+            impl_->env.DisableTelemetryEvents();
             if (numThreads > 0)
                 impl_->options.SetIntraOpNumThreads (numThreads);
             impl_->options.SetGraphOptimizationLevel (GraphOptimizationLevel::ORT_ENABLE_ALL);

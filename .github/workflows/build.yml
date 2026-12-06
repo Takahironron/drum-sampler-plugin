@@ -24,11 +24,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache JUCE (FetchContent)
+      # ONNX Runtime は NuGet のパッケージ（160 MB の zip）を取って展開する。取ってきた zip そのものはキャッシュに入れない
+      - name: Cache JUCE and ONNX Runtime (FetchContent)
         uses: actions/cache@v4
         with:
-          path: build/_deps
-          key: juce-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt') }}
+          path: |
+            build/_deps
+            !build/_deps/onnxruntime_prebuilt-subbuild/**/*.zip
+          key: juce-ort-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt', 'plugin/cmake/**') }}
 
       - name: Configure
         run: cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
@@ -82,11 +85,14 @@ jobs:
           sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxinerama-dev \
             libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev
 
-      - name: Cache JUCE (FetchContent)
+      # ONNX Runtime は NuGet のパッケージ（160 MB の zip）を取って展開する。取ってきた zip そのものはキャッシュに入れない
+      - name: Cache JUCE and ONNX Runtime (FetchContent)
         uses: actions/cache@v4
         with:
-          path: build/_deps
-          key: juce-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt') }}
+          path: |
+            build/_deps
+            !build/_deps/onnxruntime_prebuilt-subbuild/**/*.zip
+          key: juce-ort-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt', 'plugin/cmake/**') }}
 
       - name: Configure
         run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
@@ -117,11 +123,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cache JUCE (FetchContent)
+      # ONNX Runtime は NuGet のパッケージ（160 MB の zip）を取って展開する。取ってきた zip そのものはキャッシュに入れない
+      - name: Cache JUCE and ONNX Runtime (FetchContent)
         uses: actions/cache@v4
         with:
-          path: build/_deps
-          key: juce-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt') }}
+          path: |
+            build/_deps
+            !build/_deps/onnxruntime_prebuilt-subbuild/**/*.zip
+          key: juce-ort-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt', 'plugin/cmake/**') }}
 
       - name: Configure
         run: cmake -S plugin -B build -G Xcode

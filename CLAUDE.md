@@ -100,7 +100,8 @@
 - **増強に混ぜる音（にじみ）も権利の明確な音だけ**: 製品用のモデル（v6 から）は `analysis/make_bleed_set.py` の合成音を使う。CD 曲のステムを増強や微調整に使ったモデル（v1〜v5、`crnn_ft_*`）は評価用に限る。
 - **特許（R9）**: 録音から材質を推定する米国特許（UNC、US 9,401,684 B2）がある。Phase 2 で推定を入れる前に請求項と権利の状態を確認する。
 - **実時間処理**: オーディオスレッドでメモリの確保、ロック、ファイル入出力、推論をしない。
-- **ONNX Runtime のテレメトリを切る**: 公式の配布物（C++ 版も pip 版も、1.31.0 で確認）は、利用状況を Microsoft に送る機能が既定で有効。Python では `onnxruntime` を直接 import せず `drumeval.infer.import_onnxruntime` を使う。C++ は `Transcriber` が初期化の前に切る（`docs/phase0/ライセンス一覧.md` の 6）。
+- **ONNX Runtime のテレメトリを切る**: 公式の配布物（C++ 版も pip 版も、1.31.0 で確認）は、利用状況を Microsoft に送る機能が既定で有効。Python では `onnxruntime` を直接 import せず `drumeval.infer.import_onnxruntime` を使う。C++ は `loadOnnxRuntime`（`OnnxRuntimeLoader`）が読み込みの前に環境変数を置き、`Transcriber` が API でも切る（Windows の配布物は方式が違い、API の方が効く。`docs/phase0/ライセンス一覧.md` の 6）。
+- **ONNX Runtime にリンクしない**: プラグインは DAW のプロセスの中で動くので、リンクすると Windows の System32 の古い `onnxruntime.dll` や他のプラグインの版を掴む。`loadOnnxRuntime` で、プラグインの本体の隣に置いたライブラリを絶対パスで読み込む（ビルドが写す）。ONNX Runtime のヘッダーを読む .cpp は `drum_transcriber`（`ORT_API_MANUAL_INIT` を定義）に入れる。
 - 範囲が膨らんだら、追加の要望は機能 C に入れて次の版で判断する（R6）。
 
 ## 資料の場所

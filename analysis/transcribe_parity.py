@@ -143,14 +143,19 @@ def cmd_check(work: Path) -> int:
     return 0 if ok else 1
 
 
-def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int) -> int:
-    """make → C++ のプログラム → check を続けて行う。"""
+def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, preload: str | None = None) -> int:
+    """make → C++ のプログラム → check を続けて行う。
+
+    `preload` は、C++ のプログラムに先に読み込ませる別の ONNX Runtime のライブラリ（DAW の中で、他のプラグインや Windows が
+    別の版を読み込んでいる場面を作る。それでも、プログラムの隣に置いたライブラリで同じ結果になることを確かめる）。
+    """
     import subprocess
 
     if cmd_make(work, model, seconds, seed) != 0:
         return 1
+    extra = ["--preload-library", preload] if preload else []
     for name in STEMS:
-        r = subprocess.run([str(tool), str(model), str(work / f"{name}.wav"), str(work / f"cpp_{name}")])
+        r = subprocess.run([str(tool), str(model), str(work / f"{name}.wav"), str(work / f"cpp_{name}"), *extra])
         if r.returncode != 0:
             print(f"{tool.name} が失敗した（{name}、終了コード {r.returncode}）")
             return 1
@@ -165,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--seconds", type=float, default=30.0, help="検査用のステムの長さ（make）")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tool", default=None, help="TranscribeTest の実行ファイル（run）")
+    ap.add_argument("--preload-library", default=None,
+                    help="C++ のプログラムに先に読み込ませる、別の ONNX Runtime のライブラリ（run。別の版が読み込まれている場面の確認）")
     args = ap.parse_args(argv)
     work = Path(args.work_dir)
     if args.command == "make":
@@ -172,7 +179,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         if not args.tool:
             ap.error("run には --tool が要る")
-        return cmd_run(work, Path(args.model), Path(args.tool), args.seconds, args.seed)
+        return cmd_run(work, Path(args.model), Path(args.tool), args.seconds, args.seed, args.preload_library)
     return cmd_check(work)
 
 

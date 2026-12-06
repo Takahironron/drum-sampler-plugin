@@ -57,7 +57,7 @@ jobs:
           key: juce-ort-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt', 'plugin/cmake/**') }}
 
       - name: Configure
-        run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDRUM_WITH_ONNXRUNTIME=ON
+        run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build TranscribeTest
         run: cmake --build build --target TranscribeTest
@@ -70,6 +70,15 @@ jobs:
         run: |
           pip install -r analysis/requirements.txt onnxruntime==${{ env.ONNXRUNTIME_VERSION }}
           python analysis/transcribe_parity.py run build/transcribe_parity --tool build/TranscribeTest_artefacts/Release/TranscribeTest
+
+      # DAW の中では、他のプラグインが別の ONNX Runtime を先に読み込んでいることがある。その場面でも、プログラムの隣に置いた
+      # ライブラリを使い、同じ結果になることを確かめる（先に読み込むのは pip 版のライブラリ。onnxruntime を import せずに場所だけ調べる）
+      - name: Transcription parity with another ONNX Runtime already loaded
+        run: |
+          other=$(python -c "import importlib.util, pathlib; d = pathlib.Path(importlib.util.find_spec('onnxruntime').origin).parent / 'capi'; print(sorted(d.glob('libonnxruntime.so*'))[0])")
+          echo "先に読み込むライブラリ: $other"
+          python analysis/transcribe_parity.py run build/transcribe_parity_preload --seconds 10 \
+            --tool build/TranscribeTest_artefacts/Release/TranscribeTest --preload-library "$other"
 
   windows:
     name: Windows（C++ の採譜 vs Python）
@@ -89,7 +98,7 @@ jobs:
           key: juce-ort-${{ runner.os }}-${{ hashFiles('plugin/CMakeLists.txt', 'plugin/cmake/**') }}
 
       - name: Configure
-        run: cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64 -DDRUM_WITH_ONNXRUNTIME=ON
+        run: cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
 
       - name: Build TranscribeTest
         run: cmake --build build --config Release --target TranscribeTest
@@ -103,4 +112,18 @@ jobs:
         run: |
           pip install -r analysis/requirements.txt onnxruntime==${{ env.ONNXRUNTIME_VERSION }}
           python analysis/transcribe_parity.py run build/transcribe_parity --tool build/TranscribeTest_artefacts/Release/TranscribeTest.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # DAW の中では、他のプラグインや Windows が、別の版の ONNX Runtime を先に読み込んでいることがある（Windows には System32 に
+      # 古い onnxruntime.dll が入っていることがある）。その場面でも、プログラムの隣に置いたライブラリを使い、同じ結果になることを
+      # 確かめる。System32 に無ければ、pip 版の DLL（同じ版だが別のファイル）を先に読み込む
+      - name: Transcription parity with another ONNX Runtime already loaded
+        shell: pwsh
+        run: |
+          $other = Join-Path $env:WINDIR "System32\onnxruntime.dll"
+          if (-not (Test-Path $other)) {
+            $other = python -c "import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec('onnxruntime').origin).parent / 'capi' / 'onnxruntime.dll')"
+          }
+          Write-Host "先に読み込むライブラリ: $other"
+          python analysis/transcribe_parity.py run build/transcribe_parity_preload --seconds 10 --tool build/TranscribeTest_artefacts/Release/TranscribeTest.exe --preload-library $other
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
