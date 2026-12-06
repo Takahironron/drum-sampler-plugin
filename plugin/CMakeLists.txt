@@ -85,6 +85,8 @@ set(DRUM_PLUGIN_SOURCES
     Source/MixParameters.h
     Source/Mixer.cpp
     Source/Mixer.h
+    Source/MixerPanel.cpp
+    Source/MixerPanel.h
     Source/SampleEngine.cpp
     Source/SampleEngine.h
     Source/StemAnalysis.cpp

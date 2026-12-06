@@ -1,7 +1,7 @@
 # プラグインのビルドと pluginval による検査（Phase 0 から）。
 # Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認、macOS は Phase 5 に備えたコンパイルの確認だけ。
 # Windows と Linux では、エンジンとミキサーを Python の参照実装と突き合わせ（engine_parity）、プロセッサーのパラメータ・個別出力・
-# 状態の保存を画面なしで確かめる（PluginMixTest）。
+# 状態の保存を DAW 無しで確かめる（PluginMixTest）。Windows では、ミキサーの画面の操作も確かめて、画面を PNG に書く。
 name: build
 
 on:
@@ -82,12 +82,22 @@ jobs:
           python analysis/engine_parity.py run build/demo_kit build/parity --tool "build/KitRenderTest_artefacts/${{ env.BUILD_TYPE }}/KitRenderTest.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # プロセッサーを画面なしで動かす: パラメータ、出力の組み合わせ、個別出力、鳴っている途中の変更、状態の保存と復元、mix.json
-      - name: Plugin mixer (parameters, separate outputs, state)
+      # プロセッサーを DAW 無しで動かす: パラメータ、出力の組み合わせ、個別出力、鳴っている途中の変更、状態の保存と復元、mix.json。
+      # 最後に画面も作って、ミキサーの操作（キットに保存、キットから読む、kit.json を落とす）を確かめ、各場面を PNG に書く
+      # （Windows での見え方: 日本語の字、つまみの大きさ。成果物 DrumSamplerPlugin-windows-screens）
+      - name: Plugin mixer (parameters, separate outputs, state, screen)
         shell: pwsh
         run: |
-          & "build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest.exe" build/plugin_mix_test
+          & "build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest.exe" build/plugin_mix_test --snapshots build/mix_screens
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload screens
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DrumSamplerPlugin-windows-screens
+          path: build/mix_screens/
+          if-no-files-found: ignore
 
       - name: Upload VST3
         uses: actions/upload-artifact@v4

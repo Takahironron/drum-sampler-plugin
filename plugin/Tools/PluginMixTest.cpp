@@ -1,7 +1,11 @@
 // プラグインのプロセッサーを画面なしで動かして、ミキサーと出力まわり（Phase 1 の段階 3）を確かめる確認用のプログラム（DAW の代わり）。
 //
 // 使い方:
-//   PluginMixTest <作業フォルダ>
+//   PluginMixTest <作業フォルダ> [--snapshots <フォルダ>]
+//
+// `--snapshots` を付けると、最後に画面（PluginEditor）も作り、ミキサーの各場面の見た目を PNG に書く（DAW 無しで画面を確かめる。
+// 画面を作れる環境で。Linux は xvfb-run でよい）。このとき、画面の操作も確かめる: 「キットに保存」「キットから読む」のボタン、
+// kit.json を画面に落としたときにキットのミックスも読むこと、キットが見つからないときの知らせ。
 //
 // 確かめること（1 つでも外れたら終了コード 1）:
 //   1. パラメータ: 全体の音量 + 種類ごとに 20 個。ID に重なりが無い。個別出力の切り替えだけ、オートメーションの対象外
@@ -23,6 +27,7 @@
 #include "../Source/MixFile.h"
 #include "../Source/MixParameters.h"
 #include "../Source/Mixer.h"
+#include "../Source/MixerPanel.h"
 #include "../Source/PluginProcessor.h"
 #include "../Source/SampleEngine.h"
 #include "../Source/Text.h"
@@ -229,6 +234,21 @@ namespace
 
     float getStrip (Processor& p, int strip, Item item) { return p.getState().getRawParameterValue (drum::mix::parameterId (strip, item))->load(); }
 
+    /** ミキサーが使う値（パラメータの値を、刻みの 10 進数に丸めたもの）。値を比べるときは、こちらを使う:
+        ホストが持つ float の値（getStrip）は、コンパイラーや CPU（掛け算と足し算を 1 つの命令にまとめるか）で、最後の桁が変わる
+        （-9 dB が -8.99999905 になる）。 */
+    kit::StripSettings readStrip (Processor& p, int strip) { return drum::mix::attach (p.getState(), strip).read(); }
+
+    bool sameSettings (const kit::StripSettings& a, const kit::StripSettings& b)
+    {
+        const auto eq = [] (double x, double y) { return juce::exactlyEqual (x, y); };
+        return eq (a.gainDb, b.gainDb) && eq (a.pan, b.pan) && a.mute == b.mute && a.solo == b.solo && a.eqOn == b.eqOn
+               && eq (a.lowCutHz, b.lowCutHz) && eq (a.lowGainDb, b.lowGainDb) && eq (a.lowFreq, b.lowFreq) && eq (a.midGainDb, b.midGainDb)
+               && eq (a.midFreq, b.midFreq) && eq (a.midQ, b.midQ) && eq (a.highGainDb, b.highGainDb) && eq (a.highFreq, b.highFreq)
+               && a.compOn == b.compOn && eq (a.thresholdDb, b.thresholdDb) && eq (a.ratio, b.ratio) && eq (a.attackMs, b.attackMs)
+               && eq (a.releaseMs, b.releaseMs) && eq (a.makeupDb, b.makeupDb);
+    }
+
     /** processBlock を blockSize ずつ回して、全部の出力のチャンネルを返す。extraMidi は、毎ブロックの頭に入れる（ノートオン以外）。 */
     juce::AudioBuffer<float> render (Processor& p, const std::vector<Event>& events, int numSamples, int blockSize = 256, const Hook& beforeBlock = {},
                                      const std::vector<juce::MidiMessage>& extraMidi = {})
@@ -426,17 +446,75 @@ namespace
         return n;
     }
 
+    // ---- 画面の PNG（`--snapshots` のとき） ----
+
+    void saveSnapshot (juce::Component& component, const juce::File& folder, const char* name)
+    {
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (200); // 画面がタイマーで状態を読むのを待つ
+        // 2 倍の大きさで、ソフトウェアで描く（画面や GPU の無い計算機でも、同じように描ける）
+        const float scale = 2.0f;
+        juce::Image image (juce::Image::ARGB, juce::roundToInt (scale * (float) component.getWidth()),
+                           juce::roundToInt (scale * (float) component.getHeight()), true, juce::SoftwareImageType());
+        {
+            juce::Graphics g (image);
+            g.addTransform (juce::AffineTransform::scale (scale));
+            component.paintEntireComponent (g, true);
+        }
+        const auto file = folder.getChildFile (name);
+        file.deleteFile();
+        juce::FileOutputStream out (file);
+        if (out.openedOk())
+            juce::PNGImageFormat().writeImageToStream (image, out);
+    }
+
+    drum::MixerPanel* findMixerPanel (juce::Component& parent)
+    {
+        for (auto* child : parent.getChildren())
+            if (auto* panel = dynamic_cast<drum::MixerPanel*> (child))
+                return panel;
+        return nullptr;
+    }
+
+    // その文字のボタンを押す（押せる状態のときだけ。押したときの処理を、その場で呼ぶ）
+    bool pressButton (juce::Component& parent, const juce::String& buttonText)
+    {
+        for (auto* child : parent.getChildren())
+            if (auto* button = dynamic_cast<juce::TextButton*> (child))
+                if (button->getButtonText() == buttonText && button->isEnabled() && button->onClick != nullptr)
+                {
+                    button->onClick();
+                    return true;
+                }
+        return false;
+    }
+
+    // 画面のどこかに、その文字を含む知らせが出ているか
+    bool showsText (juce::Component& parent, const juce::String& part)
+    {
+        for (auto* child : parent.getChildren())
+            if (auto* label = dynamic_cast<juce::Label*> (child))
+                if (label->isVisible() && label->getText().contains (part))
+                    return true;
+        return false;
+    }
+
     // ---- 検査 ----
 
     int run (juce::StringArray args)
     {
         drum::tools::useUtf8Console();
+        juce::String snapshotText;
+        if (const int flag = args.indexOf ("--snapshots"); flag >= 0 && flag + 1 < args.size())
+        {
+            snapshotText = args[flag + 1];
+            args.removeRange (flag, 2);
+        }
         if (args.size() != 1)
         {
-            std::cerr << "使い方: PluginMixTest <作業フォルダ>" << std::endl;
+            std::cerr << "使い方: PluginMixTest <作業フォルダ> [--snapshots <フォルダ>]" << std::endl;
             return 2;
         }
-        const juce::ScopedJuceInitialiser_GUI juceInitialiser; // メッセージの仕組みを用意する（画面は作らない）
+        const juce::ScopedJuceInitialiser_GUI juceInitialiser; // メッセージの仕組みを用意する（画面は、--snapshots のときだけ作る）
         const auto work = juce::File::getCurrentWorkingDirectory().getChildFile (args[0]);
         work.deleteRecursively();
         work.createDirectory();
@@ -944,24 +1022,23 @@ namespace
             const bool loaded = q->loadMixFromKit (error);
             bool sameMix = loaded;
             for (int s = 0; s < numStrips; ++s)
-                for (int k = 0; k < drum::mix::numItems; ++k)
-                    if ((Item) k != Item::separateOut)
-                        sameMix = sameMix && juce::exactlyEqual (getStrip (*p, s, (Item) k), getStrip (*q, s, (Item) k));
-            check (sameMix, "別のプロセッサーで読むと、同じ設定になる " + text (error));
+                sameMix = sameMix && sameSettings (readStrip (*p, s), readStrip (*q, s));
+            check (sameMix && juce::exactlyEqual (readStrip (*q, 0).gainDb, -3.5) && juce::exactlyEqual (readStrip (*q, 2).midQ, 1.4) && readStrip (*q, 4).mute,
+                   "別のプロセッサーで読むと、同じ設定になる " + text (error));
             check (getStrip (*q, 0, Item::separateOut) < 0.5f, "個別出力の切り替えは、キットではなくプロジェクトの設定（読んでも変わらない）");
 
             mixFile.replaceWithText ("{ \"kick\": { \"gain_db\": 99, \"pan\": -7, \"ratio\": 0.2 } }");
             auto clamped = makeProcessor (ownKit);
             setStrip (*clamped, 1, Item::gain, -9.0f);
             const bool loadedClamped = clamped->loadMixFromKit (error);
-            check (loadedClamped && juce::exactlyEqual (getStrip (*clamped, 0, Item::gain), 12.0f) && juce::exactlyEqual (getStrip (*clamped, 0, Item::pan), -1.0f)
-                       && juce::exactlyEqual (getStrip (*clamped, 0, Item::ratio), 1.0f) && juce::exactlyEqual (getStrip (*clamped, 1, Item::gain), 0.0f),
+            check (loadedClamped && juce::exactlyEqual (readStrip (*clamped, 0).gainDb, 12.0) && juce::exactlyEqual (readStrip (*clamped, 0).pan, -1.0)
+                       && juce::exactlyEqual (readStrip (*clamped, 0).ratio, 1.0) && juce::exactlyEqual (readStrip (*clamped, 1).gainDb, 0.0),
                    "範囲の外の値は端に寄せる。書いていない項目は既定値に戻る");
             mixFile.replaceWithText ("{ \"kick\": { \"gain_db\": \"loud\" } }");
             auto untouched = makeProcessor (ownKit);
             setStrip (*untouched, 0, Item::gain, -9.0f);
             const bool loadedBadValue = untouched->loadMixFromKit (error);
-            check (! loadedBadValue && error.isNotEmpty() && juce::exactlyEqual (getStrip (*untouched, 0, Item::gain), -9.0f),
+            check (! loadedBadValue && error.isNotEmpty() && juce::exactlyEqual (readStrip (*untouched, 0).gainDb, -9.0),
                    "読めない mix.json は、理由を返して、設定を変えない（" + text (error) + "）");
             mixFile.replaceWithText ("{ not json");
             const bool loadedNotJson = untouched->loadMixFromKit (error);
@@ -998,12 +1075,17 @@ namespace
         std::cout << "11. 音を鳴らす処理の中のメモリ確保" << std::endl;
        #if DRUM_WATCH_ALLOCATIONS
         {
-            // 見張りそのものが働いていることを確かめる
+            // 見張りそのものが働いていることを確かめる: malloc と new を 1 回ずつ。コンパイラーは、使わない確保を消してよいので
+            // （GCC 15 は、中身を使わない std::vector の確保を消した）、ポインターを volatile の変数に置いて、消せなくする
             const int before = watchedAllocations.load();
             {
                 const AllocationWatch watch;
-                std::vector<int> probe (1000);
-                probe[0] = 1;
+                static void* volatile keep = nullptr;
+                keep = std::malloc (1000);
+                std::free (keep);
+                keep = new int[1000];
+                delete[] static_cast<int*> (keep);
+                keep = nullptr;
             }
             const int probed = watchedAllocations.load() - before;
             // キットを差し替えた直後のブロックも含める
@@ -1017,7 +1099,7 @@ namespace
             render (*p, events, 4096);
             const int duringSwap = watchedAllocations.load() - beforeSwap;
             const int total = watchedAllocations.load() - probed;
-            check (probed >= 1, "見張りが働いている（わざと確保すると数える）");
+            check (probed == 2, "見張りが働いている（わざと malloc と new で確保すると、2 回と数える。数えた回数 " + std::to_string (probed) + "）");
             check (total == 0 && duringSwap == 0, "ここまでの processBlock の中で、メモリを確保していない（" + std::to_string (total) + " 回）");
         }
        #else
@@ -1065,6 +1147,80 @@ namespace
             check (loudest > 0.1 && share < 0.25,
                    "全部の種類の EQ とコンプを入れた 20 秒を、" + juce::String (took, 3).toStdString() + " 秒で処理（実時間の "
                        + juce::String (100.0 * share, 2).toStdString() + "%。目安は 25% 未満）");
+        }
+
+        if (snapshotText.isNotEmpty())
+        {
+            std::cout << "画面の PNG" << std::endl;
+            const auto folder = juce::File::getCurrentWorkingDirectory().getChildFile (snapshotText);
+            folder.createDirectory();
+            auto p = makeProcessor (kitJson);
+            prepare (*p, stereo, noAux);
+            {
+                std::unique_ptr<juce::AudioProcessorEditor> editor (p->createEditor());
+                auto* panel = editor != nullptr ? findMixerPanel (*editor) : nullptr;
+                check (panel != nullptr, "画面に、ミキサーがある");
+                if (panel != nullptr)
+                {
+                    saveSnapshot (*editor, folder, "mix_1_default.png");
+                    // スネアを選んで、いくつか動かす。キックの個別出力は入だが、ホスト（ここ）は出力を有効にしていない
+                    const std::pair<Item, float> snare[] = { { Item::gain, -3.5f }, { Item::pan, -0.3f }, { Item::eqOn, 1.0f }, { Item::lowCut, 90.0f },
+                                                             { Item::lowGain, 2.5f }, { Item::midGain, -4.0f }, { Item::midQ, 2.0f }, { Item::highGain, 3.0f },
+                                                             { Item::compOn, 1.0f }, { Item::threshold, -22.0f }, { Item::ratio, 3.0f }, { Item::makeup, 2.0f } };
+                    for (const auto& [item, value] : snare)
+                        setStrip (*p, 1, item, value);
+                    setStrip (*p, 0, Item::separateOut, 1.0f);
+                    setStrip (*p, 2, Item::pan, 0.4f);
+                    setStrip (*p, 3, Item::mute, 1.0f);
+                    setStrip (*p, 4, Item::solo, 1.0f);
+                    panel->selectStrip (1);
+                    saveSnapshot (*editor, folder, "mix_2_snare.png");
+                    panel->setShowAll (true);
+                    saveSnapshot (*editor, folder, "mix_3_all.png");
+                    check (panel->selectedStrip() == 1 && panel->showsAll(), "種類を選ぶ、「詳しく」を開く");
+
+                    // 「キットに保存」→ mix.json ができて、知らせが出る。「キットから読む」が押せるようになる
+                    p->kitMixFile().deleteFile();
+                    const bool pressedSave = pressButton (*panel, drum::utf8 ("キットに保存"));
+                    saveSnapshot (*editor, folder, "mix_4_saved.png");
+                    check (pressedSave && p->kitMixFile().existsAsFile() && showsText (*editor, drum::utf8 ("ミックスをキットに保存した")),
+                           "「キットに保存」を押すと、mix.json ができて、知らせが出る");
+
+                    // 設定を動かしてから「キットから読む」→ 保存したミックスに戻る
+                    const auto savedSnare = readStrip (*p, 1);
+                    setStrip (*p, 1, Item::gain, 6.0f);
+                    setStrip (*p, 1, Item::eqOn, 0.0f);
+                    const bool pressedLoad = pressButton (*panel, drum::utf8 ("キットから読む"));
+                    check (pressedLoad && sameSettings (readStrip (*p, 1), savedSnare) && showsText (*editor, drum::utf8 ("キットのミックス（mix.json）を読んだ")),
+                           "「キットから読む」を押すと、保存したミックスに戻って、知らせが出る");
+
+                    // kit.json を画面に落とす → キットと一緒に、保存したミックスも読む
+                    setStrip (*p, 1, Item::gain, 6.0f);
+                    if (auto* target = dynamic_cast<juce::FileDragAndDropTarget*> (editor.get()))
+                        target->filesDropped ({ kitJson.getFullPathName() }, 10, 10);
+                    saveSnapshot (*editor, folder, "mix_5_kit_with_mix.png");
+                    check (sameSettings (readStrip (*p, 1), savedSnare) && showsText (*editor, drum::utf8 ("キットと、キットに保存したミックス")),
+                           "kit.json を画面に落とすと、キットに保存したミックスも読んで、知らせが出る");
+                    p->kitMixFile().deleteFile();
+                }
+            }
+            // プロジェクトのキットが見つからないときの画面
+            const auto movable = work.getChildFile (drum::utf8 ("画面用のキット"));
+            const auto movableJson = writeTestKit (movable);
+            auto saved = makeProcessor (movableJson);
+            juce::MemoryBlock block;
+            saved->getStateInformation (block);
+            movable.deleteRecursively();
+            auto lost = makeProcessor ({});
+            lost->setStateInformation (block.getData(), (int) block.getSize());
+            prepare (*lost, stereo, noAux);
+            std::unique_ptr<juce::AudioProcessorEditor> editor (lost->createEditor());
+            if (editor != nullptr)
+            {
+                saveSnapshot (*editor, folder, "mix_6_missing_kit.png");
+                check (showsText (*editor, drum::utf8 ("プロジェクトのキットが見つからない")), "プロジェクトのキットが見つからないときは、画面に知らせが出る");
+            }
+            std::cout << "  " << text (folder.getFullPathName()) << std::endl;
         }
 
         std::cout << (failures == 0 ? "合格" : "不合格") << std::endl;

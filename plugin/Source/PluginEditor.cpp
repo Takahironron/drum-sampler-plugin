@@ -15,7 +15,7 @@ namespace
 }
 
 DrumSamplerAudioProcessorEditor::DrumSamplerAudioProcessorEditor (DrumSamplerAudioProcessor& p)
-    : AudioProcessorEditor (&p), processor (p)
+    : AudioProcessorEditor (&p), processor (p), mixerPanel (p)
 {
     gainSlider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
     gainSlider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 80, 20);
@@ -23,7 +23,9 @@ DrumSamplerAudioProcessorEditor::DrumSamplerAudioProcessorEditor (DrumSamplerAud
     gainAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
         processor.getState(), "gain", gainSlider);
 
-    gainLabel.setText ("Gain", juce::dontSendNotification);
+    gainSlider.setTextValueSuffix (" dB");
+    gainSlider.setTooltip (utf8 ("全体の音量。メインの出力にだけ掛かる（個別の出力には掛からない）"));
+    gainLabel.setText (utf8 ("全体の音量"), juce::dontSendNotification);
     gainLabel.setJustificationType (juce::Justification::centred);
     addAndMakeVisible (gainLabel);
 
@@ -78,9 +80,13 @@ DrumSamplerAudioProcessorEditor::DrumSamplerAudioProcessorEditor (DrumSamplerAud
 
     kitInfo.setJustificationType (juce::Justification::topLeft);
     kitInfo.setFont (juce::FontOptions (13.0f));
+    kitInfo.setMinimumHorizontalScale (0.7f);
     addAndMakeVisible (kitInfo);
 
-    setSize (620, 400);
+    mixerPanel.onMessage = [this] (const juce::String& text) { showMessage (text); };
+    addAndMakeVisible (mixerPanel);
+
+    setSize (900, 690);
     refresh();
     startTimerHz (15);
 }
@@ -160,10 +166,16 @@ void DrumSamplerAudioProcessorEditor::analyze (const juce::File& stem)
 void DrumSamplerAudioProcessorEditor::loadKit (const juce::File& kitJson)
 {
     juce::String error;
-    if (processor.loadKit (kitJson, error))
-        showMessage ({});
-    else
+    if (! processor.loadKit (kitJson, error))
+    {
         showMessage (utf8 ("読み込み失敗: ") + error);
+        return;
+    }
+    // キットのフォルダに、保存したミックス（mix.json）があれば、それで始める（解析したばかりのキットには無い）
+    if (processor.loadMixFromKit (error))
+        showMessage (utf8 ("キットと、キットに保存したミックス（mix.json）を読んだ"));
+    else
+        showMessage (error.isNotEmpty() ? utf8 ("キットは読んだが、ミックスは読めない: ") + error : juce::String());
 }
 
 void DrumSamplerAudioProcessorEditor::showMessage (const juce::String& text)
@@ -231,6 +243,7 @@ void DrumSamplerAudioProcessorEditor::timerCallback()
     }
     if (status.running != wasRunning || processor.revision() != seenRevision)
         refresh();
+    mixerPanel.refresh(); // 変わっていなければ、何もしない
 }
 
 void DrumSamplerAudioProcessorEditor::refresh()
@@ -260,6 +273,9 @@ void DrumSamplerAudioProcessorEditor::refresh()
     modelLabel.setTooltip (model.getFullPathName());
 
     juce::String text;
+    if (const auto missing = processor.missingKitPath(); missing.isNotEmpty())
+        text << utf8 ("プロジェクトのキットが見つからない（仮の音で鳴らしている）: ") << missing << "\n"
+             << utf8 ("フォルダを元の場所に戻してプロジェクトを開き直すか、「kit.json を読む」で選び直す\n\n");
     if (auto kit = processor.currentKit())
     {
         const auto file = processor.currentKitFile();
@@ -296,6 +312,8 @@ void DrumSamplerAudioProcessorEditor::resized()
 {
     auto area = getLocalBounds().reduced (16);
     area.removeFromTop (24);
+    mixerPanel.setBounds (area.removeFromBottom (340));
+    area.removeFromBottom (10);
     auto right = area.removeFromRight (120);
     gainLabel.setBounds (right.removeFromTop (20));
     gainSlider.setBounds (right.removeFromTop (110));
