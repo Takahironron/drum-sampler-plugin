@@ -1409,7 +1409,15 @@ namespace
                 switch (rounds % 8)
                 {
                     case 0: p->setPreviewSource (PreviewSource::stem); break;
-                    case 1: p->editHits ([&random] (drum::Transcription& t) { t.add (random.nextDouble() * 5.0, random.nextInt (5), 1 + random.nextInt (127)); }); break;
+                    case 1:
+                    {
+                        // 乱数は、1 つずつ先に引く（1 つの呼び出しの引数の中で 3 つ引くと、引く順がコンパイラで変わる）
+                        const double time = random.nextDouble() * 5.0;
+                        const int cls = random.nextInt (5);
+                        const int velocity = 1 + random.nextInt (127);
+                        p->editHits ([time, cls, velocity] (drum::Transcription& t) { t.add (time, cls, velocity); });
+                        break;
+                    }
                     case 2: p->seekPreview (random.nextDouble() * 4.0); break;
                     case 3: p->setPreviewSource (PreviewSource::kit); break;
                     case 4: p->editHits ([] (drum::Transcription& t) { if (t.size() > 0) t.remove (t.size() / 2); }); break;

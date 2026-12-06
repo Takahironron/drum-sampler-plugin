@@ -36,7 +36,12 @@ namespace drum
         int insertSorted (HitList& hits, const Hit& hit)
         {
             const auto at = std::upper_bound (hits.begin(), hits.end(), hit, hitBefore);
-            return (int) std::distance (hits.begin(), hits.insert (at, hit));
+            // 位置は、入れる前に数える。insert は入れ物を取り直すことがあり、取り直した後は、前に取った begin() が使えない。
+            // std::distance (hits.begin(), hits.insert (at, hit)) と 1 つの式に書くと、2 つの引数を作る順がコンパイラで違う
+            // （Clang は begin() が先で、番号がでたらめになった。GCC と MSVC は insert が先で、たまたま正しかった）
+            const auto index = std::distance (hits.begin(), at);
+            hits.insert (at, hit);
+            return (int) index;
         }
 
         constexpr int bytesPerHit = 10;

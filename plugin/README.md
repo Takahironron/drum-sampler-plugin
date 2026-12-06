@@ -129,7 +129,8 @@ build-tsan/PluginJobTest_artefacts/Debug/PluginJobTest <ステム.wav> analysis/
 - **エンジン、キットの受け渡し、ミキサー、裏の解析とのやり取りに手を入れたら、これを通す。** 2026-12-06 に、差し替えで解放した後のキットを鳴っている音が読む不具合を、メモリ検査で突き止めた（`docs/phase0/結果/2026-12-06_段階3_ミキサーと個別出力.md` の 7）。
 - `PluginMixTest` は、メモリの確保と解放を数える節（12 節）を飛ばす（検査の側が `malloc` を置き換えるので）。70 項目（画面つきで 76）になる。`PluginPreviewTest` も同じ節（14 節）を飛ばして、116 項目（画面つきで 148）。処理の重さ（13 節）の目安は、25% ではなく 100%（検査を付けると、ふつうのビルドの 4〜13 倍の時間が掛かる）。
 - 実行は、クラウドの 4 コアで、メモリ検査が `PluginMixTest` 20 秒、`PluginPreviewTest` 25 秒、`PluginJobTest` 35 秒（前の 2 つは画面つき）、スレッドの検査が 1 分、3 分、1 分。
-- GCC 13 と Clang 18 で確かめた（Clang は、検査の実行時ライブラリ `libclang-rt-18-dev` が要る）。MSVC では使えない（CMake が止める）。
+- GCC 13 と Clang 18 で確かめた（Clang は、`cmake` に `-DCMAKE_CXX_COMPILER=clang++` を足す。検査の実行時ライブラリ `libclang-rt-18-dev` が要る）。MSVC では使えない（CMake が止める）。
+- **Clang でも通す**（CI が通すのは GCC だけ。macOS のジョブは、プラグインをコンパイルするだけ）。2026-12-06 に、Clang でだけ誤った値を返す書き方（1 つの呼び出しの引数を作る順に、結果がよる。GCC と MSVC では、たまたま正しい）を、これで見つけた（`docs/phase0/結果/2026-12-06_段階4_画面とプレビュー.md` の 7 の最後）。
 - Windows のビルド（MSVC）には、検査を付けていない。VST3 の本体に、スレッドの検査は付けていない。確認用のプログラムは、本体と同じソース（`PluginProcessor` 以下）を取り込んでビルドしたもの。
 
 **メモリ検査を付けた VST3 の本体を、pluginval に通す**（Linux）
