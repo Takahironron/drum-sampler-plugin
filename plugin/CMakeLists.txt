@@ -76,6 +76,10 @@ target_link_libraries(DrumSamplerPlugin PRIVATE
     juce::juce_recommended_warning_flags
 )
 
+# 解析の C++ 版のうち、JUCE にも ONNX Runtime にも依らない部分（パート分け）と、その確認用のプログラム AnalyzeTest。
+# このフォルダだけでもビルドできる（Source/Analysis/CMakeLists.txt の頭の説明）
+add_subdirectory(Source/Analysis)
+
 # DAW 無しでエンジンを通す確認用のコンソールプログラム（kit.json → WAV）
 juce_add_console_app(KitRenderTest PRODUCT_NAME "KitRenderTest")
 target_sources(KitRenderTest PRIVATE

@@ -1,0 +1,79 @@
+# プラグイン側の解析（C++: パート分け）が、Python の参照実装と同じ結果を出すかを確かめる。
+# Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認。
+# 解析の C++ 版は JUCE にも ONNX Runtime にも依らないので、plugin/Source/Analysis だけをビルドする（1〜2 分）。
+name: analyze-parity
+
+on:
+  push:
+    branches: ["main", "claude/**"]
+    paths:
+      - "plugin/Source/Analysis/**"
+      - "plugin/Tools/AnalyzeTest.cpp"
+      - "plugin/Tools/WavFile.h"
+      - "analysis/drumeval/nmfd.py"
+      - "analysis/drumeval/extract.py"
+      - "analysis/drumeval/analyzer.py"
+      - "analysis/drumeval/labels.py"
+      - "analysis/drumeval/synth.py"
+      - "analysis/analyze_parity.py"
+      - ".github/workflows/analyze-parity.yml"
+  pull_request:
+    paths:
+      - "plugin/Source/Analysis/**"
+      - "plugin/Tools/AnalyzeTest.cpp"
+      - "plugin/Tools/WavFile.h"
+      - "analysis/drumeval/nmfd.py"
+      - "analysis/drumeval/extract.py"
+      - "analysis/drumeval/analyzer.py"
+      - "analysis/drumeval/labels.py"
+      - "analysis/drumeval/synth.py"
+      - "analysis/analyze_parity.py"
+      - ".github/workflows/analyze-parity.yml"
+  workflow_dispatch:
+
+jobs:
+  linux:
+    name: Linux（C++ の解析 vs Python）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S plugin/Source/Analysis -B build-analysis -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build AnalyzeTest
+        run: cmake --build build-analysis
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Analysis parity
+        run: |
+          pip install -r analysis/requirements.txt
+          python analysis/analyze_parity.py run build-analysis/parity --tool build-analysis/AnalyzeTest
+
+  windows:
+    name: Windows（C++ の解析 vs Python）
+    runs-on: windows-2022
+    env:
+      PYTHONUTF8: "1" # スクリプトの日本語の出力を、コンソールの文字コードに依らず書けるようにする
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S plugin/Source/Analysis -B build-analysis -G "Visual Studio 17 2022" -A x64
+
+      - name: Build AnalyzeTest
+        run: cmake --build build-analysis --config Release
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Analysis parity
+        shell: pwsh
+        run: |
+          pip install -r analysis/requirements.txt
+          python analysis/analyze_parity.py run build-analysis/parity --tool build-analysis/Release/AnalyzeTest.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
