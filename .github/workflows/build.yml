@@ -262,14 +262,6 @@ jobs:
       - name: Build
         run: cmake --build build --target PluginMixTest PluginJobTest
 
-      # 検査を付けたプログラムは、アドレスの乱数の幅（vm.mmap_rnd_bits）が 28 より広い Linux で、起動した所で止まることがあるという
-      # （要確認: 記憶にある話で、このランナーで止まるのを見たわけではない。念のための段。いまの値をログに出して、28 以下なら何もしない）
-      - name: Keep address-space randomisation within what the sanitizers handle
-        run: |
-          bits=$(sysctl -n vm.mmap_rnd_bits)
-          echo "vm.mmap_rnd_bits = $bits"
-          if [ "$bits" -gt 28 ]; then sudo sysctl vm.mmap_rnd_bits=28; fi
-
       # メモリ検査は、誤りが 1 つでもあれば、その場で止まって、終了コードが 0 でなくなる。終わりに、解放し忘れも調べる。
       # スレッドの検査は、警告を全部出してから、終了コード 66 で終わる（除外のファイルが読めないときは、始めに止まる）
       - name: Plugin mixer under the sanitizer
