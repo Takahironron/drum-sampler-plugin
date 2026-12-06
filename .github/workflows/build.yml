@@ -2,9 +2,11 @@
 # Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認、macOS は Phase 5 に備えたコンパイルの確認だけ。
 # Windows と Linux では、エンジンとミキサーを Python の参照実装と突き合わせ（engine_parity）、プロセッサーのパラメータ・個別出力・
 # 状態の保存を DAW 無しで確かめる（PluginMixTest）。プレビュー（元のステム／再現）、打点の手直し、MIDI の書き出しも確かめる
-# （PluginPreviewTest）。Windows では、ミキサーの画面の操作も確かめて、画面を PNG に書く。
+# （PluginPreviewTest）。どちらも、画面（タブ、打点のレーン、キットのパッド、ミキサー）も作って、操作を確かめる（--snapshots。
+# Linux は、仮の画面 xvfb の上で）。Windows は、画面を PNG に書いて、成果物に残す。
 # Linux では、メモリ検査（ASan と UBSan）を付けたビルドと、スレッドの検査（TSan）を付けたビルドでも、PluginMixTest、
-# PluginPreviewTest と、裏の解析のテスト（PluginJobTest）を通す（sanitizers）。メモリ検査の方は、VST3 の本体を pluginval（Linux 版）にも通す。
+# PluginPreviewTest（どちらも画面の操作つき）と、裏の解析のテスト（PluginJobTest）を通す（sanitizers）。メモリ検査の方は、VST3 の本体を
+# pluginval（Linux 版）にも通す。
 name: build
 
 on:
@@ -146,11 +148,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # プレビュー（元のステム／再現を、同じ位置で聞き比べる）、打点の読み込み・手直し・履歴、状態の保存と復元、MIDI の書き出し、
-      # 試し打ち。再現の音が、同じ打点を MIDI で送った音と同じ（差 0）こと、元のステムが、サンプルをそのまま出すこと
-      - name: Plugin preview (stem vs kit, hit editing, state, MIDI export)
+      # 試し打ち。再現の音が、同じ打点を MIDI で送った音と同じ（差 0）こと、元のステムが、サンプルをそのまま出すこと。
+      # 最後に画面も作って、操作を確かめ、各場面を PNG に書く: タブ、打点のレーン（選ぶ、なぞって動かす、足す、消す、拡大）、
+      # 右の詳細欄と履歴、再生と A/B のボタン、MIDI の保存、キットのパッドと音の一覧
+      - name: Plugin preview (stem vs kit, hit editing, state, MIDI export, screen)
         shell: pwsh
         run: |
-          & "build/PluginPreviewTest_artefacts/${{ env.BUILD_TYPE }}/PluginPreviewTest.exe" build/plugin_preview_test
+          & "build/PluginPreviewTest_artefacts/${{ env.BUILD_TYPE }}/PluginPreviewTest.exe" build/plugin_preview_test --snapshots build/preview_screens
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload screens
@@ -158,7 +162,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DrumSamplerPlugin-windows-screens
-          path: build/mix_screens/
+          path: |
+            build/mix_screens/
+            build/preview_screens/
           if-no-files-found: ignore
 
       - name: Upload VST3
@@ -187,11 +193,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # xvfb は、画面の操作の確認に使う仮の画面
       - name: Install JUCE dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev
+            libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev xvfb
 
       # ONNX Runtime は NuGet のパッケージ（160 MB の zip）を取って展開する。取ってきた zip そのものはキャッシュに入れない
       - name: Cache JUCE and ONNX Runtime (FetchContent)
@@ -222,14 +229,15 @@ jobs:
       # （1 サンプル単位）。鳴らし方だけと、ミキサーの設定 3 通り（EQ・コンプ・音量・定位、ミュートとソロ）
       - name: Engine and mixer parity (C++ vs Python)
         run: python analysis/engine_parity.py run build/demo_kit build/parity --tool ./build/KitRenderTest_artefacts/${{ env.BUILD_TYPE }}/KitRenderTest
-      # プロセッサーを画面なしで動かす: パラメータ、出力の組み合わせ、個別出力、鳴っている途中の変更、状態の保存と復元、mix.json、
-      # 音を鳴らす処理の中でメモリを確保しないこと（malloc の呼び出しを数える。Linux だけ）
-      - name: Plugin mixer (parameters, separate outputs, state, no allocation while processing)
-        run: ./build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest build/plugin_mix_test
+      # プロセッサーを DAW 無しで動かす: パラメータ、出力の組み合わせ、個別出力、鳴っている途中の変更、状態の保存と復元、mix.json、
+      # 音を鳴らす処理の中でメモリを確保しないこと（malloc の呼び出しを数える。Linux だけ）。最後に、画面のミキサーの操作
+      - name: Plugin mixer (parameters, separate outputs, state, no allocation while processing, screen)
+        run: xvfb-run -a ./build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest build/plugin_mix_test --snapshots build/mix_screens
       # プレビュー（元のステム／再現）、打点の読み込み・手直し・履歴、状態の保存と復元、MIDI の書き出し、試し打ち。
-      # 音を鳴らす処理の中でメモリを確保も解放もしないこと（プレビューの再生、A/B の入れ替え、位置を飛ばす、の間も）
-      - name: Plugin preview (stem vs kit, hit editing, state, MIDI export, no allocation while processing)
-        run: ./build/PluginPreviewTest_artefacts/${{ env.BUILD_TYPE }}/PluginPreviewTest build/plugin_preview_test
+      # 音を鳴らす処理の中でメモリを確保も解放もしないこと（プレビューの再生、A/B の入れ替え、位置を飛ばす、の間も）。
+      # 最後に、画面の操作（タブ、打点のレーン、詳細欄、再生と A/B、キットのパッド）
+      - name: Plugin preview (stem vs kit, hit editing, state, MIDI export, no allocation while processing, screen)
+        run: xvfb-run -a ./build/PluginPreviewTest_artefacts/${{ env.BUILD_TYPE }}/PluginPreviewTest build/plugin_preview_test --snapshots build/preview_screens
 
   # 検査を付けたビルドで、プロセッサーのテスト（PluginMixTest）と、裏の解析のテスト（PluginJobTest）を通す。
   # ・メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）: 解放した後のメモリを読む、配列の外を読み書きする、解放し忘れる、
@@ -254,11 +262,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # xvfb は、画面の操作の確認と、pluginval に使う仮の画面
       - name: Install JUCE dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y ninja-build libasound2-dev libx11-dev libxrandr-dev libxinerama-dev \
-            libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev
+            libxcursor-dev libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev libcurl4-openssl-dev xvfb
 
       # ふつうのビルド（linux）とは、キャッシュを分ける（JUCE の道具のビルドの設定が違う）。検査の種類ごとにも分ける
       - name: Cache JUCE and ONNX Runtime (FetchContent)
@@ -276,22 +285,24 @@ jobs:
         run: cmake --build build --target PluginMixTest PluginPreviewTest PluginJobTest
 
       # メモリ検査は、誤りが 1 つでもあれば、その場で止まって、終了コードが 0 でなくなる。終わりに、解放し忘れも調べる。
-      # スレッドの検査は、警告を全部出してから、終了コード 66 で終わる（除外のファイルが読めないときは、始めに止まる）
+      # スレッドの検査は、警告を全部出してから、終了コード 66 で終わる（除外のファイルが読めないときは、始めに止まる）。
+      # 画面も作って、操作を通す（--snapshots。仮の画面 xvfb の上で）: 画面のコードの、配列の外の読み書きや、消した部品に触る誤りも、
+      # その場で止まる
       - name: Plugin mixer under the sanitizer
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
-        run: ./build/PluginMixTest_artefacts/Debug/PluginMixTest build/plugin_mix_test
+        run: xvfb-run -a ./build/PluginMixTest_artefacts/Debug/PluginMixTest build/plugin_mix_test --snapshots build/mix_screens
 
       # プレビューと打点の手直し: 音を鳴らす処理を別のスレッドで回したまま、打点の手直し・A/B・位置・ステムとキットの差し替え・
-      # 状態の保存と復元（別のスレッドから）を重ねる場面も通す
+      # 状態の保存と復元（別のスレッドから）を重ねる場面も通す。最後に、画面の操作（タブ、打点のレーン、詳細欄、キットのパッド）
       - name: Plugin preview under the sanitizer
         env:
           ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
-        run: ./build/PluginPreviewTest_artefacts/Debug/PluginPreviewTest build/plugin_preview_test
+        run: xvfb-run -a ./build/PluginPreviewTest_artefacts/Debug/PluginPreviewTest build/plugin_preview_test --snapshots build/preview_screens
 
       # 裏の解析のテストに使うステム（16 秒の合成音。transcribe-parity で pipeline_parity.py が書くものと同じ。onnxruntime は要らない）
       - uses: actions/setup-python@v5
@@ -332,10 +343,9 @@ jobs:
         if: matrix.sanitize == 'ON'
         run: cmake --build build --target DrumSamplerPlugin_VST3
 
-      - name: Download pluginval and install a virtual display
+      - name: Download pluginval
         if: matrix.sanitize == 'ON'
         run: |
-          sudo apt-get install -y xvfb
           curl -sSL --fail -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/${{ env.PLUGINVAL_VERSION }}/pluginval_Linux.zip"
           unzip -q pluginval.zip -d pluginval
 

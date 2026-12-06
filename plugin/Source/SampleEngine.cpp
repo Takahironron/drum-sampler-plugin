@@ -149,18 +149,7 @@ namespace kit
 
         // 強さ → 目標のピーク dB。ピークが目標に最も近い音を選び（同じ近さなら小さい方）、残りの差を音量で合わせる
         const double targetDb = KitModel::levelForVelocity (velocity, part->levelLoDb, part->levelHiDb);
-        size_t pick = 0;
-        double best = std::abs (part->samples[0].peakDb - targetDb);
-        for (size_t i = 1; i < part->samples.size(); ++i)
-        {
-            const double d = std::abs (part->samples[i].peakDb - targetDb);
-            if (d < best)
-            {
-                best = d;
-                pick = i;
-            }
-        }
-        const Sample& s = part->samples[pick];
+        const Sample& s = part->samples[KitModel::sampleForLevel (*part, targetDb)];
         const float gain = (float) std::pow (10.0, juce::jmin (targetDb - s.peakDb, maxBoostDb) / 20.0);
 
         if (part->choke)

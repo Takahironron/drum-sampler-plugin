@@ -103,11 +103,17 @@ set(DRUM_PLUGIN_SOURCES
     Source/PluginEditor.h
     Source/AnalysisJob.cpp
     Source/AnalysisJob.h
+    Source/AnalysisPage.cpp
+    Source/AnalysisPage.h
     Source/BuiltInSounds.cpp
     Source/BuiltInSounds.h
     Source/Handoff.h
+    Source/HitLaneView.cpp
+    Source/HitLaneView.h
     Source/KitModel.cpp
     Source/KitModel.h
+    Source/KitPage.cpp
+    Source/KitPage.h
     Source/MixFile.cpp
     Source/MixFile.h
     Source/MixParameters.cpp
@@ -127,6 +133,7 @@ set(DRUM_PLUGIN_SOURCES
     Source/Text.h
     Source/Transcription.cpp
     Source/Transcription.h
+    Source/UiCommon.h
 )
 target_sources(DrumSamplerPlugin PRIVATE ${DRUM_PLUGIN_SOURCES})
 drum_use_utf8(DrumSamplerPlugin)

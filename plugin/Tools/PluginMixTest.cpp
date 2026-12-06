@@ -3,9 +3,10 @@
 // 使い方:
 //   PluginMixTest <作業フォルダ> [--snapshots <フォルダ>]
 //
-// `--snapshots` を付けると、最後に画面（PluginEditor）も作り、ミキサーの各場面の見た目を PNG に書く（DAW 無しで画面を確かめる。
-// 画面を作れる環境で。Linux は xvfb-run でよい）。このとき、画面の操作も確かめる: 「キットに保存」「キットから読む」のボタン、
+// `--snapshots` を付けると、最後に画面（PluginEditor）も作り、「③ ミックス」のタブの各場面の見た目を PNG に書く（DAW 無しで画面を
+// 確かめる。画面を作れる環境で。Linux は xvfb-run でよい）。このとき、画面の操作も確かめる: 「キットに保存」「キットから読む」のボタン、
 // kit.json を画面に落としたときにキットのミックスも読むこと、キットが見つからないときの知らせ。
+// （① 解析と ② キットのタブ、プレビュー、打点の手直しは、PluginPreviewTest が確かめる。）
 //
 // 確かめること（1 つでも外れたら終了コード 1）:
 //   1. パラメータ: 全体の音量 + 種類ごとに 20 個。ID に重なりが無い。個別出力の切り替えだけ、オートメーションの対象外
@@ -1223,9 +1224,11 @@ namespace
             auto p = makeProcessor (kitJson);
             prepare (*p, stereo, noAux);
             {
+                // 画面は、前に開いていたタブで開く。ここでは「③ ミックス」（0 = 解析、1 = キット、2 = ミックス）
+                p->uiMemory.page = 2;
                 std::unique_ptr<juce::AudioProcessorEditor> editor (p->createEditor());
                 auto* panel = editor != nullptr ? findMixerPanel (*editor) : nullptr;
-                check (panel != nullptr, "画面に、ミキサーがある");
+                check (panel != nullptr && panel->isVisible(), "画面を「③ ミックス」のタブで開くと、ミキサーが見えている");
                 if (panel != nullptr)
                 {
                     saveSnapshot (*editor, folder, "mix_1_default.png");

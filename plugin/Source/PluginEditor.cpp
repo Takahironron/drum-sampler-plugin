@@ -1,181 +1,161 @@
 #include "PluginEditor.h"
 
 #include "Text.h"
+#include "UiCommon.h"
 
 using drum::utf8;
 
 namespace
 {
-    const char* const stemPatterns = "*.wav;*.aif;*.aiff;*.flac;*.ogg";
+    constexpr int editorWidth = 960, editorHeight = 700;
+    constexpr int mixerHeight = 400; // ミキサーは、タブの中身の上の方に置く（縦に伸ばすと、つまみが間延びする）
 
-    bool isStemFile (const juce::File& file)
+    /** プレビューの再生・停止のボタン（三角と四角を、線で描く: 記号の文字が、フォントに無い計算機でも同じに見える）。 */
+    class PlayButton final : public juce::Button
     {
-        return file.hasFileExtension ("wav;aif;aiff;flac;ogg");
+    public:
+        PlayButton() : juce::Button ("play") {}
+
+        void paintButton (juce::Graphics& g, bool highlighted, bool down) override
+        {
+            const auto area = getLocalBounds().toFloat().reduced (1.0f);
+            const float alpha = isEnabled() ? 1.0f : 0.4f;
+            g.setColour (juce::Colour (getToggleState() ? drum::ui::onArgb : 0xff3a444b).brighter (down ? 0.25f : (highlighted ? 0.12f : 0.0f)).withMultipliedAlpha (alpha));
+            g.fillRoundedRectangle (area, 4.0f);
+            g.setColour (juce::Colours::white.withAlpha (alpha));
+            const auto icon = area.withSizeKeepingCentre (12.0f, 12.0f);
+            if (getToggleState())
+            {
+                g.fillRect (icon); // 再生している: 四角（押すと止まる）
+            }
+            else
+            {
+                juce::Path triangle;
+                triangle.addTriangle (icon.getX() + 1.0f, icon.getY(), icon.getX() + 1.0f, icon.getBottom(), icon.getRight() + 1.0f, icon.getCentreY());
+                g.fillPath (triangle);
+            }
+        }
+    };
+
+    /** 入・切を色で見せるボタン（タブ、A/B）。入・切は、こちらで付ける（押しただけでは変わらない）。 */
+    void setUpSwitch (juce::TextButton& button, const juce::String& text, juce::uint32 onArgb, const char* id)
+    {
+        button.setButtonText (text);
+        button.setComponentID (id);
+        button.setColour (juce::TextButton::buttonOnColourId, juce::Colour (onArgb));
+        button.setColour (juce::TextButton::textColourOnId, juce::Colours::white);
     }
 }
 
 DrumSamplerAudioProcessorEditor::DrumSamplerAudioProcessorEditor (DrumSamplerAudioProcessor& p)
-    : AudioProcessorEditor (&p), processor (p), mixerPanel (p)
+    : AudioProcessorEditor (&p), processor (p), analysisPage (p), kitPage (p), mixerPanel (p)
 {
-    gainSlider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
-    gainSlider.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 80, 20);
-    addAndMakeVisible (gainSlider);
-    gainAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (
-        processor.getState(), "gain", gainSlider);
+    // ---- 上の段 ----
+    static const char* const tabNames[numPages] = { "① 解析", "② キット", "③ ミックス" };
+    static const char* const tabIds[numPages] = { "tabAnalysis", "tabKit", "tabMix" };
+    static const char* const tabTips[numPages] = {
+        "ステムを解析して、打点を見る・直す。MIDI で DAW に渡す",
+        "キットの音を聞く・見る（種類ごとの、強さ別の音）",
+        "種類ごとの音量・定位・EQ・コンプ、個別出力",
+    };
+    for (int i = 0; i < numPages; ++i)
+    {
+        auto& tab = tabButtons[(size_t) i];
+        setUpSwitch (tab, utf8 (tabNames[i]), drum::ui::onArgb, tabIds[i]);
+        tab.setTooltip (utf8 (tabTips[i]));
+        tab.setConnectedEdges ((i > 0 ? juce::Button::ConnectedOnLeft : 0) | (i < numPages - 1 ? juce::Button::ConnectedOnRight : 0));
+        tab.onClick = [this, i] { showPage (i); };
+        addAndMakeVisible (tab);
+    }
 
+    playButton = std::make_unique<PlayButton>();
+    playButton->setComponentID ("play");
+    playButton->setTooltip (utf8 ("プラグインの中で再生・停止する（ホストの再生とは別）。「元のステム」と「再現」を、同じ位置で聞き比べる"));
+    playButton->onClick = [this]
+    {
+        processor.setPreviewPlaying (! processor.previewPlaying());
+        updateTransport();
+    };
+    addAndMakeVisible (*playButton);
+
+    positionLabel.setComponentID ("position");
+    positionLabel.setFont (juce::FontOptions (13.0f));
+    positionLabel.setJustificationType (juce::Justification::centred);
+    positionLabel.setTooltip (utf8 ("再生の位置 / 長さ。位置は、解析の画面の目盛りか波形を押して動かす"));
+    addAndMakeVisible (positionLabel);
+
+    setUpSwitch (stemButton, utf8 ("元のステム"), drum::ui::stemArgb, "sourceStem");
+    stemButton.setConnectedEdges (juce::Button::ConnectedOnRight);
+    stemButton.onClick = [this]
+    {
+        processor.setPreviewSource (drum::PreviewSource::stem);
+        updateTransport();
+    };
+    addAndMakeVisible (stemButton);
+    setUpSwitch (kitButton, utf8 ("再現"), drum::ui::onArgb, "sourceKit");
+    kitButton.setConnectedEdges (juce::Button::ConnectedOnLeft);
+    kitButton.setTooltip (utf8 ("再現を聞く: 打点でキットを鳴らした音（DAW が同じ MIDI を送ったときと同じ音。ミキサーを通る）"));
+    kitButton.onClick = [this]
+    {
+        processor.setPreviewSource (drum::PreviewSource::kit);
+        updateTransport();
+    };
+    addAndMakeVisible (kitButton);
+
+    gainSlider.setSliderStyle (juce::Slider::LinearHorizontal);
+    gainSlider.setTextBoxStyle (juce::Slider::TextBoxRight, false, 68, 22);
+    addAndMakeVisible (gainSlider);
+    gainAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (processor.getState(), "gain", gainSlider);
     gainSlider.setTextValueSuffix (" dB");
-    gainSlider.setTooltip (utf8 ("全体の音量。メインの出力にだけ掛かる（個別の出力には掛からない）"));
+    gainSlider.setTooltip (utf8 ("全体の音量。メインの出力にだけ掛かる（個別の出力と、「元のステム」には掛からない）"));
     gainLabel.setText (utf8 ("全体の音量"), juce::dontSendNotification);
-    gainLabel.setJustificationType (juce::Justification::centred);
+    gainLabel.setFont (juce::FontOptions (12.0f));
+    gainLabel.setJustificationType (juce::Justification::centredRight);
     addAndMakeVisible (gainLabel);
 
-    analyzeButton.setButtonText (utf8 ("ステムを解析…"));
-    analyzeButton.setTooltip (utf8 ("ドラムのステム（WAV など）を選んで解析し、できたキットを読み込む。ファイルをこの画面に落としてもよい"));
-    analyzeButton.onClick = [this] { chooseStem(); };
-    addAndMakeVisible (analyzeButton);
-
-    loadButton.setButtonText (utf8 ("kit.json を読む"));
-    loadButton.onClick = [this] { chooseKit(); };
-    addAndMakeVisible (loadButton);
-
-    builtInButton.setButtonText (utf8 ("仮の音に戻す"));
-    builtInButton.onClick = [this]
-    {
-        processor.useBuiltInKit();
-        showMessage ({});
-    };
-    addAndMakeVisible (builtInButton);
-
-    modelButton.setButtonText (utf8 ("選ぶ…"));
-    modelButton.onClick = [this] { chooseModel (false); };
-    addAndMakeVisible (modelButton);
+    // ---- 知らせと、解析の進み具合 ----
+    messageLabel.setFont (juce::FontOptions (13.0f));
+    messageLabel.setJustificationType (juce::Justification::centredLeft);
+    messageLabel.setMinimumHorizontalScale (0.7f);
+    addAndMakeVisible (messageLabel);
 
     cancelButton.setButtonText (utf8 ("中止"));
     cancelButton.onClick = [this] { processor.cancelAnalysis(); };
     addChildComponent (cancelButton);
 
-    folderButton.setButtonText (utf8 ("キットのフォルダを開く"));
-    folderButton.setTooltip (utf8 ("kit.json、打点の MIDI（hits.mid）、analysis.json のあるフォルダを開く。hits.mid を DAW のトラックに置くと、元のステムに近い音が鳴る"));
-    folderButton.onClick = [this]
-    {
-        const auto folder = processor.currentKitFile().getParentDirectory();
-        if (folder.isDirectory())
-            folder.startAsProcess();
-    };
-    addAndMakeVisible (folderButton);
-
-    modelLabel.setFont (juce::FontOptions (13.0f));
-    modelLabel.setMinimumHorizontalScale (0.7f);
-    addAndMakeVisible (modelLabel);
-
-    messageLabel.setFont (juce::FontOptions (13.0f));
-    messageLabel.setJustificationType (juce::Justification::topLeft);
-    messageLabel.setMinimumHorizontalScale (0.7f);
-    addAndMakeVisible (messageLabel);
-
     progressBar.setPercentageDisplay (false);
     // 進んだ分を、つまみと同じ系統の青で塗る（既定の色は、溝より暗くて、進んだ分に見えにくい）
-    progressBar.setColour (juce::ProgressBar::foregroundColourId, juce::Colour (0xff2e6f8e));
+    progressBar.setColour (juce::ProgressBar::foregroundColourId, juce::Colour (drum::ui::onArgb));
     addChildComponent (progressBar);
 
-    kitInfo.setJustificationType (juce::Justification::topLeft);
-    kitInfo.setFont (juce::FontOptions (13.0f));
-    kitInfo.setMinimumHorizontalScale (0.7f);
-    addAndMakeVisible (kitInfo);
-
+    // ---- タブの中身 ----
+    analysisPage.onMessage = [this] (const juce::String& text) { showMessage (text); };
     mixerPanel.onMessage = [this] (const juce::String& text) { showMessage (text); };
-    addAndMakeVisible (mixerPanel);
+    addChildComponent (analysisPage);
+    addChildComponent (kitPage);
+    addChildComponent (mixerPanel);
 
-    setSize (900, 690);
+    setSize (editorWidth, editorHeight);
     refresh();
-    startTimerHz (15);
+    showPage (processor.uiMemory.page);
+    startTimerHz (30);
 }
 
-void DrumSamplerAudioProcessorEditor::chooseStem()
+DrumSamplerAudioProcessorEditor::~DrumSamplerAudioProcessorEditor()
 {
-    if (processor.analysisStatus().running)
-        return;
-    if (! processor.transcriberModel().existsAsFile())
-    {
-        chooseModel (true); // 採譜モデルがまだ無い。先に選んでもらい、続けてステムを選ぶ
-        return;
-    }
-    chooser = std::make_unique<juce::FileChooser> (utf8 ("解析するドラムのステムを選ぶ"), juce::File(), stemPatterns);
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                          [this] (const juce::FileChooser& fc)
-                          {
-                              const auto file = fc.getResult();
-                              if (file != juce::File())
-                                  analyze (file);
-                          });
+    stopTimer();
 }
 
-void DrumSamplerAudioProcessorEditor::chooseModel (bool thenChooseStem)
+void DrumSamplerAudioProcessorEditor::showPage (int newPage)
 {
-    const auto current = processor.transcriberModel();
-    chooser = std::make_unique<juce::FileChooser> (utf8 ("採譜モデル（.onnx。同じ名前の .json が隣に要る）を選ぶ"),
-                                                   current != juce::File() ? current.getParentDirectory() : juce::File(), "*.onnx");
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                          [this, thenChooseStem] (const juce::FileChooser& fc)
-                          {
-                              const auto file = fc.getResult();
-                              if (file == juce::File())
-                                  return;
-                              processor.setTranscriberModel (file);
-                              if (! file.withFileExtension (".json").existsAsFile())
-                                  showMessage (utf8 ("採譜モデルと同じ名前の .json が隣に無い: ") + file.withFileExtension (".json").getFullPathName());
-                              else if (thenChooseStem)
-                              {
-                                  // この呼び出しが戻ってから、次の選ぶ窓を開く（いまの窓の処理の中で、窓そのものを作り直さない）。
-                                  // SafePointer は、ラムダの外で作る（入れ子のラムダの取り込みの中の this を、MSVC は外側のラムダと読む）
-                                  const juce::Component::SafePointer<DrumSamplerAudioProcessorEditor> safe (this);
-                                  juce::MessageManager::callAsync ([safe]
-                                  {
-                                      if (safe != nullptr)
-                                          safe->chooseStem();
-                                  });
-                              }
-                              else
-                              {
-                                  showMessage ({});
-                              }
-                          });
-}
-
-void DrumSamplerAudioProcessorEditor::chooseKit()
-{
-    chooser = std::make_unique<juce::FileChooser> (utf8 ("kit.json を選ぶ"), processor.currentKitFile().getParentDirectory(), "*.json");
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                          [this] (const juce::FileChooser& fc)
-                          {
-                              const auto file = fc.getResult();
-                              if (file != juce::File())
-                                  loadKit (file);
-                          });
-}
-
-void DrumSamplerAudioProcessorEditor::analyze (const juce::File& stem)
-{
-    juce::String error;
-    if (processor.startAnalysis (stem, error))
-        showMessage ({});
-    else
-        showMessage (utf8 ("解析を始められない: ") + error);
-}
-
-void DrumSamplerAudioProcessorEditor::loadKit (const juce::File& kitJson)
-{
-    juce::String error;
-    if (! processor.loadKit (kitJson, error))
-    {
-        showMessage (utf8 ("読み込み失敗: ") + error);
-        return;
-    }
-    // キットのフォルダに、保存したミックス（mix.json）があれば、それで始める（解析したばかりのキットには無い）
-    if (processor.loadMixFromKit (error))
-        showMessage (utf8 ("キットと、キットに保存したミックス（mix.json）を読んだ"));
-    else
-        showMessage (error.isNotEmpty() ? utf8 ("キットは読んだが、ミックスは読めない: ") + error : juce::String());
+    page = juce::jlimit (0, (int) numPages - 1, newPage);
+    processor.uiMemory.page = page;
+    analysisPage.setVisible (page == analysisPageIndex);
+    kitPage.setVisible (page == kitPageIndex);
+    mixerPanel.setVisible (page == mixPageIndex);
+    for (int i = 0; i < numPages; ++i)
+        tabButtons[(size_t) i].setToggleState (i == page, juce::dontSendNotification);
+    refreshPage();
 }
 
 void DrumSamplerAudioProcessorEditor::showMessage (const juce::String& text)
@@ -186,10 +166,7 @@ void DrumSamplerAudioProcessorEditor::showMessage (const juce::String& text)
 
 bool DrumSamplerAudioProcessorEditor::isInterestedInFileDrag (const juce::StringArray& files)
 {
-    if (files.size() != 1)
-        return false;
-    const juce::File file (files[0]);
-    return isStemFile (file) || file.hasFileExtension ("json;onnx");
+    return files.size() == 1 && drum::AnalysisPage::acceptsFile (juce::File (files[0]));
 }
 
 void DrumSamplerAudioProcessorEditor::fileDragEnter (const juce::StringArray&, int, int)
@@ -208,27 +185,8 @@ void DrumSamplerAudioProcessorEditor::filesDropped (const juce::StringArray& fil
 {
     dragHighlight = false;
     repaint();
-    if (files.size() != 1)
-        return;
-    const juce::File file (files[0]);
-    if (file.hasFileExtension ("json"))
-    {
-        loadKit (file);
-    }
-    else if (file.hasFileExtension ("onnx"))
-    {
-        processor.setTranscriberModel (file);
-        showMessage (file.withFileExtension (".json").existsAsFile()
-                         ? juce::String()
-                         : utf8 ("採譜モデルと同じ名前の .json が隣に無い: ") + file.withFileExtension (".json").getFullPathName());
-    }
-    else if (isStemFile (file))
-    {
-        if (processor.transcriberModel().existsAsFile())
-            analyze (file);
-        else
-            showMessage (utf8 ("先に採譜モデル（.onnx）を選ぶ（「選ぶ…」を押すか、.onnx をこの画面に落とす）"));
-    }
+    if (files.size() == 1)
+        analysisPage.fileDropped (juce::File (files[0]));
 }
 
 void DrumSamplerAudioProcessorEditor::timerCallback()
@@ -243,7 +201,40 @@ void DrumSamplerAudioProcessorEditor::timerCallback()
     }
     if (status.running != wasRunning || processor.revision() != seenRevision)
         refresh();
-    mixerPanel.refresh(); // 変わっていなければ、何もしない
+    updateTransport();
+    refreshPage();
+}
+
+void DrumSamplerAudioProcessorEditor::refreshPage()
+{
+    // 見えているタブだけを直す（どれも、変わっていなければ、ほとんど何もしない）
+    if (page == analysisPageIndex)
+    {
+        analysisPage.refresh();
+        analysisPage.setPlayhead (processor.previewPosition(), processor.previewPlaying());
+    }
+    else if (page == kitPageIndex)
+    {
+        kitPage.refresh();
+    }
+    else
+    {
+        mixerPanel.refresh();
+    }
+}
+
+void DrumSamplerAudioProcessorEditor::updateTransport()
+{
+    const double length = processor.previewLength();
+    const bool hasStem = processor.stemAudio() != nullptr;
+    const bool listeningToStem = hasStem && processor.previewSource() == drum::PreviewSource::stem;
+    positionLabel.setText (drum::ui::timeText (juce::jmin (processor.previewPosition(), juce::jmax (0.0, length))) + " / " + drum::ui::timeText (length),
+                           juce::dontSendNotification);
+    playButton->setEnabled (length > 0.0);
+    playButton->setToggleState (processor.previewPlaying(), juce::dontSendNotification);
+    stemButton.setEnabled (hasStem);
+    stemButton.setToggleState (listeningToStem, juce::dontSendNotification);
+    kitButton.setToggleState (! listeningToStem, juce::dontSendNotification);
 }
 
 void DrumSamplerAudioProcessorEditor::refresh()
@@ -257,46 +248,24 @@ void DrumSamplerAudioProcessorEditor::refresh()
     cancelButton.setVisible (status.running);
     cancelButton.setEnabled (! status.cancelling);
     messageLabel.setVisible (! status.running);
-    analyzeButton.setEnabled (! status.running);
-    modelButton.setEnabled (! status.running);
-    messageLabel.setText (localMessage.isNotEmpty() ? localMessage : processor.analysisMessage(), juce::dontSendNotification);
 
-    const auto model = processor.transcriberModel();
-    juce::String modelText = utf8 ("採譜モデル: ");
-    if (model == juce::File())
-        modelText << utf8 ("（選んでいない）");
-    else if (! model.existsAsFile())
-        modelText << utf8 ("（無い）") << model.getFullPathName();
-    else
-        modelText << model.getFileName();
-    modelLabel.setText (modelText, juce::dontSendNotification);
-    modelLabel.setTooltip (model.getFullPathName());
+    juce::String text = localMessage.isNotEmpty() ? localMessage : processor.analysisMessage();
+    if (const auto missing = processor.missingKitPath(); missing.isNotEmpty() && localMessage.isEmpty())
+        text = utf8 ("プロジェクトのキットが見つからない（仮の音で鳴らしている）: ") + missing + "\n"
+               + utf8 ("フォルダを元の場所に戻してプロジェクトを開き直すか、解析の画面の「kit.json を読む」で選び直す");
+    messageLabel.setText (text, juce::dontSendNotification);
+    messageLabel.setTooltip (text); // 長くて欄に収まらないときに、全部を読める
 
-    juce::String text;
-    if (const auto missing = processor.missingKitPath(); missing.isNotEmpty())
-        text << utf8 ("プロジェクトのキットが見つからない（仮の音で鳴らしている）: ") << missing << "\n"
-             << utf8 ("フォルダを元の場所に戻してプロジェクトを開き直すか、「kit.json を読む」で選び直す\n\n");
-    if (auto kit = processor.currentKit())
-    {
-        const auto file = processor.currentKitFile();
-        text << utf8 ("キット: ") << kit->name() << "\n";
-        for (const auto& part : kit->parts())
-            text << "  MIDI " << part.midiNote << "  " << part.cls << "  " << (int) part.samples.size() << utf8 (" 音  強さ 1～127 = ")
-                 << juce::String (part.levelLoDb, 1) << utf8 (" ～ ") << juce::String (part.levelHiDb, 1) << " dB"
-                 << (part.choke ? utf8 ("  チョーク") : juce::String()) << "\n";
-        if (file != juce::File())
-            text << "\n" << file.getParentDirectory().getFullPathName() << "\n";
-    }
-    kitInfo.setText (text, juce::dontSendNotification);
-    folderButton.setEnabled (processor.currentKitFile() != juce::File());
+    stemButton.setTooltip (processor.stemAudio() != nullptr
+                               ? utf8 ("元のステムを聞く（ステムそのままの音。ミキサーも、全体の音量も通さない。その間、キットの音は出ない）")
+                               : (processor.stemLoading() ? utf8 ("元のステムを読んでいる…")
+                                                          : utf8 ("元のステムが無い（ステムを解析するか、解析の画面の「ステムを選ぶ…」で選ぶ）")));
+    updateTransport();
 }
 
 void DrumSamplerAudioProcessorEditor::paint (juce::Graphics& g)
 {
     g.fillAll (getLookAndFeel().findColour (juce::ResizableWindow::backgroundColourId));
-    g.setColour (juce::Colours::white);
-    g.setFont (juce::FontOptions (16.0f));
-    g.drawText ("DrumSamplerPlugin (Phase 1)", getLocalBounds().removeFromTop (30), juce::Justification::centred);
 }
 
 void DrumSamplerAudioProcessorEditor::paintOverChildren (juce::Graphics& g)
@@ -310,40 +279,34 @@ void DrumSamplerAudioProcessorEditor::paintOverChildren (juce::Graphics& g)
 
 void DrumSamplerAudioProcessorEditor::resized()
 {
-    auto area = getLocalBounds().reduced (16);
-    area.removeFromTop (24);
-    mixerPanel.setBounds (area.removeFromBottom (340));
-    area.removeFromBottom (10);
-    auto right = area.removeFromRight (120);
-    gainLabel.setBounds (right.removeFromTop (20));
-    gainSlider.setBounds (right.removeFromTop (110));
-    area.removeFromRight (12);
+    auto area = getLocalBounds().reduced (12, 10);
 
-    auto buttons = area.removeFromTop (28);
-    analyzeButton.setBounds (buttons.removeFromLeft (140));
-    buttons.removeFromLeft (8);
-    loadButton.setBounds (buttons.removeFromLeft (130));
-    buttons.removeFromLeft (8);
-    builtInButton.setBounds (buttons.removeFromLeft (120));
-    area.removeFromTop (8);
+    auto header = area.removeFromTop (30);
+    for (auto& tab : tabButtons)
+        tab.setBounds (header.removeFromLeft (94));
+    header.removeFromLeft (18);
+    playButton->setBounds (header.removeFromLeft (36));
+    header.removeFromLeft (6);
+    positionLabel.setBounds (header.removeFromLeft (118));
+    header.removeFromLeft (6);
+    stemButton.setBounds (header.removeFromLeft (96));
+    kitButton.setBounds (header.removeFromLeft (64));
+    header.removeFromLeft (12);
+    gainLabel.setBounds (header.removeFromLeft (72));
+    header.removeFromLeft (4);
+    gainSlider.setBounds (header);
+    area.removeFromTop (6);
 
-    auto modelRow = area.removeFromTop (24);
-    modelButton.setBounds (modelRow.removeFromRight (70));
-    modelRow.removeFromRight (8);
-    modelLabel.setBounds (modelRow);
-    area.removeFromTop (8);
-
-    // 進み具合（解析の途中）か、知らせ（それ以外）。同じ場所に出す
-    auto statusArea = area.removeFromTop (54);
+    // 知らせ（解析の途中は、進み具合と「中止」）。同じ場所に出す
+    auto statusArea = area.removeFromTop (36);
     messageLabel.setBounds (statusArea);
-    auto progressRow = statusArea.removeFromTop (24);
+    auto progressRow = statusArea.withSizeKeepingCentre (statusArea.getWidth(), 24);
     cancelButton.setBounds (progressRow.removeFromRight (70));
     progressRow.removeFromRight (8);
     progressBar.setBounds (progressRow);
-    area.removeFromTop (8);
+    area.removeFromTop (6);
 
-    auto bottom = area.removeFromBottom (26);
-    folderButton.setBounds (bottom.removeFromLeft (190));
-    area.removeFromBottom (6);
-    kitInfo.setBounds (area);
+    analysisPage.setBounds (area);
+    kitPage.setBounds (area);
+    mixerPanel.setBounds (area.withHeight (juce::jmin (area.getHeight(), mixerHeight)));
 }

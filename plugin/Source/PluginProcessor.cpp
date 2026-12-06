@@ -85,6 +85,9 @@ void DrumSamplerAudioProcessor::rewindPreview()
     // キットと打点が入れ替わるとき: プレビューは止めて、頭に戻す（前の曲の位置のまま、次の曲を鳴らさない）
     preview.setPlaying (false);
     preview.seek (0.0);
+    // 画面の打点のレーンも、次に開いたときは全体から
+    uiMemory.viewStart = 0.0;
+    uiMemory.viewLength = 0.0;
 }
 
 void DrumSamplerAudioProcessor::updateLatency()
@@ -358,7 +361,10 @@ void DrumSamplerAudioProcessor::setStemFile (const juce::File& file)
     stemForDisplay = nullptr;
     preview.setStem (nullptr);
     if (file == juce::File())
+    {
+        preview.setSource (drum::PreviewSource::kit); // 聞き比べる相手が無い
         return;
+    }
     if (preloadedStem != nullptr && preloadedStem->file == file)
     {
         // 先に読んであった（解析の間に）
@@ -372,6 +378,7 @@ void DrumSamplerAudioProcessor::setStemFile (const juce::File& file)
     if (! file.existsAsFile())
     {
         stemError = utf8 ("元のステムが見つからない: ") + file.getFullPathName();
+        preview.setSource (drum::PreviewSource::kit);
         return;
     }
     stemLoader.load (file);
@@ -385,6 +392,8 @@ void DrumSamplerAudioProcessor::stemLoaded (std::shared_ptr<const drum::StemAudi
         stemForDisplay = std::move (audio);
         preview.setStem (stemForDisplay);
         stemError = stemForDisplay == nullptr ? error : juce::String();
+        if (stemForDisplay == nullptr)
+            preview.setSource (drum::PreviewSource::kit); // 読めなかった: 聞き比べる相手が無い
     }
     else if (analysisJob.isRunning() && stemLoader.file() == analysisJob.request().stem)
     {

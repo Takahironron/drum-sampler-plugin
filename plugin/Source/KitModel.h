@@ -61,6 +61,10 @@ namespace kit
         // MIDI の強さ（1〜127）→ 目標のピーク dB。Python の `level_for_velocity` と同じ式
         static double levelForVelocity (int velocity, double loDb, double hiDb) noexcept;
 
+        // 目標のピーク dB で鳴らす音の番号: ピークが目標に最も近い音（同じ近さなら、ピークの小さい方 ＝ 並びの前の方）。
+        // 音が無ければ 0。エンジン（SampleEngine::noteOn）と、キットの画面（どの強さでどの音が鳴るか）が、同じ関数を使う
+        static size_t sampleForLevel (const Part& part, double targetDb) noexcept;
+
         // GM ドラムマップのノート → 種類
         static const char* classForNote (int midiNote) noexcept;
         static int noteForClass (const juce::String& cls) noexcept;

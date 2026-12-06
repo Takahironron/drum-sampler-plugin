@@ -159,6 +159,19 @@ public:
         キットのフォルダに書けないときは、一時フォルダ）。書けなければ空の File と理由。 */
     juce::File exportMidiForDrag (juce::String& error);
 
+    // ---- 画面 ----
+
+    /** 画面が覚えておくこと（画面を閉じて開き直しても、同じ所から続けられるように）。メッセージスレッドから。プロジェクトには
+        保存しない。 */
+    struct UiMemory
+    {
+        int page = 0;            // 開いているタブ（0 = 解析、1 = キット、2 = ミックス）
+        double viewStart = 0.0;  // 打点のレーンの、見えている範囲（秒）。viewLength が 0 以下なら、全体
+        double viewLength = 0.0;
+        int selectedPart = 0;    // キットの画面で選んでいる種類（0 = キック … 4 = シンバル）
+    };
+    UiMemory uiMemory;
+
 private:
     struct RestoredState
     {

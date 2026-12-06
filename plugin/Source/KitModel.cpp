@@ -62,6 +62,24 @@ namespace kit
         return loDb + (hiDb - loDb) * (double) (juce::jlimit (1, 127, velocity) - 1) / 126.0;
     }
 
+    size_t KitModel::sampleForLevel (const Part& part, double targetDb) noexcept
+    {
+        size_t pick = 0;
+        if (part.samples.empty())
+            return pick;
+        double best = std::abs (part.samples[0].peakDb - targetDb);
+        for (size_t i = 1; i < part.samples.size(); ++i)
+        {
+            const double d = std::abs (part.samples[i].peakDb - targetDb);
+            if (d < best)
+            {
+                best = d;
+                pick = i;
+            }
+        }
+        return pick;
+    }
+
     static void finishPart (Part& part)
     {
         // 同じピークの音の順を kit.json の順のままにする（Python の参照実装と同じ音を選ぶため）

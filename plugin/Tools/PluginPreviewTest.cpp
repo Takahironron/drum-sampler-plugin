@@ -2,7 +2,10 @@
 // 確かめる確認用のプログラム（DAW の代わり）。
 //
 // 使い方:
-//   PluginPreviewTest <作業フォルダ>
+//   PluginPreviewTest <作業フォルダ> [--snapshots <フォルダ>]
+//
+// `--snapshots` を付けると、最後に画面（PluginEditor）も作って操作し（15）、各場面の見た目を PNG に書く（DAW 無しで画面を確かめる。
+// Linux では、仮の画面の上で動かす: `xvfb-run -a PluginPreviewTest …`）。
 //
 // 確かめること（1 つでも外れたら終了コード 1）:
 //   1. 打点の MIDI ファイル: 解析が書く形（120 BPM、1 拍 960）を読むと、同じ打点が戻る。書き直すと、同じバイト列
@@ -20,11 +23,14 @@
 //  12. 画面からの試し打ち
 //  13. 音を鳴らす処理を別のスレッドで回したまま、打点の手直し・A/B・位置・ステムとキットの差し替え・状態の保存と復元を重ねる
 //  14. 音を鳴らす処理（processBlock）の中で、メモリを確保も解放もしない（glibc の Linux だけ）
+//  15. 画面（`--snapshots` のとき）: タブ、再生・停止と位置、A/B ボタン、打点のレーン（選ぶ・なぞって動かす・足す・消す・拡大）、
+//      詳細欄（種類・時刻・強さ、元に戻す・やり直す・解析の結果に戻す）、MIDI の保存、キットの画面（パッドと、強さ別の音の一覧）
 //
 // メモリ検査（cmake -DDRUM_SANITIZE=ON）とスレッドの検査（-DDRUM_SANITIZE=thread）を付けたビルドでも通す（CI の Linux）。
 #include <juce_audio_utils/juce_audio_utils.h>
 
 #include "../Source/Analysis/MidiFile.h"
+#include "../Source/PluginEditor.h"
 #include "../Source/PluginProcessor.h"
 #include "../Source/Preview.h"
 #include "../Source/StemAnalysis.h"
@@ -330,14 +336,170 @@ namespace
         double bpm;
     };
 
+    // ---- 画面の確認の部品（`--snapshots` のとき） ----
+
+    /** 種類ごとに 4 音（大きさ違い）のキット（音の一覧に、強さ別の層が並ぶ）。強さ 1〜127 は −30 〜 −3 dB。 */
+    juce::File writeLayeredKit (const juce::File& folder)
+    {
+        folder.createDirectory();
+        auto* parts = new juce::DynamicObject();
+        auto* ranges = new juce::DynamicObject();
+        const double levels[] = { 0.06, 0.14, 0.3, 0.6 };
+        for (const auto& tone : tones)
+        {
+            juce::Array<juce::var> files;
+            int index = 0;
+            for (const double level : levels)
+            {
+                const int n = (int) (tone.seconds * sampleRate);
+                juce::AudioBuffer<float> buffer (1, n);
+                const int fade = (int) (0.005 * sampleRate);
+                const double decay = tone.decaySeconds * (0.5 + 0.25 * index); // 大きい音ほど、長く鳴る
+                for (int i = 0; i < n; ++i)
+                {
+                    const double t = i / sampleRate;
+                    const double end = juce::jmin (1.0, (double) (n - 1 - i) / fade);
+                    buffer.setSample (0, i, (float) (level * std::sin (juce::MathConstants<double>::twoPi * tone.hz * t) * std::exp (-t / decay) * end));
+                }
+                const auto name = juce::String (tone.cls) + "_" + juce::String (index++) + ".wav";
+                if (! writeWav (folder.getChildFile (name), buffer, sampleRate, 24))
+                    return {};
+                files.add (name);
+            }
+            auto* layer = new juce::DynamicObject();
+            layer->setProperty ("vel_lo", 1);
+            layer->setProperty ("vel_hi", 127);
+            layer->setProperty ("files", files);
+            parts->setProperty (tone.cls, juce::Array<juce::var> { juce::var (layer) });
+            ranges->setProperty (tone.cls, juce::Array<juce::var> { -30.0, -3.0 });
+        }
+        auto* root = new juce::DynamicObject();
+        root->setProperty ("sr", (int) sampleRate);
+        root->setProperty ("parts", juce::var (parts));
+        root->setProperty ("lead_sec", 0.002);
+        root->setProperty ("level_range_db", juce::var (ranges));
+        const auto kitJson = folder.getChildFile ("kit.json");
+        return kitJson.replaceWithText (juce::JSON::toString (juce::var (root))) ? kitJson : juce::File();
+    }
+
+    void saveSnapshot (juce::Component& component, const juce::File& folder, const char* name)
+    {
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (150); // 画面がタイマーで状態を読むのを待つ
+        // 2 倍の大きさで、ソフトウェアで描く（画面や GPU の無い計算機でも、同じように描ける）
+        const float scale = 2.0f;
+        juce::Image image (juce::Image::ARGB, juce::roundToInt (scale * (float) component.getWidth()),
+                           juce::roundToInt (scale * (float) component.getHeight()), true, juce::SoftwareImageType());
+        {
+            juce::Graphics g (image);
+            g.addTransform (juce::AffineTransform::scale (scale));
+            component.paintEntireComponent (g, true);
+        }
+        const auto file = folder.getChildFile (name);
+        file.deleteFile();
+        juce::FileOutputStream out (file);
+        if (out.openedOk())
+            juce::PNGImageFormat().writeImageToStream (image, out);
+    }
+
+    template <typename Type>
+    Type* findChild (juce::Component& parent)
+    {
+        for (auto* child : parent.getChildren())
+            if (auto* found = dynamic_cast<Type*> (child))
+                return found;
+        return nullptr;
+    }
+
+    /** その ID のボタンを押す（押せる状態のときだけ。押したときの処理を、その場で呼ぶ）。 */
+    bool pressId (juce::Component& parent, const char* id)
+    {
+        auto* button = dynamic_cast<juce::Button*> (parent.findChildWithID (id));
+        if (button == nullptr || ! button->isEnabled() || button->onClick == nullptr)
+            return false;
+        button->onClick();
+        return true;
+    }
+
+    /** その文字のボタンを押す（押せる状態のときだけ）。 */
+    bool pressText (juce::Component& parent, const juce::String& buttonText)
+    {
+        for (auto* child : parent.getChildren())
+            if (auto* button = dynamic_cast<juce::TextButton*> (child))
+                if (button->getButtonText() == buttonText && button->isEnabled() && button->onClick != nullptr)
+                {
+                    button->onClick();
+                    return true;
+                }
+        return false;
+    }
+
+    bool isOn (juce::Component& parent, const char* id)
+    {
+        auto* button = dynamic_cast<juce::Button*> (parent.findChildWithID (id));
+        return button != nullptr && button->getToggleState();
+    }
+
+    bool isEnabledId (juce::Component& parent, const char* id)
+    {
+        auto* component = parent.findChildWithID (id);
+        return component != nullptr && component->isEnabled();
+    }
+
+    /** 画面の直接の子の、見えている Label のどれかに、その文字が出ているか。 */
+    bool showsText (juce::Component& parent, const juce::String& part)
+    {
+        for (auto* child : parent.getChildren())
+            if (auto* label = dynamic_cast<juce::Label*> (child))
+                if (label->isVisible() && label->getText().contains (part))
+                    return true;
+        return false;
+    }
+
+    /** マウスの出来事を作る（その部品の座標で）。 */
+    juce::MouseEvent mouseAt (juce::Component& c, juce::Point<float> position, juce::Point<float> downPosition, bool dragged = false, int clicks = 1,
+                              juce::ModifierKeys mods = juce::ModifierKeys (juce::ModifierKeys::leftButtonModifier))
+    {
+        const auto now = juce::Time::getCurrentTime();
+        return juce::MouseEvent (juce::Desktop::getInstance().getMainMouseSource(), position, mods, juce::MouseInputSource::defaultPressure,
+                                 juce::MouseInputSource::defaultOrientation, juce::MouseInputSource::defaultRotation,
+                                 juce::MouseInputSource::defaultTiltX, juce::MouseInputSource::defaultTiltY, &c, &c, now, downPosition, now, clicks, dragged);
+    }
+
+    void click (juce::Component& c, juce::Point<float> position)
+    {
+        c.mouseDown (mouseAt (c, position, position));
+        c.mouseUp (mouseAt (c, position, position));
+    }
+
+    void pump (int milliseconds = 120)
+    {
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (milliseconds);
+    }
+
+    int indexOfHit (const HitList& hits, double time, int cls, double tolerance = 1.0e-9)
+    {
+        for (size_t i = 0; i < hits.size(); ++i)
+            if (hits[i].cls == cls && std::abs (hits[i].time - time) <= tolerance)
+                return (int) i;
+        return -1;
+    }
+
+    void runScreenChecks (const juce::File& work, const juce::File& folder, const juce::File& stemFile, const HitList& hits);
+
     // ---- 検査 ----
 
-    int run (const juce::StringArray& args)
+    int run (juce::StringArray args)
     {
         drum::tools::useUtf8Console();
+        juce::String snapshotText;
+        if (const int flag = args.indexOf ("--snapshots"); flag >= 0 && flag + 1 < args.size())
+        {
+            snapshotText = args[flag + 1];
+            args.removeRange (flag, 2);
+        }
         if (args.size() != 1)
         {
-            std::cerr << "使い方: PluginPreviewTest <作業フォルダ>" << std::endl;
+            std::cerr << "使い方: PluginPreviewTest <作業フォルダ> [--snapshots <フォルダ>]" << std::endl;
             return 2;
         }
         const juce::ScopedJuceInitialiser_GUI juceInitialiser;
@@ -737,8 +899,12 @@ namespace
             const auto after = render (*host, eventsFor (hits, sampleRate, jumpTo, jumpAt), length);
             const int chokeFade = 220; // 飛ぶ前に鳴っていた音は、5 ms（220 サンプル）で消える
             const size_t settled = (size_t) (jumpAt + chokeFade);
-            check (maxDiff (channel (out, 0), channel (after, 0), settled) <= 0.0 && peak (channel (out, 0), settled) > 0.3,
-                   "飛んだ後は、2.5 秒からの打が鳴る（飛んだ先からの打を MIDI で送った音との差 " + sci (maxDiff (channel (out, 0), channel (after, 0), settled)) + "）");
+            // ここは「全サンプルが同じ値」にはならない: 飛ぶ前の音が消えるまでの間に鳴り始めた音は、エンジンの中の置き場所（ボイスの
+            // 番号）が、頭から鳴らしたときと違う。重なった音を足す順が変わるので、掛け算と足し算を 1 つの命令（FMA）でするコンパイラ
+            // （CI の Linux の GCC 15。手元は -mfma で再現）では、丸めが 1 つ変わる（2.98e-08 = 0.25〜0.5 の値の、最後の 1 桁）
+            const double jumpDiff = maxDiff (channel (out, 0), channel (after, 0), settled);
+            check (jumpDiff < 2.0e-6 && peak (channel (out, 0), settled) > 0.3,
+                   "飛んだ後は、2.5 秒からの打が鳴る（飛んだ先からの打を MIDI で送った音との差 " + sci (jumpDiff) + "）");
             // 消えていく間の音 = 飛んだ先の音 ＋ 飛ばなかったときの音 ×（1 から 0 へ、まっすぐな坂）
             double worstFade = 0.0, oldPeak = 0.0;
             for (int i = jumpAt; i < jumpAt + chokeFade; ++i)
@@ -1289,8 +1455,313 @@ namespace
         std::cout << "  （この環境では数えない: glibc の Linux で、検査を付けていないビルドだけ）" << std::endl;
        #endif
 
+        if (snapshotText.isNotEmpty())
+        {
+            std::cout << "15. 画面" << std::endl;
+            const auto folder = juce::File::getCurrentWorkingDirectory().getChildFile (snapshotText);
+            folder.createDirectory();
+            runScreenChecks (work, folder, stemFile, hits);
+            std::cout << "  " << text (folder.getFullPathName()) << std::endl;
+        }
+
         std::cout << (failures == 0 ? "合格" : "不合格（× の数: " + std::to_string (failures) + "）") << std::endl;
         return failures == 0 ? 0 : 1;
+    }
+
+    // ----------------------------------------------------------------------------------------------------------------
+    // 15. 画面: 画面（PluginEditor）を作って、部品を直に操作する（マウスの出来事は、こちらで作って渡す）。
+    void runScreenChecks (const juce::File& work, const juce::File& folder, const juce::File& stemFile, const HitList& hits)
+    {
+        using Editor = DrumSamplerAudioProcessorEditor;
+
+        // 強さ別の層のあるキット（打点つき）と、元のステム
+        const auto layeredFolder = work.getChildFile (drum::utf8 ("画面用のキット"));
+        const auto layeredJson = writeLayeredKit (layeredFolder);
+        drum::analysis::saveHitsMidi (hits, drum::toStdPath (layeredFolder.getChildFile ("hits.mid")), 120.0, 0.0);
+        auto p = makeProcessor (layeredJson);
+        p->setStemFile (stemFile);
+        pumpUntil ([&p] { return p->stemAudio() != nullptr; });
+        prepare (*p, stereo, noAux);
+        auto host = makeProcessor (layeredJson); // 同じキットを、MIDI で鳴らす（比べる相手）
+        prepare (*host, stereo, noAux);
+
+        const auto currentHits = [&p] { return *p->transcription().hits(); };
+
+        {
+            std::unique_ptr<juce::AudioProcessorEditor> base (p->createEditor());
+            auto* editor = dynamic_cast<Editor*> (base.get());
+            auto* analysisPage = editor != nullptr ? findChild<drum::AnalysisPage> (*editor) : nullptr;
+            auto* kitPage = editor != nullptr ? findChild<drum::KitPage> (*editor) : nullptr;
+            auto* mixerPanel = editor != nullptr ? findChild<drum::MixerPanel> (*editor) : nullptr;
+            check (editor != nullptr && analysisPage != nullptr && kitPage != nullptr && mixerPanel != nullptr, "画面に、解析・キット・ミックスの 3 つがある");
+            if (editor == nullptr || analysisPage == nullptr || kitPage == nullptr || mixerPanel == nullptr)
+                return;
+            auto& lanes = analysisPage->hitLanes();
+            pump();
+
+            // ---- タブ ----
+            check (editor->currentPage() == Editor::analysisPageIndex && analysisPage->isVisible() && ! kitPage->isVisible() && ! mixerPanel->isVisible()
+                       && isOn (*editor, "tabAnalysis") && ! isOn (*editor, "tabKit"),
+                   "開いたときは、解析の画面（作業の順の、最初）");
+            saveSnapshot (*editor, folder, "ui_1_analysis.png");
+            const bool toKit = pressId (*editor, "tabKit");
+            const bool kitShown = editor->currentPage() == Editor::kitPageIndex && kitPage->isVisible() && ! analysisPage->isVisible() && isOn (*editor, "tabKit");
+            const bool toMix = pressId (*editor, "tabMix");
+            const bool mixShown = editor->currentPage() == Editor::mixPageIndex && mixerPanel->isVisible() && ! kitPage->isVisible() && isOn (*editor, "tabMix");
+            const bool toAnalysis = pressId (*editor, "tabAnalysis");
+            check (toKit && kitShown && toMix && mixShown && toAnalysis && analysisPage->isVisible() && ! mixerPanel->isVisible(),
+                   "タブを押すと、その画面だけが見える（解析 → キット → ミックス → 解析）");
+
+            // ---- 打点のレーン: 選ぶ ----
+            check (std::abs (lanes.totalLength() - p->previewLength()) < 1.0e-9 && lanes.viewStart() <= 0.0 && std::abs (lanes.viewLength() - lanes.totalLength()) < 1.0e-9,
+                   "打点のレーンは、開いたとき、曲の全体を見せる（" + fixed (lanes.totalLength(), 3) + " 秒）");
+            // 打点の時刻は、hits.mid の刻み（1/1920 秒）に丸まっている
+            const int snareIndex = indexOfHit (hits, 1.5008, drum::analysis::snare, 1.0e-3);
+            const int kickIndex = indexOfHit (hits, 1.0017, drum::analysis::kick, 1.0e-3);
+            if (snareIndex < 0 || kickIndex < 0)
+            {
+                check (false, "確認用の打点に、1.5 秒のスネアと 1.0 秒のキックがある");
+                return;
+            }
+            const double snareTime = hits[(size_t) snareIndex].time, kickTime = hits[(size_t) kickIndex].time;
+            const int snareVelocity = drum::hitVelocity (hits[(size_t) snareIndex]);
+            click (lanes, lanes.hitPosition (snareIndex));
+            const auto heard = render (*p, {}, 8192);
+            const auto want = render (*host, { { 0, 38, snareVelocity } }, 8192);
+            check (lanes.selectedHit() == snareIndex && maxDiff (heard, want) <= 0.0 && peak (channel (heard, 0)) > 0.05,
+                   "打を押すと、選んで、その音が鳴る（スネア、強さ " + std::to_string (snareVelocity) + "。MIDI で送った音との差 " + sci (maxDiff (heard, want)) + "）");
+            auto* classBox = findChild<juce::ComboBox> (*analysisPage);
+            auto* velocitySlider = findChild<juce::Slider> (*analysisPage);
+            check (classBox != nullptr && velocitySlider != nullptr && classBox->isVisible() && classBox->getSelectedId() == drum::analysis::snare + 1
+                       && juce::roundToInt (velocitySlider->getValue()) == snareVelocity,
+                   "右の詳細欄に、選んだ打の種類と強さが出る");
+            saveSnapshot (*editor, folder, "ui_2_hit_selected.png");
+
+            // ---- 詳細欄: 強さ、種類 ----
+            if (classBox != nullptr && velocitySlider != nullptr)
+            {
+                velocitySlider->setValue (64.0, juce::sendNotificationSync);
+                check (drum::hitVelocity (currentHits()[(size_t) lanes.selectedHit()]) == 64 && p->transcription().canUndo(), "詳細欄で強さを変えると、打点が変わる（元に戻せる）");
+                classBox->setSelectedId (drum::analysis::tom + 1, juce::sendNotificationSync);
+                const int moved = lanes.selectedHit();
+                check (moved >= 0 && currentHits()[(size_t) moved].cls == drum::analysis::tom && std::abs (currentHits()[(size_t) moved].time - snareTime) < 1.0e-9
+                           && drum::hitVelocity (currentHits()[(size_t) moved]) == 64 && indexOfHit (currentHits(), snareTime, drum::analysis::snare) < 0,
+                       "詳細欄で種類を変えると、その打が別の種類になる（時刻と強さはそのまま。選んだまま）");
+                render (*p, {}, 8192);
+            }
+            const bool undid1 = pressText (*analysisPage, drum::utf8 ("元に戻す"));
+            const bool undid2 = pressText (*analysisPage, drum::utf8 ("元に戻す"));
+            check (undid1 && undid2 && sameHits (currentHits(), hits) && lanes.selectedHit() == snareIndex && ! p->transcription().isEdited(),
+                   "「元に戻す」を 2 回押すと、解析の結果に戻る（選んでいた打も、選んだまま）");
+            const bool redid = pressText (*analysisPage, drum::utf8 ("やり直す"));
+            check (redid && drum::hitVelocity (currentHits()[(size_t) snareIndex]) == 64, "「やり直す」で、強さの変更が戻ってくる");
+            const bool reverted = pressText (*analysisPage, drum::utf8 ("解析の結果に戻す"));
+            check (reverted && sameHits (currentHits(), hits) && p->transcription().canUndo(), "「解析の結果に戻す」で、解析が出した打点に戻る（これも、元に戻せる）");
+
+            // ---- 詳細欄: 時刻を数字で直す ----
+            juce::Label* timeEdit = nullptr;
+            for (auto* child : analysisPage->getChildren())
+                if (auto* label = dynamic_cast<juce::Label*> (child))
+                    if (label->isEditable())
+                        timeEdit = label;
+            if (timeEdit != nullptr && lanes.selectedHit() == snareIndex)
+            {
+                const double songLength = lanes.totalLength(); // ステムの長さ
+                timeEdit->setText ("2.25", juce::sendNotificationSync);
+                const int typed = lanes.selectedHit();
+                const bool movedByNumber = typed >= 0 && currentHits()[(size_t) typed].cls == drum::analysis::snare && std::abs (currentHits()[(size_t) typed].time - 2.25) < 1.0e-9
+                                           && timeEdit->getText() == "2.250";
+                timeEdit->setText ("9999", juce::sendNotificationSync);
+                const int clamped = lanes.selectedHit();
+                const bool keptInside = clamped >= 0 && std::abs (currentHits()[(size_t) clamped].time - songLength) < 1.0e-9
+                                        && std::abs (lanes.totalLength() - songLength) < 1.0e-9 && std::abs (p->previewLength() - songLength) < 1.0e-9;
+                const auto shown = timeEdit->getText();
+                timeEdit->setText (drum::utf8 ("あ"), juce::sendNotificationSync);
+                const bool ignored = timeEdit->getText() == shown && lanes.selectedHit() == clamped;
+                check (movedByNumber && keptInside && ignored,
+                       "詳細欄の時刻に数字を入れると、その時刻へ動く（2.25 秒）。曲より後ろの数字は、曲の終わりに収める。数字でない文字は、無視して元の表示に戻す");
+                p->editHits ([] (drum::Transcription& t) { t.undo(); t.undo(); });
+                pump();
+                check (sameHits (currentHits(), hits) && lanes.selectedHit() == snareIndex, "時刻の変更も、1 回ずつ元に戻せる");
+            }
+            else
+            {
+                check (false, "詳細欄に、時刻を数字で直す欄がある");
+            }
+
+            // ---- 打点のレーン: なぞって動かす（1 つの履歴になる）、足す、消す ----
+            const auto from = lanes.hitPosition (kickIndex);
+            const auto to = juce::Point<float> (from.x + 40.0f, (float) lanes.laneBounds (drum::analysis::tom).getCentreY());
+            lanes.mouseDown (mouseAt (lanes, from, from));
+            lanes.mouseDrag (mouseAt (lanes, from + juce::Point<float> (2.0f, 0.0f), from, true));
+            const bool stillThere = sameHits (currentHits(), hits);
+            for (int step = 1; step <= 8; ++step)
+                lanes.mouseDrag (mouseAt (lanes, from + (to - from) * ((float) step / 8.0f), from, true));
+            lanes.mouseUp (mouseAt (lanes, to, from, true));
+            const double movedTime = kickTime + (lanes.timeForX (to.x) - lanes.timeForX (from.x));
+            const int movedIndex = lanes.selectedHit();
+            check (stillThere && movedIndex >= 0 && currentHits()[(size_t) movedIndex].cls == drum::analysis::tom
+                       && std::abs (currentHits()[(size_t) movedIndex].time - movedTime) < 1.0e-6 && currentHits().size() == hits.size(),
+                   "打をなぞると、時刻と種類が動く（3 px までは動かない。40 px 右のタムのレーンへ: " + fixed (movedTime, 4) + " 秒）");
+            p->editHits ([] (drum::Transcription& t) { t.undo(); });
+            check (sameHits (currentHits(), hits), "なぞっている間の変更は、1 回の「元に戻す」で戻る");
+            pump();
+            check (lanes.selectedHit() == kickIndex, "元に戻すと、選んでいた打は、元の場所で選ばれている");
+
+            const auto empty = juce::Point<float> (lanes.xForTime (2.8), (float) lanes.laneBounds (drum::analysis::cymbal).getCentreY());
+            lanes.mouseDoubleClick (mouseAt (lanes, empty, empty, false, 2));
+            const int added = lanes.selectedHit();
+            check (currentHits().size() == hits.size() + 1 && added >= 0 && currentHits()[(size_t) added].cls == drum::analysis::cymbal
+                       && std::abs (currentHits()[(size_t) added].time - 2.8) < 0.02 && drum::hitVelocity (currentHits()[(size_t) added]) == 100,
+                   "レーンの空いた所をダブルクリックすると、そこに打が足されて、選ばれる（強さ 100）");
+            saveSnapshot (*editor, folder, "ui_3_hit_added.png");
+            const bool deleted = lanes.keyPressed (juce::KeyPress (juce::KeyPress::deleteKey));
+            check (deleted && sameHits (currentHits(), hits) && lanes.selectedHit() < 0, "Delete キーで、選んだ打が消える");
+            render (*p, {}, 16384);
+
+            // ---- 見える範囲 ----
+            const double all = lanes.totalLength();
+            const bool zoomedIn = pressText (*analysisPage, "+");
+            const bool halved = std::abs (lanes.viewLength() - 0.5 * all) < 1.0e-9 && std::abs (lanes.viewStart() - 0.25 * all) < 1.0e-9;
+            const float anchorX = (float) lanes.laneBounds (0).getX() + 100.0f;
+            const double anchorTime = lanes.timeForX (anchorX);
+            juce::MouseWheelDetails wheel;
+            wheel.deltaX = 0.0f;
+            wheel.deltaY = 0.5f;
+            wheel.isReversed = false;
+            wheel.isSmooth = false;
+            wheel.isInertial = false;
+            const juce::Point<float> wheelAt (anchorX, 200.0f);
+            lanes.mouseWheelMove (mouseAt (lanes, wheelAt, wheelAt, false, 0, juce::ModifierKeys (juce::ModifierKeys::commandModifier)), wheel);
+            const bool anchored = lanes.viewLength() < 0.5 * all - 1.0e-6 && std::abs (lanes.timeForX (anchorX) - anchorTime) < 1.0e-6;
+            const double startBefore = lanes.viewStart();
+            lanes.mouseWheelMove (mouseAt (lanes, wheelAt, wheelAt, false, 0, juce::ModifierKeys()), wheel);
+            const bool scrolled = lanes.viewStart() < startBefore;
+            const bool memorised = std::abs (p->uiMemory.viewStart - lanes.viewStart()) < 1.0e-12 && std::abs (p->uiMemory.viewLength - lanes.viewLength()) < 1.0e-12;
+            saveSnapshot (*editor, folder, "ui_4_zoomed.png");
+            const bool showedAll = pressText (*analysisPage, drum::utf8 ("全体"));
+            check (zoomedIn && halved && anchored && scrolled && memorised && showedAll && lanes.viewStart() <= 0.0 && std::abs (lanes.viewLength() - all) < 1.0e-9,
+                   "「+」で半分の範囲に、Ctrl ＋ ホイールでマウスの位置を中心に拡大、ホイールで横に動く、「全体」で戻る");
+
+            // ---- 再生・停止、位置、A/B ----
+            const auto ruler = juce::Point<float> (lanes.xForTime (2.0), (float) lanes.rulerBounds().getCentreY());
+            click (lanes, ruler);
+            check (std::abs (p->previewPosition() - 2.0) < 0.01, "目盛りを押すと、再生の位置が、そこへ動く（" + fixed (p->previewPosition(), 3) + " 秒）");
+            pump();
+            check (showsText (*editor, "0:02.0 / 0:05.0"), "上の段に、位置と長さが出る（0:02.0 / 0:05.0）");
+            const bool startedPlaying = pressId (*editor, "play");
+            render (*p, {}, 22050);
+            pump();
+            check (startedPlaying && p->previewPlaying() && isOn (*editor, "play") && showsText (*editor, "0:02.5 / 0:05.0"),
+                   "再生のボタンを押すと、再生が始まって、位置が進む（0.5 秒ぶん回して 0:02.5）");
+            check (isEnabledId (*editor, "sourceStem") && isOn (*editor, "sourceKit") && ! isOn (*editor, "sourceStem") && p->previewSource() == PreviewSource::kit,
+                   "始めは「再現」を聞いている。元のステムがあるので、「元のステム」を押せる");
+            const bool toStem = pressId (*editor, "sourceStem");
+            const auto stemBlock = render (*p, {}, 8192);
+            pump();
+            const bool stemSelected = p->previewSource() == PreviewSource::stem && isOn (*editor, "sourceStem") && ! isOn (*editor, "sourceKit");
+            saveSnapshot (*editor, folder, "ui_5_playing_stem.png");
+            const bool toKit2 = pressId (*editor, "sourceKit");
+            check (toStem && stemSelected && toKit2 && p->previewSource() == PreviewSource::kit && isOn (*editor, "sourceKit") && peak (channel (stemBlock, 0)) > 0.01,
+                   "「元のステム」「再現」を押すと、聞く方が入れ替わる（ボタンの色も）");
+            const bool stopped = pressId (*editor, "play");
+            render (*p, {}, 44100);
+            pump();
+            check (stopped && ! p->previewPlaying() && ! isOn (*editor, "play"), "もう一度押すと、止まる");
+
+            // ---- MIDI の保存 ----
+            const auto midiFile = work.getChildFile (drum::utf8 ("画面から保存.mid"));
+            midiFile.deleteFile();
+            const bool savedMidi = analysisPage->saveMidi (midiFile);
+            HitList reread;
+            juce::String error;
+            const bool rereadOk = drum::readHitsMidi (midiFile, reread, error);
+            check (savedMidi && rereadOk && sameHits (reread, hits, 1.0e-3) && showsText (*editor, drum::utf8 ("MIDI を書いた")),
+                   "「MIDI を保存…」で選んだ場所に、いまの打点の MIDI ファイルができて、知らせが出る");
+
+            // ---- キットの画面 ----
+            pressId (*editor, "tabKit");
+            pump();
+            saveSnapshot (*editor, folder, "ui_6_kit.png");
+            render (*p, {}, 44100);
+            const auto padArea = kitPage->padBounds (drum::analysis::snare);
+            auto* pad = kitPage->getComponentAt (padArea.getCentre());
+            const float padY = 0.25f * (float) padArea.getHeight();
+            const int padVelocity = drum::KitPage::velocityForPadHeight (0.25f);
+            bool padPlayed = false;
+            if (pad != nullptr && pad != kitPage)
+            {
+                const juce::Point<float> at (0.5f * (float) padArea.getWidth(), padY);
+                pad->mouseDown (mouseAt (*pad, at, at));
+                const auto padHeard = render (*p, {}, 8192);
+                auto padHost = makeProcessor (layeredJson);
+                prepare (*padHost, stereo, noAux);
+                const auto padWant = render (*padHost, { { 0, 38, padVelocity } }, 8192);
+                padPlayed = maxDiff (padHeard, padWant) < 2.0e-6 && peak (channel (padHeard, 0)) > 0.05;
+            }
+            // 上から 1/4 の所の強さ（103）で鳴るのは、4 つのうち 3 番目の音。それが、下に大きく出る
+            const bool padShown = kitPage->shownSample() == 2;
+            check (padPlayed && padShown && kitPage->selectedPart() == drum::analysis::snare && p->uiMemory.selectedPart == drum::analysis::snare,
+                   "パッドを押すと、その種類を選んで、押した高さの強さで鳴る（上から 1/4 の所 = 強さ " + std::to_string (padVelocity)
+                       + "）。鳴った音（" + std::to_string (kitPage->shownSample() + 1) + " 番目）の形が、下に大きく出る");
+            check (drum::KitPage::velocityForPadHeight (0.0f) == 127 && drum::KitPage::velocityForPadHeight (1.0f) == 30, "パッドは、上の端が強さ 127、下の端が 30");
+
+            // 詳細欄: 強さ別の音の一覧。どの行も、その行の音が鳴る強さで試し打ちする
+            const auto kitModel = p->currentKit();
+            const kit::Part* snarePart = nullptr;
+            for (const auto& part : kitModel->parts())
+                if (part.strip == drum::analysis::snare)
+                    snarePart = &part;
+            bool rowsOk = snarePart != nullptr && kitPage->numSampleRows() == 4;
+            std::string rowText;
+            for (int row = 0; rowsOk && row < kitPage->numSampleRows(); ++row)
+            {
+                render (*p, {}, 44100); // 前の音が消えるまで
+                const int v = kitPage->auditionSample (row);
+                const auto rowHeard = render (*p, {}, 8192);
+                const size_t picked = kit::KitModel::sampleForLevel (*snarePart, kit::KitModel::levelForVelocity (v, snarePart->levelLoDb, snarePart->levelHiDb));
+                rowsOk = v >= 1 && v <= 127 && picked == (size_t) row && peak (channel (rowHeard, 0)) > 0.01 && kitPage->shownSample() == row;
+                rowText += (row > 0 ? "、" : "") + std::to_string (v);
+            }
+            check (rowsOk, "詳細欄に、選んだ種類の音が、小さい順に 4 つ並ぶ。行を押すと、その音が鳴る強さで鳴る（強さ " + rowText + "）");
+            saveSnapshot (*editor, folder, "ui_7_kit_snare.png");
+
+            // ---- ミックスの画面、開き直し ----
+            pressId (*editor, "tabMix");
+            saveSnapshot (*editor, folder, "ui_8_mix.png");
+        }
+        {
+            // 画面を閉じて、開き直す: 同じタブ、同じ種類
+            std::unique_ptr<juce::AudioProcessorEditor> base (p->createEditor());
+            auto* editor = dynamic_cast<Editor*> (base.get());
+            auto* kitPage = editor != nullptr ? findChild<drum::KitPage> (*editor) : nullptr;
+            check (editor != nullptr && kitPage != nullptr && editor->currentPage() == Editor::mixPageIndex && kitPage->selectedPart() == drum::analysis::snare,
+                   "画面を閉じて開き直すと、同じタブ（ミックス）と、キットの画面で選んでいた種類（スネア）のまま");
+        }
+        {
+            // 打点も、元のステムも無いとき（仮の音）
+            auto bare = makeProcessor ({});
+            prepare (*bare, stereo, noAux);
+            std::unique_ptr<juce::AudioProcessorEditor> base (bare->createEditor());
+            pump();
+            check (base != nullptr && ! isEnabledId (*base, "play") && ! isEnabledId (*base, "sourceStem") && isOn (*base, "sourceKit") && showsText (*base, "0:00.0 / 0:00.0"),
+                   "打点もステムも無いときは、再生と「元のステム」は押せない");
+            if (base != nullptr)
+            {
+                saveSnapshot (*base, folder, "ui_9_empty.png");
+                // 打を 1 つ足すと、再生できる
+                auto* analysisPage = findChild<drum::AnalysisPage> (*base);
+                if (analysisPage != nullptr)
+                {
+                    auto& lanes = analysisPage->hitLanes();
+                    const auto at = juce::Point<float> (lanes.xForTime (1.0), (float) lanes.laneBounds (drum::analysis::kick).getCentreY());
+                    lanes.mouseDoubleClick (mouseAt (lanes, at, at, false, 2));
+                    pump();
+                    check (bare->transcription().size() == 1 && isEnabledId (*base, "play") && showsText (*base, "0:00.0 / 0:03.0"),
+                           "空のレーンに打を足すと、再生できるようになる（長さは、最後の打の 2 秒後まで）");
+                }
+            }
+        }
     }
 }
 
