@@ -94,11 +94,12 @@ jobs:
         run: python analysis/pipeline_parity.py time build/pipeline_time --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem --limit 60
 
       # プラグインのプロセッサーを画面なしで動かす（DAW の代わり）: 音を鳴らす処理を回したまま裏で解析 → キットの差し替え、
-      # 途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ。ステムは、上の検査が作った 16 秒の合成音
+      # 途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ、採譜モデルの場所を設定ファイルに覚える。
+      # ステムは、上の検査が作った 16 秒の合成音
       - name: Plugin analysis job (background thread, cancel, close while analysing)
         run: |
           build/PluginJobTest_artefacts/Release/PluginJobTest "build/pipeline_parity/日本語のフォルダ/mono_44100.wav" \
-            analysis/models/crnn_synth_v0.onnx build/plugin_job_test
+            analysis/models/crnn_synth_v0.onnx build/plugin_job_test --check-settings
 
   windows:
     name: Windows（C++ の採譜 vs Python）
@@ -165,9 +166,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # プラグインのプロセッサーを画面なしで動かす（DAW の代わり）: 音を鳴らす処理を回したまま裏で解析 → キットの差し替え、
-      # 途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ。ステムは、上の検査が作った 16 秒の合成音
+      # 途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ、採譜モデルの場所を設定ファイルに覚える。
+      # ステムは、上の検査が作った 16 秒の合成音
       - name: Plugin analysis job (background thread, cancel, close while analysing)
         shell: pwsh
         run: |
-          & "build/PluginJobTest_artefacts/Release/PluginJobTest.exe" "build/pipeline_parity/日本語のフォルダ/mono_44100.wav" analysis/models/crnn_synth_v0.onnx build/plugin_job_test
+          & "build/PluginJobTest_artefacts/Release/PluginJobTest.exe" "build/pipeline_parity/日本語のフォルダ/mono_44100.wav" analysis/models/crnn_synth_v0.onnx build/plugin_job_test --check-settings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

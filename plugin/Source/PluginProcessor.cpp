@@ -69,11 +69,15 @@ juce::PropertiesFile& DrumSamplerAudioProcessor::settings()
     if (settingsFile == nullptr)
     {
         // Windows: %APPDATA%\DrumSamplerPlugin\DrumSamplerPlugin.settings、macOS: ~/Library/Application Support/DrumSamplerPlugin/、
-        // Linux: ~/.config/DrumSamplerPlugin/
+        // Linux: ~/.config/DrumSamplerPlugin/（JUCE の既定は、ホームの直下にフォルダを作る）
         juce::PropertiesFile::Options options;
         options.applicationName = "DrumSamplerPlugin";
         options.filenameSuffix = ".settings";
+       #if JUCE_LINUX || JUCE_BSD
+        options.folderName = "~/.config/DrumSamplerPlugin";
+       #else
         options.folderName = "DrumSamplerPlugin";
+       #endif
         options.osxLibrarySubFolder = "Application Support";
         options.millisecondsBeforeSaving = -1; // 変えたときに自分で保存する（タイマーを使わない）
         settingsFile = std::make_unique<juce::PropertiesFile> (options);

@@ -1,10 +1,12 @@
 // プラグインのプロセッサーを画面なしで動かして、裏の解析（Source/AnalysisJob）を通す確認用のプログラム（DAW の代わり）。
 //
 // 使い方:
-//   PluginJobTest <ステム（WAV。10 秒以上）> <model.onnx> <作業フォルダ> [--snapshots <フォルダ>]
+//   PluginJobTest <ステム（WAV。10 秒以上）> <model.onnx> <作業フォルダ> [--snapshots <フォルダ>] [--check-settings]
 //
 // `--snapshots` を付けると、画面（PluginEditor）も作り、各場面の見た目を PNG に書く（DAW 無しで画面を確かめる。
 // Linux は X サーバーが要るので、画面の無い機械では `xvfb-run -a PluginJobTest …`）。
+// `--check-settings` を付けると、採譜モデルの場所を利用者ごとの設定ファイルに覚える所も確かめる（5）。その機械の設定ファイルを
+// 書き換える（終わったら元の値に戻す）ので、付けたときだけ行う。CI では付ける。
 //
 // 確かめること（1 つでも外れたら終了コード 1）:
 //   1. 解析を始めると、音を鳴らす処理（processBlock。別のスレッドで回し続ける）を止めずに裏で進み、進み具合が増えていき、
@@ -12,6 +14,8 @@
 //   2. 途中で中止すると、すぐ止まり、キットは前のまま、結果のフォルダはできない
 //   3. 解析の途中でプロセッサーを壊しても（DAW でプラグインを閉じる場面）、止まるのを待って、落ちない
 //   4. 採譜モデルが無い、ステムが音声ファイルでない、のときは、理由の付いた失敗になる
+//   5. （`--check-settings`）選んだ採譜モデルの場所（日本語の入ったパス）を、別のプロセッサーも読める。先に作ってあった
+//      プロセッサーも、まだ選んでいなければ読み直す
 //
 // ONNX Runtime は、このプログラムの隣に置いた共有ライブラリを読み込む（ビルドが写す）。
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -129,9 +133,13 @@ namespace
             snapshotText = args[snapshotsAt + 1];
             args.removeRange (snapshotsAt, 2);
         }
+        const int checkSettingsAt = args.indexOf ("--check-settings");
+        const bool checkSettings = checkSettingsAt >= 0;
+        if (checkSettings)
+            args.remove (checkSettingsAt);
         if (args.size() != 3)
         {
-            std::cerr << "使い方: PluginJobTest <ステム（WAV。10 秒以上）> <model.onnx> <作業フォルダ> [--snapshots <フォルダ>]" << std::endl;
+            std::cerr << "使い方: PluginJobTest <ステム（WAV。10 秒以上）> <model.onnx> <作業フォルダ> [--snapshots <フォルダ>] [--check-settings]" << std::endl;
             return 2;
         }
         const juce::ScopedJuceInitialiser_GUI juceInitialiser; // メッセージの仕組みを用意する（画面は作らない）
@@ -249,6 +257,30 @@ namespace
         check (destroySeconds < 5.0, "止まるのを待って壊れる（" + number (destroySeconds, 2) + " 秒）");
         pumpFor (0.3); // 壊した後に、残っていた知らせが届いても落ちない
         check (! job3.getChildFile ("kit.json").exists(), "結果のフォルダはできない");
+
+        if (checkSettings)
+        {
+            std::cout << "5. 採譜モデルの場所を覚える" << std::endl;
+            const auto chosen = work.getChildFile (drum::utf8 ("日本語のモデル")).getChildFile ("model.onnx"); // ファイルは無くてよい
+            juce::File before;
+            {
+                DrumSamplerAudioProcessor earlier; // 先に開いていたプラグイン
+                before = earlier.transcriberModel();
+                DrumSamplerAudioProcessor first;
+                first.setTranscriberModel (chosen);
+                check (first.transcriberModel() == chosen, "選んだ場所が返る");
+                DrumSamplerAudioProcessor later; // 後から開いたプラグイン
+                check (later.transcriberModel() == chosen, "後から作ったプロセッサーも、同じ場所を読む: " + text (later.transcriberModel().getFullPathName()));
+                if (before == juce::File())
+                    check (earlier.transcriberModel() == chosen, "先に作ってあったプロセッサーも、まだ選んでいなければ読み直す");
+            }
+            {
+                DrumSamplerAudioProcessor last;
+                last.setTranscriberModel (before); // 元の値に戻す
+                DrumSamplerAudioProcessor again;
+                check (again.transcriberModel() == before, "元の値に戻す（" + (before == juce::File() ? std::string ("選んでいない") : text (before.getFullPathName())) + "）");
+            }
+        }
 
         std::cout << (failures == 0 ? "合格" : "不合格") << std::endl;
         return failures == 0 ? 0 : 1;

@@ -1,4 +1,4 @@
-# Phase 0: プラグインのビルドと pluginval による検査。
+# プラグインのビルドと pluginval による検査（Phase 0 から）。
 # Windows が本線（計画書 3.7）。Linux はコンパイルの確認、macOS は Phase 5 に備えた確認だけ。
 name: build
 
@@ -38,6 +38,17 @@ jobs:
 
       - name: Build
         run: cmake --build build --config ${{ env.BUILD_TYPE }} --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone
+
+      # 解析に使う ONNX Runtime の DLL は、プラグインの本体の隣に置く（実行時に、そこから絶対パスで読み込む。無いと、解析だけが失敗する）。
+      # ビルドが置けているかを確かめる（VST3 は .vst3 のフォルダの中）
+      - name: Check that onnxruntime.dll sits next to the plugin binaries
+        shell: pwsh
+        run: |
+          $base = "build/DrumSamplerPlugin_artefacts/${{ env.BUILD_TYPE }}"
+          foreach ($dir in @("$base/VST3/DrumSamplerPlugin.vst3/Contents/x86_64-win", "$base/Standalone")) {
+            Get-ChildItem $dir | ForEach-Object { Write-Host "$dir/$($_.Name)  $($_.Length) bytes" }
+            if (-not (Test-Path "$dir/onnxruntime.dll")) { Write-Host "onnxruntime.dll が無い: $dir"; exit 1 }
+          }
 
       - name: Download pluginval
         shell: pwsh
