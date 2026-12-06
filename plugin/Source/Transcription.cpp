@@ -1,0 +1,246 @@
+#include "Transcription.h"
+
+#include "KitModel.h"
+#include "Text.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace drum
+{
+    namespace
+    {
+        bool hitBefore (const Hit& a, const Hit& b) noexcept
+        {
+            return ! juce::exactlyEqual (a.time, b.time) ? a.time < b.time : a.cls < b.cls;
+        }
+
+        bool sameHits (const HitList& a, const HitList& b) noexcept
+        {
+            if (a.size() != b.size())
+                return false;
+            for (size_t i = 0; i < a.size(); ++i)
+                if (! juce::exactlyEqual (a[i].time, b[i].time) || a[i].cls != b[i].cls || a[i].velocity != b[i].velocity)
+                    return false;
+            return true;
+        }
+
+        double cleanTime (double time) noexcept
+        {
+            return std::isfinite (time) ? juce::jlimit (0.0, Transcription::maxSeconds, time) : 0.0;
+        }
+
+        int cleanClass (int cls) noexcept { return juce::jlimit (0, (int) analysis::numCoarseClasses - 1, cls); }
+
+        /** 並びを保ったまま 1 打を入れて、入れた位置を返す（同じ時刻・同じ種類の打があれば、その後ろ）。 */
+        int insertSorted (HitList& hits, const Hit& hit)
+        {
+            const auto at = std::upper_bound (hits.begin(), hits.end(), hit, hitBefore);
+            return (int) std::distance (hits.begin(), hits.insert (at, hit));
+        }
+
+        constexpr int bytesPerHit = 10;
+    }
+
+    void sortHits (HitList& hits)
+    {
+        std::stable_sort (hits.begin(), hits.end(), hitBefore);
+    }
+
+    int hitVelocity (const Hit& hit) noexcept
+    {
+        return hit.velocity > 0 ? juce::jmin (hit.velocity, 127) : 100;
+    }
+
+    bool readHitsMidi (const juce::File& file, HitList& hits, juce::String& error)
+    {
+        hits.clear();
+        juce::FileInputStream in (file);
+        if (! in.openedOk())
+        {
+            error = utf8 ("MIDI ファイルを開けない: ") + file.getFullPathName();
+            return false;
+        }
+        juce::MidiFile midi;
+        if (! midi.readFrom (in))
+        {
+            error = utf8 ("MIDI ファイルとして読めない: ") + file.getFullPathName();
+            return false;
+        }
+        midi.convertTimestampTicksToSeconds();
+        for (int t = 0; t < midi.getNumTracks(); ++t)
+        {
+            const auto* track = midi.getTrack (t);
+            for (int i = 0; i < track->getNumEvents(); ++i)
+            {
+                const auto& message = track->getEventPointer (i)->message;
+                if (! message.isNoteOn())
+                    continue;
+                const char* const name = kit::KitModel::classForNote (message.getNoteNumber());
+                const int cls = name != nullptr ? analysis::classIndex (name) : -1;
+                if (cls < 0)
+                    continue;
+                hits.push_back ({ cleanTime (message.getTimeStamp()), cls, juce::jlimit (1, 127, (int) message.getVelocity()) });
+            }
+        }
+        sortHits (hits);
+        return true;
+    }
+
+    juce::String encodeHits (const HitList& hits)
+    {
+        juce::MemoryOutputStream bytes;
+        for (const auto& h : hits)
+        {
+            bytes.writeDouble (h.time); // リトルエンディアン
+            bytes.writeByte ((char) cleanClass (h.cls));
+            bytes.writeByte ((char) (h.velocity > 0 ? juce::jmin (h.velocity, 127) : 0)); // 0 は「強さなし」
+        }
+        return juce::Base64::toBase64 (bytes.getData(), bytes.getDataSize());
+    }
+
+    bool decodeHits (const juce::String& text, HitList& hits)
+    {
+        hits.clear();
+        juce::MemoryOutputStream bytes;
+        if (! juce::Base64::convertFromBase64 (bytes, text) || bytes.getDataSize() % bytesPerHit != 0)
+            return false;
+        juce::MemoryInputStream in (bytes.getData(), bytes.getDataSize(), false);
+        const size_t count = bytes.getDataSize() / bytesPerHit;
+        hits.reserve (count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            Hit h;
+            h.time = in.readDouble();
+            h.cls = (int) (unsigned char) in.readByte();
+            const int velocity = (int) (unsigned char) in.readByte();
+            if (! std::isfinite (h.time) || h.time < 0.0 || h.time > Transcription::maxSeconds || h.cls >= analysis::numCoarseClasses || velocity > 127)
+            {
+                hits.clear();
+                return false;
+            }
+            h.velocity = velocity > 0 ? velocity : -1;
+            hits.push_back (h);
+        }
+        sortHits (hits); // 書いたときに並んでいるはずだが、並びを当てにする処理（プレビュー）のために確かめておく
+        return true;
+    }
+
+    Transcription::Transcription()
+        : current (std::make_shared<const HitList>()), base (current)
+    {
+    }
+
+    void Transcription::reset (HitList fromAnalysis)
+    {
+        sortHits (fromAnalysis);
+        current = std::make_shared<const HitList> (std::move (fromAnalysis));
+        base = current;
+        undoStack.clear();
+        redoStack.clear();
+        ++revisionCounter;
+    }
+
+    void Transcription::restore (HitList currentHits, HitList analysisHits)
+    {
+        sortHits (currentHits);
+        sortHits (analysisHits);
+        base = std::make_shared<const HitList> (std::move (analysisHits));
+        current = sameHits (currentHits, *base) ? base : std::make_shared<const HitList> (std::move (currentHits));
+        undoStack.clear();
+        redoStack.clear();
+        ++revisionCounter;
+    }
+
+    bool Transcription::isEdited() const
+    {
+        return current != base && ! sameHits (*current, *base);
+    }
+
+    void Transcription::commit (HitList next)
+    {
+        // Gesture の間は、最初の変更だけを履歴に積む（その後の変更は、いまの打点を置き換えるだけ）
+        if (! (gestureActive && gestureCommitted))
+        {
+            undoStack.push_back (current);
+            if ((int) undoStack.size() > maxHistory)
+                undoStack.erase (undoStack.begin());
+            gestureCommitted = true;
+        }
+        redoStack.clear();
+        current = std::make_shared<const HitList> (std::move (next));
+        ++revisionCounter;
+    }
+
+    int Transcription::add (double time, int cls, int velocity)
+    {
+        HitList next (*current);
+        const int index = insertSorted (next, { cleanTime (time), cleanClass (cls), juce::jlimit (1, 127, velocity) });
+        commit (std::move (next));
+        return index;
+    }
+
+    void Transcription::remove (int index)
+    {
+        if (! juce::isPositiveAndBelow (index, size()))
+            return;
+        HitList next (*current);
+        next.erase (next.begin() + index);
+        commit (std::move (next));
+    }
+
+    int Transcription::move (int index, double time, int cls)
+    {
+        if (! juce::isPositiveAndBelow (index, size()))
+            return -1;
+        HitList next (*current);
+        Hit hit = next[(size_t) index];
+        hit.time = cleanTime (time);
+        hit.cls = cleanClass (cls);
+        if (juce::exactlyEqual (hit.time, next[(size_t) index].time) && hit.cls == next[(size_t) index].cls)
+            return index; // 変わらない（履歴に積まない）
+        next.erase (next.begin() + index);
+        const int moved = insertSorted (next, hit);
+        commit (std::move (next));
+        return moved;
+    }
+
+    void Transcription::setVelocity (int index, int velocity)
+    {
+        if (! juce::isPositiveAndBelow (index, size()))
+            return;
+        velocity = juce::jlimit (1, 127, velocity);
+        if ((*current)[(size_t) index].velocity == velocity)
+            return;
+        HitList next (*current);
+        next[(size_t) index].velocity = velocity;
+        commit (std::move (next));
+    }
+
+    void Transcription::revertToAnalysis()
+    {
+        if (! isEdited())
+            return;
+        commit (HitList (*base));
+    }
+
+    void Transcription::undo()
+    {
+        if (undoStack.empty())
+            return;
+        redoStack.push_back (current);
+        current = undoStack.back();
+        undoStack.pop_back();
+        ++revisionCounter;
+    }
+
+    void Transcription::redo()
+    {
+        if (redoStack.empty())
+            return;
+        undoStack.push_back (current);
+        current = redoStack.back();
+        redoStack.pop_back();
+        ++revisionCounter;
+    }
+}

@@ -1,9 +1,10 @@
 # プラグインのビルドと pluginval による検査（Phase 0 から）。
 # Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認、macOS は Phase 5 に備えたコンパイルの確認だけ。
 # Windows と Linux では、エンジンとミキサーを Python の参照実装と突き合わせ（engine_parity）、プロセッサーのパラメータ・個別出力・
-# 状態の保存を DAW 無しで確かめる（PluginMixTest）。Windows では、ミキサーの画面の操作も確かめて、画面を PNG に書く。
-# Linux では、メモリ検査（ASan と UBSan）を付けたビルドと、スレッドの検査（TSan）を付けたビルドでも、PluginMixTest と、
-# 裏の解析のテスト（PluginJobTest）を通す（sanitizers）。メモリ検査の方は、VST3 の本体を pluginval（Linux 版）にも通す。
+# 状態の保存を DAW 無しで確かめる（PluginMixTest）。プレビュー（元のステム／再現）、打点の手直し、MIDI の書き出しも確かめる
+# （PluginPreviewTest）。Windows では、ミキサーの画面の操作も確かめて、画面を PNG に書く。
+# Linux では、メモリ検査（ASan と UBSan）を付けたビルドと、スレッドの検査（TSan）を付けたビルドでも、PluginMixTest、
+# PluginPreviewTest と、裏の解析のテスト（PluginJobTest）を通す（sanitizers）。メモリ検査の方は、VST3 の本体を pluginval（Linux 版）にも通す。
 name: build
 
 on:
@@ -43,7 +44,7 @@ jobs:
         run: cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
 
       - name: Build
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest PluginMixTest
+        run: cmake --build build --config ${{ env.BUILD_TYPE }} --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest PluginMixTest PluginPreviewTest
 
       # 解析に使う ONNX Runtime の DLL は、プラグインの本体の隣に置く（実行時に、そこから絶対パスで読み込む。無いと、解析だけが失敗する）。
       # ビルドが置けているかを確かめる（VST3 は .vst3 のフォルダの中）
@@ -144,6 +145,14 @@ jobs:
           & "build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest.exe" build/plugin_mix_test --snapshots build/mix_screens
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # プレビュー（元のステム／再現を、同じ位置で聞き比べる）、打点の読み込み・手直し・履歴、状態の保存と復元、MIDI の書き出し、
+      # 試し打ち。再現の音が、同じ打点を MIDI で送った音と同じ（差 0）こと、元のステムが、サンプルをそのまま出すこと
+      - name: Plugin preview (stem vs kit, hit editing, state, MIDI export)
+        shell: pwsh
+        run: |
+          & "build/PluginPreviewTest_artefacts/${{ env.BUILD_TYPE }}/PluginPreviewTest.exe" build/plugin_preview_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload screens
         if: always()
         uses: actions/upload-artifact@v4
@@ -197,7 +206,7 @@ jobs:
         run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
 
       - name: Build
-        run: cmake --build build --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest PluginMixTest
+        run: cmake --build build --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest PluginMixTest PluginPreviewTest
 
       # Python が作った kit.json を C++ のエンジンが読んで鳴らせるか（解析 → 音源 の受け渡しの回帰テスト）
       - uses: actions/setup-python@v5
@@ -217,6 +226,10 @@ jobs:
       # 音を鳴らす処理の中でメモリを確保しないこと（malloc の呼び出しを数える。Linux だけ）
       - name: Plugin mixer (parameters, separate outputs, state, no allocation while processing)
         run: ./build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest build/plugin_mix_test
+      # プレビュー（元のステム／再現）、打点の読み込み・手直し・履歴、状態の保存と復元、MIDI の書き出し、試し打ち。
+      # 音を鳴らす処理の中でメモリを確保も解放もしないこと（プレビューの再生、A/B の入れ替え、位置を飛ばす、の間も）
+      - name: Plugin preview (stem vs kit, hit editing, state, MIDI export, no allocation while processing)
+        run: ./build/PluginPreviewTest_artefacts/${{ env.BUILD_TYPE }}/PluginPreviewTest build/plugin_preview_test
 
   # 検査を付けたビルドで、プロセッサーのテスト（PluginMixTest）と、裏の解析のテスト（PluginJobTest）を通す。
   # ・メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）: 解放した後のメモリを読む、配列の外を読み書きする、解放し忘れる、
@@ -260,7 +273,7 @@ jobs:
         run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DDRUM_SANITIZE=${{ matrix.sanitize }}
 
       - name: Build
-        run: cmake --build build --target PluginMixTest PluginJobTest
+        run: cmake --build build --target PluginMixTest PluginPreviewTest PluginJobTest
 
       # メモリ検査は、誤りが 1 つでもあれば、その場で止まって、終了コードが 0 でなくなる。終わりに、解放し忘れも調べる。
       # スレッドの検査は、警告を全部出してから、終了コード 66 で終わる（除外のファイルが読めないときは、始めに止まる）
@@ -270,6 +283,15 @@ jobs:
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
           TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
         run: ./build/PluginMixTest_artefacts/Debug/PluginMixTest build/plugin_mix_test
+
+      # プレビューと打点の手直し: 音を鳴らす処理を別のスレッドで回したまま、打点の手直し・A/B・位置・ステムとキットの差し替え・
+      # 状態の保存と復元（別のスレッドから）を重ねる場面も通す
+      - name: Plugin preview under the sanitizer
+        env:
+          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: suppressions=plugin/Tools/tsan_suppressions.txt
+        run: ./build/PluginPreviewTest_artefacts/Debug/PluginPreviewTest build/plugin_preview_test
 
       # 裏の解析のテストに使うステム（16 秒の合成音。transcribe-parity で pipeline_parity.py が書くものと同じ。onnxruntime は要らない）
       - uses: actions/setup-python@v5

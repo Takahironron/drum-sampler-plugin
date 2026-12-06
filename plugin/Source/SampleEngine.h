@@ -87,6 +87,8 @@ namespace kit
         void beginBlock() noexcept; // ブロックの頭で呼ぶ: サンプリング周波数と、保留中のキットを取り込む
         // velocity は MIDI の強さ（1〜127）
         void noteOn (int midiNote, int velocity) noexcept;
+        // 鳴っている音を全部、5 ms で止める（プレビューで、再生の位置を飛ばしたとき）
+        void chokeAll() noexcept;
         // 鳴っている音を numSamples の分だけ進めて、種類ごとの音に足す（parts のチャンネル = 種類の番号、位置は頭から）。
         // parts は numStrips 以上のチャンネルと、numSamples 以上の長さが要る
         void renderParts (juce::AudioBuffer<float>& parts, int numSamples) noexcept;

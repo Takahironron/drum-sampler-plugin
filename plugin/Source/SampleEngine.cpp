@@ -181,6 +181,12 @@ namespace kit
         target->start (kit, &s, sampleRate, gain, partIndex, part->strip);
     }
 
+    void SampleEngine::chokeAll() noexcept
+    {
+        for (auto& v : voices)
+            v.choke (0, fadeSamples);
+    }
+
     void SampleEngine::renderParts (juce::AudioBuffer<float>& parts, int numSamples) noexcept
     {
         jassert (parts.getNumChannels() >= numStrips && parts.getNumSamples() >= numSamples);

@@ -10,8 +10,9 @@
 //
 // 確かめること（1 つでも外れたら終了コード 1）:
 //   1. 解析を始めると、音を鳴らす処理（processBlock。別のスレッドで回し続ける）を止めずに裏で進み、進み具合が増えていき、
-//      終わるとキットが差し替わって、MIDI で鳴る
-//   2. 途中で中止すると、すぐ止まり、キットは前のまま、結果のフォルダはできない
+//      終わるとキットが差し替わって、MIDI で鳴る。打点（hits.mid）と、元のステム（聞き比べ用。解析の間に先に読んである）も
+//      一緒に切り替わり、プレビュー（元のステム／再現）を再生できる。元のステムの場所を、キットのフォルダの source.json に書く
+//   2. 途中で中止すると、すぐ止まり、キット・打点・元のステムは前のまま、結果のフォルダはできない
 //   3. 解析の途中でプロセッサーを壊しても（DAW でプラグインを閉じる場面）、止まるのを待って、落ちない
 //   4. 採譜モデルが無い、ステムが音声ファイルでない、のときは、理由の付いた失敗になる
 //   5. （`--check-settings`）選んだ採譜モデルの場所（日本語の入ったパス）を、別のプロセッサーも読める。先に作ってあった
@@ -22,10 +23,12 @@
 
 #include "../Source/PluginProcessor.h"
 #include "../Source/Text.h"
+#include "../Source/Transcription.h"
 #include "Console.h"
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -173,6 +176,7 @@ namespace
             const bool started1 = processor.startAnalysis (stem, model, job1, error); // 引数の評価の順は決まっていないので、先に呼んでおく
             check (started1, "解析を始められる " + text (error));
             check (processor.analysisStatus().running, "始めた直後は「解析の途中」");
+            check (processor.stemFile() == juce::File() && processor.transcription().size() == 0, "解析の間は、打点も元のステムも、前のまま（ここでは「無し」）");
             juce::String second;
             const bool startedSecond = processor.startAnalysis (stem, model, work.getChildFile ("job1b"), second);
             check (! startedSecond && second.isNotEmpty(), "途中にもう 1 つは始められない（" + text (second) + "）");
@@ -208,12 +212,44 @@ namespace
             pumpFor (1.0);
             check (audio.takePeak() > 1.0e-3f, "解析したキットが MIDI で鳴る");
             const auto analysedKit = processor.currentKit();
+
+            // 打点と、元のステム（プレビューの「元のステム／再現」に使う）
+            drum::HitList fromFile;
+            juce::String hitsError;
+            const bool readHits = drum::readHitsMidi (job1.getChildFile ("hits.mid"), fromFile, hitsError);
+            const int numHits = processor.transcription().size();
+            check (readHits && numHits > 0 && numHits == (int) fromFile.size() && ! processor.transcription().isEdited(),
+                   "解析の打点（hits.mid の " + std::to_string (fromFile.size()) + " 個）が載っている");
+            const auto analysedStem = processor.stemAudio();
+            check (processor.stemFile() == stem && analysedStem != nullptr && analysedStem->file == stem && processor.stemMessage().isEmpty(),
+                   "元のステムも、キットと一緒に切り替わる（解析の間に、先に読んである）");
+            const auto sourcePath = juce::JSON::parse (job1.getChildFile ("source.json")).getProperty ("stem", juce::var()).toString();
+            check (sourcePath == stem.getFullPathName(), "元のステムの場所を、キットのフォルダの source.json に書く");
+            check (std::abs (processor.previewLength() - (analysedStem != nullptr ? analysedStem->lengthSeconds() : 0.0)) < 0.01,
+                   "プレビューの長さは、ステムの長さ（" + number (processor.previewLength(), 2) + " 秒）");
+            processor.setPreviewSource (drum::PreviewSource::kit);
+            processor.setPreviewPlaying (true);
+            pumpFor (0.4);
+            const double positionB = processor.previewPosition();
+            processor.setPreviewSource (drum::PreviewSource::stem);
+            audio.takePeak();
+            pumpFor (0.4);
+            const double positionA = processor.previewPosition();
+            check (positionB > 0.0 && positionA > positionB && audio.takePeak() > 1.0e-3f,
+                   "プレビューを再生できる（再現 → 元のステムに入れ替えても、位置は進み続ける: " + number (positionB, 2) + " → " + number (positionA, 2) + " 秒）");
+            processor.setPreviewPlaying (false);
+            processor.setPreviewSource (drum::PreviewSource::kit);
+            processor.seekPreview (0.0);
+            pumpFor (0.1);
             saveSnapshot (editor.get(), snapshots, "3_done.png");
 
             std::cout << "2. 途中で中止する" << std::endl;
             const auto job2 = work.getChildFile ("job2");
+            // 別のステム（中身は同じ。場所が違う）を解析する: 聞き比べ用のステムは、解析が終わるまで、前のまま
+            const auto otherStem = work.getChildFile ("other_stem" + stem.getFileExtension());
+            stem.copyFileTo (otherStem);
             error.clear();
-            const bool started2 = processor.startAnalysis (stem, model, job2, error);
+            const bool started2 = processor.startAnalysis (otherStem, model, job2, error);
             check (started2, "もう一度始められる " + text (error));
             const bool reached = pumpUntil ([&] { const auto s = processor.analysisStatus(); return ! s.running || s.stage == drum::AnalysisStage::separating; }, 120.0);
             check (reached && processor.analysisStatus().running, "パート分けの途中まで進む");
@@ -225,6 +261,9 @@ namespace
             check (stopped && cancelSeconds < 5.0, "中止すると、すぐ止まる（" + number (cancelSeconds, 2) + " 秒）");
             check (processor.analysisMessage().startsWith (drum::utf8 ("解析を中止した")), "知らせ: " + text (processor.analysisMessage()));
             check (processor.currentKit() == analysedKit && ! job2.getChildFile ("kit.json").exists(), "キットは前のまま。結果のフォルダはできない");
+            pumpFor (0.2);
+            check (processor.stemFile() == stem && processor.stemAudio() == analysedStem && processor.transcription().size() == numHits,
+                   "打点と元のステムも、前のまま（先に読んでおいた、次のステムは使わない）");
             saveSnapshot (editor.get(), snapshots, "4_cancelled.png");
 
             std::cout << "4. 失敗の知らせ" << std::endl;
@@ -235,6 +274,10 @@ namespace
             const bool failed = pumpUntil ([&] { return ! processor.analysisStatus().running; }, 60.0);
             check (failed && processor.analysisMessage().startsWith (drum::utf8 ("解析に失敗")) && processor.currentKit() == analysedKit,
                    "知らせ: " + text (processor.analysisMessage()));
+            pumpFor (0.2);
+            check (processor.stemFile() == stem && processor.stemAudio() == analysedStem && processor.stemMessage().isEmpty()
+                       && processor.transcription().size() == numHits,
+                   "失敗した後も、打点と元のステムは前のまま");
             saveSnapshot (editor.get(), snapshots, "5_failed.png");
         }
 

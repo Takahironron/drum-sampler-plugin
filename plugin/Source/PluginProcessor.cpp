@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "Analysis/MidiFile.h"
 #include "Text.h"
 
 #include <cmath>
@@ -22,19 +23,23 @@ DrumSamplerAudioProcessor::DrumSamplerAudioProcessor()
         stripParams[(size_t) s] = drum::mix::attach (state, s);
     useBuiltInKit();
     analysisJob.onFinished = [this] (const drum::StemAnalysisResult& result) { analysisFinished (result); };
-    startTimer (500); // 使い終わったキットの解放（timerCallback）
+    stemLoader.onLoaded = [this] (std::shared_ptr<const drum::StemAudio> audio, const juce::String& error) { stemLoaded (std::move (audio), error); };
+    startTimer (500); // 使い終わったキット、ステム、打点の一覧の解放（timerCallback）
 }
 
 DrumSamplerAudioProcessor::~DrumSamplerAudioProcessor()
 {
     stopTimer();
-    // analysisJob が、裏のスレッドが止まるのを待ってから壊れる
+    cancelPendingUpdate();
+    // analysisJob と stemLoader が、裏のスレッドが止まるのを待ってから壊れる
 }
 
 void DrumSamplerAudioProcessor::timerCallback()
 {
-    // 差し替える前のキットは、鳴っていた音が消えるまでエンジンが生かしている。消えた後の解放は、ここで（メッセージスレッド）
+    // 差し替える前のキットは、鳴っていた音が消えるまでエンジンが生かしている。消えた後の解放は、ここで（メッセージスレッド）。
+    // プレビューのステムと打点の一覧も同じ
     engine.releaseUnusedKits();
+    preview.releaseUnused();
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout DrumSamplerAudioProcessor::createLayout()
@@ -62,10 +67,24 @@ void DrumSamplerAudioProcessor::installBuiltInKit()
 
 void DrumSamplerAudioProcessor::useBuiltInKit()
 {
-    // 利用者が仮の音を選んだ（か、仮の音で保存した状態を読んだ）: キットの場所を空にする
+    // 利用者が仮の音を選んだ: キットの場所を空にする。打点と元のステムも、無しにする（前のキットのものなので）
     installBuiltInKit();
     missingKit = {};
-    state.state.setProperty ("kitPath", "", nullptr);
+    {
+        const juce::ScopedLock lock (stateLock);
+        kitPathForState = {};
+    }
+    rewindPreview();
+    transcript.reset ({});
+    hitsChanged (false);
+    setStemFile (juce::File());
+}
+
+void DrumSamplerAudioProcessor::rewindPreview()
+{
+    // キットと打点が入れ替わるとき: プレビューは止めて、頭に戻す（前の曲の位置のまま、次の曲を鳴らさない）
+    preview.setPlaying (false);
+    preview.seek (0.0);
 }
 
 void DrumSamplerAudioProcessor::updateLatency()
@@ -74,9 +93,11 @@ void DrumSamplerAudioProcessor::updateLatency()
     // 立ち上がりが MIDI の打点（と、並べて置いた元のステム）に重なる
     const auto model = kitForDisplay;
     setLatencySamples (model != nullptr ? (int) std::lround (model->leadSeconds() * currentSampleRate) : 0);
+    // プレビューのステムも、同じ長さだけ遅らせる（立ち上がりを、キットの音にそろえる）
+    preview.setLeadSeconds (model != nullptr ? model->leadSeconds() : 0.0);
 }
 
-bool DrumSamplerAudioProcessor::loadKit (const juce::File& kitJson, juce::String& error)
+bool DrumSamplerAudioProcessor::loadKitModel (const juce::File& kitJson, juce::String& error)
 {
     auto model = std::make_shared<kit::KitModel>();
     if (! model->loadFromJson (kitJson, error))
@@ -85,9 +106,46 @@ bool DrumSamplerAudioProcessor::loadKit (const juce::File& kitJson, juce::String
     kitFile = kitJson;
     missingKit = {};
     engine.setKit (model);
-    state.state.setProperty ("kitPath", kitJson.getFullPathName(), nullptr);
+    {
+        const juce::ScopedLock lock (stateLock);
+        kitPathForState = kitJson.getFullPathName();
+    }
     updateLatency();
     ++revisionCounter;
+    return true;
+}
+
+drum::HitList DrumSamplerAudioProcessor::readKitHits() const
+{
+    // キットのフォルダの hits.mid（解析が書いた打点）。無ければ（読めなければ）空
+    drum::HitList list;
+    if (kitFile != juce::File())
+    {
+        const auto file = kitFile.getSiblingFile ("hits.mid");
+        juce::String error;
+        if (file.existsAsFile())
+            drum::readHitsMidi (file, list, error);
+    }
+    return list;
+}
+
+bool DrumSamplerAudioProcessor::loadKit (const juce::File& kitJson, juce::String& error)
+{
+    if (! loadKitModel (kitJson, error))
+        return false;
+    // キットのフォルダにあるもの: 打点（hits.mid）と、元のステムの場所（source.json。プラグインの解析が書く）
+    rewindPreview();
+    transcript.reset (readKitHits());
+    hitsChanged (false);
+    juce::File stem;
+    const auto source = kitJson.getSiblingFile ("source.json");
+    if (source.existsAsFile())
+    {
+        const auto path = juce::JSON::parse (source).getProperty ("stem", juce::var()).toString();
+        if (path.isNotEmpty() && juce::File::isAbsolutePath (path))
+            stem = juce::File (path);
+    }
+    setStemFile (stem);
     return true;
 }
 
@@ -219,6 +277,10 @@ bool DrumSamplerAudioProcessor::startAnalysis (const juce::File& stem, const juc
         error = utf8 ("解析のスレッドを始められない");
         return false;
     }
+    // 聞き比べ用に、同じステムを先に読んでおく（解析が終わったら、できたキットと一緒に切り替える。それまでは、前のステムのまま）
+    preloadedStem = nullptr;
+    if (! (stemForDisplay != nullptr && stemForDisplay->file == stem))
+        stemLoader.load (stem);
     lastAnalysisMessage = {};
     ++revisionCounter;
     return true;
@@ -227,9 +289,15 @@ bool DrumSamplerAudioProcessor::startAnalysis (const juce::File& stem, const juc
 void DrumSamplerAudioProcessor::analysisFinished (const drum::StemAnalysisResult& result)
 {
     // メッセージスレッド（AnalysisJob が、裏のスレッドが終わってから呼ぶ）
-    const auto stemName = analysisJob.request().stem.getFileName();
+    const auto stem = analysisJob.request().stem;
+    const auto stemName = stem.getFileName();
     if (result.ok)
     {
+        // 元のステムの場所を、キットのフォルダに書いておく（別のプロジェクトでこのキットを読んだときも、聞き比べられる）。
+        // loadKit が、これを読んで、ステムも切り替える
+        auto* source = new juce::DynamicObject();
+        source->setProperty ("stem", stem.getFullPathName());
+        result.kitFile.getSiblingFile ("source.json").replaceWithText (juce::JSON::toString (juce::var (source)));
         juce::String error;
         if (loadKit (result.kitFile, error))
         {
@@ -244,6 +312,7 @@ void DrumSamplerAudioProcessor::analysisFinished (const drum::StemAnalysisResult
                                   + juce::String (result.extractionSeconds, 1) + utf8 ("）\n打の数: ") + hits;
             if (result.numDropped > 0)
                 lastAnalysisMessage += utf8 ("（音が無くて除いた打 ") + juce::String (result.numDropped) + utf8 ("）");
+            setStemFile (stem); // source.json を書けなかったとき（書けない場所）も、このプロジェクトでは聞き比べられるように
             // キットの場所は、プラグインの状態（プロジェクトに保存される）の一部
             updateHostDisplay (juce::AudioProcessor::ChangeDetails().withNonParameterStateChanged (true));
         }
@@ -260,13 +329,197 @@ void DrumSamplerAudioProcessor::analysisFinished (const drum::StemAnalysisResult
     {
         lastAnalysisMessage = utf8 ("解析に失敗: ") + result.error;
     }
+    // 先に読んでおいたステムは、ここまでで使った（成功）か、使わない（失敗、中止）。持ち続けない（10 分のステムは 200 MB ある）
+    preloadedStem = nullptr;
+    // 解析が成功しなかったとき: いまのステムの読み込みを（次のステムを読むために）止めていたら、読み直す
+    if (stemForDisplay == nullptr && stemPath != juce::File() && ! stemLoading() && stemError.isEmpty())
+        setStemFile (stemPath);
     ++revisionCounter;
+}
+
+// ---- 元のステムとプレビュー ----
+
+bool DrumSamplerAudioProcessor::stemLoading() const noexcept
+{
+    return stemLoader.isLoading() && stemLoader.file() == stemPath;
+}
+
+void DrumSamplerAudioProcessor::setStemFile (const juce::File& file)
+{
+    stemPath = file;
+    {
+        const juce::ScopedLock lock (stateLock);
+        stemPathForState = file.getFullPathName();
+    }
+    stemError = {};
+    ++revisionCounter;
+    if (stemForDisplay != nullptr && stemForDisplay->file == file)
+        return; // もう載っている
+    stemForDisplay = nullptr;
+    preview.setStem (nullptr);
+    if (file == juce::File())
+        return;
+    if (preloadedStem != nullptr && preloadedStem->file == file)
+    {
+        // 先に読んであった（解析の間に）
+        stemForDisplay = std::move (preloadedStem);
+        preloadedStem = nullptr;
+        preview.setStem (stemForDisplay);
+        return;
+    }
+    if (stemLoader.isLoading() && stemLoader.file() == file)
+        return; // 読んでいる途中（終わったら、stemLoaded が載せる）
+    if (! file.existsAsFile())
+    {
+        stemError = utf8 ("元のステムが見つからない: ") + file.getFullPathName();
+        return;
+    }
+    stemLoader.load (file);
+}
+
+void DrumSamplerAudioProcessor::stemLoaded (std::shared_ptr<const drum::StemAudio> audio, const juce::String& error)
+{
+    // メッセージスレッド（StemLoader が、裏のスレッドが終わってから呼ぶ）
+    if (stemLoader.file() == stemPath)
+    {
+        stemForDisplay = std::move (audio);
+        preview.setStem (stemForDisplay);
+        stemError = stemForDisplay == nullptr ? error : juce::String();
+    }
+    else if (analysisJob.isRunning() && stemLoader.file() == analysisJob.request().stem)
+    {
+        // 解析の途中に先に読んだ、次のステム（解析が終わるまで持っておく）
+        preloadedStem = std::move (audio);
+    }
+    // どちらでもなければ、もう要らない（読んでいる間に、選び直された）
+    ++revisionCounter;
+}
+
+void DrumSamplerAudioProcessor::setPreviewPlaying (bool shouldPlay)
+{
+    if (shouldPlay && previewLength() > 0.0 && preview.position() >= previewLength())
+        preview.seek (0.0); // 終わりにいたら、頭から
+    preview.setPlaying (shouldPlay);
+}
+
+double DrumSamplerAudioProcessor::previewLength() const
+{
+    if (stemForDisplay != nullptr)
+        return stemForDisplay->lengthSeconds() + (kitForDisplay != nullptr ? kitForDisplay->leadSeconds() : 0.0);
+    const auto list = transcript.hits();
+    return list->empty() ? 0.0 : list->back().time + drum::Preview::tailSeconds;
+}
+
+// ---- 打点 ----
+
+void DrumSamplerAudioProcessor::hitsChanged (bool byUser)
+{
+    const auto list = transcript.hits();
+    preview.setHits (list);
+    {
+        const juce::ScopedLock lock (stateLock);
+        hitsForState = list;
+    }
+    ++revisionCounter;
+    if (! byUser)
+        return;
+    // 打点は、プラグインの状態（プロジェクトに保存される）の一部。ドラッグの間は、終わったときに 1 回だけ知らせる
+    if (hitGestureOpen)
+        hitGestureChanged = true;
+    else
+        updateHostDisplay (juce::AudioProcessor::ChangeDetails().withNonParameterStateChanged (true));
+}
+
+void DrumSamplerAudioProcessor::editHits (const std::function<void (drum::Transcription&)>& edit)
+{
+    const int before = transcript.revision();
+    edit (transcript);
+    if (transcript.revision() != before)
+        hitsChanged (true);
+}
+
+void DrumSamplerAudioProcessor::beginHitGesture()
+{
+    endHitGesture();
+    hitGesture = std::make_unique<drum::Transcription::Gesture> (transcript);
+    hitGestureOpen = true;
+    hitGestureChanged = false;
+}
+
+void DrumSamplerAudioProcessor::endHitGesture()
+{
+    hitGesture = nullptr;
+    if (hitGestureOpen && hitGestureChanged)
+        updateHostDisplay (juce::AudioProcessor::ChangeDetails().withNonParameterStateChanged (true));
+    hitGestureOpen = false;
+    hitGestureChanged = false;
+}
+
+void DrumSamplerAudioProcessor::audition (int midiNote, int velocity) noexcept
+{
+    // メッセージスレッドから。音を鳴らすスレッドが、次のブロックの頭で取り出す。いっぱいなら捨てる
+    const auto scope = auditionFifo.write (1);
+    if (scope.blockSize1 > 0)
+        auditions[(size_t) scope.startIndex1] = { juce::Time::getMillisecondCounter(), (juce::uint8) juce::jlimit (0, 127, midiNote),
+                                                  (juce::uint8) juce::jlimit (1, 127, velocity) };
+}
+
+// ---- MIDI の書き出し ----
+
+double DrumSamplerAudioProcessor::exportTempo() const noexcept
+{
+    const double bpm = hostBpm.load();
+    return bpm >= 20.0 && bpm <= 999.0 ? bpm : 120.0;
+}
+
+bool DrumSamplerAudioProcessor::exportMidi (const juce::File& file, juce::String& error)
+{
+    const auto list = transcript.hits();
+    if (list->empty())
+    {
+        error = utf8 ("書き出す打が無い（ステムを解析するか、打を足してから）");
+        return false;
+    }
+    file.getParentDirectory().createDirectory();
+    if (! drum::analysis::saveHitsMidi (*list, drum::toStdPath (file), exportTempo(), 0.0))
+    {
+        error = utf8 ("MIDI ファイルを書けない: ") + file.getFullPathName();
+        return false;
+    }
+    return true;
+}
+
+juce::File DrumSamplerAudioProcessor::exportMidiForDrag (juce::String& error)
+{
+    // ファイルの名前に、テンポを入れる（DAW に置いたとき、どのテンポで書いたかが分かる）
+    const double bpm = exportTempo();
+    const auto tempoText = juce::approximatelyEqual (bpm, std::round (bpm)) ? juce::String (juce::roundToInt (bpm)) : juce::String (bpm, 2);
+    juce::String baseName ("drums");
+    if (kitFile != juce::File())
+    {
+        // キットのフォルダに書く（どのキットの打点かが分かる）
+        const auto folder = kitFile.getParentDirectory();
+        baseName = folder.getFileName();
+        const auto file = folder.getChildFile (juce::File::createLegalFileName (baseName + "_" + tempoText + "bpm.mid"));
+        if (exportMidi (file, error))
+            return file;
+        if (transcript.size() == 0)
+            return {}; // 書き出す打が無い
+    }
+    // 仮の音のキットのときと、キットのフォルダに書けないとき（読み取り専用の場所）は、一時フォルダに書く
+    // （Linux の一時フォルダは利用者で共用なので、フォルダの名前に、利用者の名前を入れる）
+    const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                            .getChildFile (juce::File::createLegalFileName ("DrumSamplerPlugin_" + juce::SystemStats::getLogonName()));
+    const auto file = folder.getChildFile (juce::File::createLegalFileName (baseName + "_" + tempoText + "bpm.mid"));
+    error = {};
+    return exportMidi (file, error) ? file : juce::File();
 }
 
 void DrumSamplerAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate;
     engine.prepare (sampleRate);
+    preview.prepare (sampleRate);
     pushMixSettings (nullptr);
     mixer.prepare (sampleRate, samplesPerBlock); // いまの設定と行き先から始める（動かしていく途中の値にしない）
     masterGain.reset (sampleRate, 0.02);
@@ -342,24 +595,72 @@ void DrumSamplerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     engine.beginBlock();
     pushMixSettings (&buffer);
     mixer.applySettings();
+    const int total = buffer.getNumSamples();
+
+    // ホストのテンポ（MIDI の書き出しに使う）
+    if (auto* head = getPlayHead())
+        if (const auto info = head->getPosition())
+            if (const auto bpm = info->getBpm())
+                hostBpm.store (*bpm, std::memory_order_relaxed);
+
+    // 画面からの試し打ち（ブロックの頭で鳴らす。音を鳴らす処理が止まっていた間にたまった、古いものは捨てる）
+    if (const int ready = auditionFifo.getNumReady(); ready > 0)
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        const auto scope = auditionFifo.read (ready);
+        scope.forEach ([this, now] (int index)
+        {
+            const auto& a = auditions[(size_t) index];
+            if (now - a.milliseconds < 500u)
+                engine.noteOn (a.note, a.velocity);
+        });
+    }
+
+    // プレビュー: このブロックで鳴らす打（打点の一覧から）。再生の位置を飛ばしたとき（と、元のステムを聞いている途中で止めたとき）は、
+    // 鳴っている音を止める
+    preview.beginBlock (total);
+    if (preview.shouldChokeKit())
+        engine.chokeAll();
+    const int numPreviewHits = preview.numBlockHits();
+    int nextPreviewHit = 0;
 
     int pos = 0;
-    const int total = buffer.getNumSamples();
+    const auto renderUpTo = [this, &pos] (int at)
+    {
+        if (at > pos)
+        {
+            mixer.render (engine, pos, at - pos);
+            pos = at;
+        }
+    };
+    // その位置までの、プレビューの打を鳴らす
+    const auto playPreviewHitsUpTo = [this, &nextPreviewHit, numPreviewHits, &renderUpTo] (int at)
+    {
+        while (nextPreviewHit < numPreviewHits)
+        {
+            const auto hit = preview.blockHit (nextPreviewHit);
+            if (hit.sample > at)
+                break;
+            renderUpTo (hit.sample);
+            engine.noteOn (hit.note, hit.velocity);
+            ++nextPreviewHit;
+        }
+    };
     for (const auto meta : midi)
     {
         // ノートオン（強さ 1 以上）だけを拾う。juce::MidiMessage には直さない（長いメッセージ（SysEx）は、作るときにメモリを確保する）
         if (meta.numBytes != 3 || (meta.data[0] & 0xf0) != 0x90 || meta.data[2] == 0)
             continue;
         const int at = juce::jlimit (0, total, meta.samplePosition);
-        if (at > pos)
-        {
-            mixer.render (engine, pos, at - pos);
-            pos = at;
-        }
+        playPreviewHitsUpTo (at);
+        renderUpTo (at);
         engine.noteOn (meta.data[1], meta.data[2]);
     }
-    if (total > pos)
-        mixer.render (engine, pos, total - pos);
+    playPreviewHitsUpTo (total);
+    renderUpTo (total);
+
+    // プレビューで元のステム（A）を聞いている間は、キットの音を出さない（どの出力にも。入れ替えは 10 ms）
+    preview.applyKitGain (buffer, total);
 
     // 全体の音量は、メインの出力にだけ掛ける（個別の出力は、DAW の側で混ぜる）。動かしたときは 20 ms かけて変える
     masterGain.setTargetValue (masterGainNow());
@@ -379,6 +680,11 @@ void DrumSamplerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
         for (int ch = 0; ch < mainChannels; ++ch)
             buffer.applyGain (ch, 0, total, g);
     }
+
+    // プレビューの元のステムは、メインの出力に、そのまま足す（ミキサーも、全体の音量も通さない）
+    if (mainChannels > 0)
+        preview.addStem (buffer.getWritePointer (0), mainChannels > 1 ? buffer.getWritePointer (1) : nullptr, total);
+    preview.endBlock();
 }
 
 juce::AudioProcessorEditor* DrumSamplerAudioProcessor::createEditor()
@@ -388,33 +694,122 @@ juce::AudioProcessorEditor* DrumSamplerAudioProcessor::createEditor()
 
 void DrumSamplerAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
-    if (auto xml = state.copyState().createXml())
+    // ホストによっては、メッセージスレッド以外から呼ばれる。パラメータは、状態の木の写し（APVTS が鍵を掛けて作る）。
+    // キットの場所、元のステムの場所、打点は、鍵で守った写しから読んで、ここで足す（状態の木には置かない: メッセージスレッドが
+    // 木に書くのと、別のスレッドが木を写すのが、重ならないように）
+    auto copy = state.copyState();
+    std::shared_ptr<const drum::HitList> list;
+    juce::String kitPath, stemPathText;
+    {
+        const juce::ScopedLock lock (stateLock);
+        list = hitsForState;
+        kitPath = kitPathForState;
+        stemPathText = stemPathForState;
+    }
+    copy.setProperty ("kitPath", kitPath, nullptr);
+    copy.setProperty ("stemPath", stemPathText, nullptr);
+    if (list != nullptr && ! list->empty())
+        copy.setProperty ("hits", drum::encodeHits (*list), nullptr);
+    else
+        copy.removeProperty ("hits", nullptr);
+    if (auto xml = copy.createXml())
         copyXmlToBinary (*xml, destData);
 }
 
 void DrumSamplerAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    if (auto xml = getXmlFromBinary (data, sizeInBytes))
+    auto xml = getXmlFromBinary (data, sizeInBytes);
+    if (xml == nullptr || ! xml->hasTagName ("STATE"))
+        return;
+    auto tree = juce::ValueTree::fromXml (*xml);
+    auto restored = std::make_unique<RestoredState>();
+    restored->kitPath = tree.getProperty ("kitPath").toString();
+    restored->stemPath = tree.getProperty ("stemPath").toString();
+    restored->hasHits = tree.hasProperty ("hits") && drum::decodeHits (tree.getProperty ("hits").toString(), restored->hits);
+    // キットの場所、元のステムの場所、打点は、状態の木には置かない（保存のときに足す。getStateInformation）
+    tree.removeProperty ("kitPath", nullptr);
+    tree.removeProperty ("stemPath", nullptr);
+    tree.removeProperty ("hits", nullptr);
+    state.replaceState (tree);
+
+    // パラメータは、ここまでで戻った。キット・打点・ステムは、メッセージスレッドで読み込む（ホストによっては、この関数を
+    // 別のスレッドから呼ぶ。画面と同じスレッドでだけ触るものを、ここでは触らない）
+    const bool onMessageThread = juce::MessageManager::existsAndIsCurrentThread();
     {
-        if (xml->hasTagName (state.state.getType()))
-        {
-            state.replaceState (juce::ValueTree::fromXml (*xml));
-            const auto path = state.state.getProperty ("kitPath").toString();
-            juce::String error;
-            if (path.isEmpty())
-            {
-                useBuiltInKit(); // 仮の音で保存した状態
-            }
-            else if (! (juce::File::isAbsolutePath (path) && juce::File (path).existsAsFile() && loadKit (juce::File (path), error)))
-            {
-                // キットが見つからない（フォルダを動かした、別の PC で開いた、外付けのディスクをつないでいない）。仮の音で鳴らすが、
-                // 覚えていた場所（状態の kitPath）は残す（このまま保存し直しても、キットの場所を失わない。フォルダが戻れば、
-                // 次に開いたときに読める）
-                installBuiltInKit();
-                missingKit = path;
-            }
-        }
+        // すぐ後に保存し直されても、渡された状態が出ていくように、保存用の写しを先に置き換える。キットが見つからなかったときも、
+        // 覚えていた場所は、この写しに残る
+        const juce::ScopedLock lock (stateLock);
+        kitPathForState = restored->kitPath;
+        stemPathForState = restored->stemPath;
+        hitsForState = restored->hasHits ? std::make_shared<const drum::HitList> (restored->hits) : nullptr;
+        if (onMessageThread)
+            pendingRestore = nullptr;
+        else
+            pendingRestore = std::move (restored);
     }
+    if (onMessageThread)
+    {
+        cancelPendingUpdate();
+        applyRestoredState (*restored);
+    }
+    else
+    {
+        triggerAsyncUpdate();
+    }
+}
+
+void DrumSamplerAudioProcessor::handleAsyncUpdate()
+{
+    std::unique_ptr<RestoredState> restored;
+    {
+        const juce::ScopedLock lock (stateLock);
+        restored = std::move (pendingRestore);
+    }
+    if (restored != nullptr)
+        applyRestoredState (*restored);
+}
+
+void DrumSamplerAudioProcessor::applyRestoredState (const RestoredState& restored)
+{
+    // メッセージスレッド
+    const auto& path = restored.kitPath;
+    juce::String error;
+    if (path.isEmpty())
+    {
+        // 仮の音で保存した状態
+        installBuiltInKit();
+        missingKit = {};
+    }
+    else if (! (juce::File::isAbsolutePath (path) && juce::File (path).existsAsFile() && loadKitModel (juce::File (path), error)))
+    {
+        // キットが見つからない（フォルダを動かした、別の PC で開いた、外付けのディスクをつないでいない）。仮の音で鳴らすが、
+        // 覚えていた場所（保存用の写しの kitPathForState）は残す（このまま保存し直しても、キットの場所を失わない。フォルダが戻れば、
+        // 次に開いたときに読める）
+        installBuiltInKit();
+        missingKit = path;
+    }
+
+    // 打点: 状態にあれば、それ（直したもの）。「解析の結果に戻す」の行き先は、キットのフォルダの hits.mid（無ければ、状態の打点）。
+    // 状態に無ければ（段階 3 までの版で保存したプロジェクト）、hits.mid
+    rewindPreview();
+    auto fromKit = readKitHits();
+    if (restored.hasHits)
+        transcript.restore (restored.hits, fromKit.empty() ? restored.hits : std::move (fromKit));
+    else
+        transcript.reset (std::move (fromKit));
+    hitsChanged (false);
+
+    // 元のステム: 状態の場所。無ければ（段階 3 までの版）、キットのフォルダの source.json
+    juce::File stem;
+    if (restored.stemPath.isNotEmpty() && juce::File::isAbsolutePath (restored.stemPath))
+        stem = juce::File (restored.stemPath);
+    else if (kitFile != juce::File() && kitFile.getSiblingFile ("source.json").existsAsFile())
+    {
+        const auto sourcePath = juce::JSON::parse (kitFile.getSiblingFile ("source.json")).getProperty ("stem", juce::var()).toString();
+        if (sourcePath.isNotEmpty() && juce::File::isAbsolutePath (sourcePath))
+            stem = juce::File (sourcePath);
+    }
+    setStemFile (stem);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()

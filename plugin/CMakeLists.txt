@@ -105,6 +105,7 @@ set(DRUM_PLUGIN_SOURCES
     Source/AnalysisJob.h
     Source/BuiltInSounds.cpp
     Source/BuiltInSounds.h
+    Source/Handoff.h
     Source/KitModel.cpp
     Source/KitModel.h
     Source/MixFile.cpp
@@ -115,11 +116,17 @@ set(DRUM_PLUGIN_SOURCES
     Source/Mixer.h
     Source/MixerPanel.cpp
     Source/MixerPanel.h
+    Source/Preview.cpp
+    Source/Preview.h
     Source/SampleEngine.cpp
     Source/SampleEngine.h
     Source/StemAnalysis.cpp
     Source/StemAnalysis.h
+    Source/StemAudio.cpp
+    Source/StemAudio.h
     Source/Text.h
+    Source/Transcription.cpp
+    Source/Transcription.h
 )
 target_sources(DrumSamplerPlugin PRIVATE ${DRUM_PLUGIN_SOURCES})
 drum_use_utf8(DrumSamplerPlugin)
@@ -196,3 +203,14 @@ target_compile_definitions(PluginMixTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CUR
 target_link_libraries(PluginMixTest PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 drum_use_utf8(PluginMixTest)
 drum_copy_onnxruntime(PluginMixTest)
+
+# プラグインのプロセッサーを画面なしで動かして、段階 4 の土台を通す確認用のコンソールプログラム:
+# プレビュー（元のステム／再現の A/B、位置、終わり）、打点の読み込み・手直し・履歴、状態の保存、MIDI の書き出し、試し打ち、
+# processBlock の中のメモリ確保。
+#   cmake --build build --target PluginPreviewTest
+juce_add_console_app(PluginPreviewTest PRODUCT_NAME "PluginPreviewTest")
+target_sources(PluginPreviewTest PRIVATE Tools/PluginPreviewTest.cpp ${DRUM_PLUGIN_SOURCES})
+target_compile_definitions(PluginPreviewTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="DrumSamplerPlugin")
+target_link_libraries(PluginPreviewTest PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+drum_use_utf8(PluginPreviewTest)
+drum_copy_onnxruntime(PluginPreviewTest)

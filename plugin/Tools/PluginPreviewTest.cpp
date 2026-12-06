@@ -1,0 +1,1313 @@
+// プラグインのプロセッサーを画面なしで動かして、段階 4 の土台（プレビューの「元のステム／再現」、打点の手直し、MIDI の書き出し）を
+// 確かめる確認用のプログラム（DAW の代わり）。
+//
+// 使い方:
+//   PluginPreviewTest <作業フォルダ>
+//
+// 確かめること（1 つでも外れたら終了コード 1）:
+//   1. 打点の MIDI ファイル: 解析が書く形（120 BPM、1 拍 960）を読むと、同じ打点が戻る。書き直すと、同じバイト列
+//   2. 打点を、プロジェクトの状態に入れる文字列にして、読み直すと、同じ値
+//   3. 手直しと履歴: 足す、消す、動かす、強さ、元に戻す、やり直す、ドラッグを 1 つにまとめる、解析の結果に戻す
+//   4. 再現（B）: プレビューで鳴らした音が、同じ打点を MIDI で送ったときの音と同じ（差 0）。ブロックの大きさを変えても同じ
+//   5. 元のステム（A）: ステムのサンプルを、そのまま出す（キットの立ち上がりと同じだけ遅らせる。差 0）。キットの音は、どの出力にも出ない。
+//      全体の音量は掛からない。モノラルの出力には、左右の平均。サンプリング周波数の違うステムは、補間して出す
+//   6. 再生の途中で A と B を入れ替える: 10 ms で入れ替わり、入れ替えた後は、もう片方が同じ位置で鳴っている
+//   7. 位置を飛ばす、終わりまで来たら止まって頭に戻る、止めたときの消え方
+//   8. 再生の途中の手直しが、次のブロックから効く
+//   9. 状態の保存と復元: 打点（直したもの）、元のステムの場所。段階 3 までの形の状態、メッセージスレッド以外からの復元
+//  10. キットを読んだときの打点とステム、仮の音に戻したとき、ステムが見つからない・長すぎるとき、読み込みの途中で閉じる
+//  11. MIDI の書き出し: ホストのテンポで、打点の時刻を拍に直す。ホストがテンポを知らせなければ 120
+//  12. 画面からの試し打ち
+//  13. 音を鳴らす処理を別のスレッドで回したまま、打点の手直し・A/B・位置・ステムとキットの差し替え・状態の保存と復元を重ねる
+//  14. 音を鳴らす処理（processBlock）の中で、メモリを確保も解放もしない（glibc の Linux だけ）
+//
+// メモリ検査（cmake -DDRUM_SANITIZE=ON）とスレッドの検査（-DDRUM_SANITIZE=thread）を付けたビルドでも通す（CI の Linux）。
+#include <juce_audio_utils/juce_audio_utils.h>
+
+#include "../Source/Analysis/MidiFile.h"
+#include "../Source/PluginProcessor.h"
+#include "../Source/Preview.h"
+#include "../Source/StemAnalysis.h"
+#include "../Source/StemAudio.h"
+#include "../Source/Text.h"
+#include "../Source/Transcription.h"
+#include "AllocationWatch.h"
+#include "Console.h"
+
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+    constexpr double sampleRate = 44100.0;
+    constexpr int numStrips = kit::numStrips;
+    constexpr int noteFor[numStrips] = { 36, 38, 42, 45, 49 }; // kick、snare、hihat、tom、cymbal
+    constexpr int leadSamples = 88;                             // キットの lead_sec（0.002 秒）を 44.1 kHz で
+    constexpr int fadeSamples = 441;                            // Preview::fadeSeconds（0.010 秒）を 44.1 kHz で
+
+    int failures = 0;
+
+    void check (bool ok, const std::string& what)
+    {
+        std::cout << (ok ? "  ○ " : "  × ") << what << std::endl;
+        if (! ok)
+            ++failures;
+    }
+
+    std::string text (const juce::String& s) { return s.toStdString(); }
+    std::string sci (double value) { return juce::String (value, 2, true).toStdString(); }
+    std::string fixed (double value, int decimals) { return juce::String (value, decimals).toStdString(); }
+
+    using Signal = std::vector<float>;
+    using Hook = std::function<void (int blockStart)>;
+    using Processor = DrumSamplerAudioProcessor;
+    using drum::Hit;
+    using drum::HitList;
+    using drum::PreviewSource;
+
+    const auto mono = juce::AudioChannelSet::mono();
+    const auto stereo = juce::AudioChannelSet::stereo();
+    const auto disabled = juce::AudioChannelSet::disabled();
+    const std::array<juce::AudioChannelSet, numStrips> noAux { disabled, disabled, disabled, disabled, disabled };
+    const std::array<juce::AudioChannelSet, numStrips> allAux { stereo, stereo, stereo, stereo, stereo };
+
+    // ---- 確認用のキット、打点、ステム ----
+
+    struct Tone
+    {
+        const char* cls;
+        double hz, seconds, decaySeconds;
+    };
+    constexpr Tone tones[numStrips] = { { "kick", 60.0, 0.5, 0.12 }, { "snare", 330.0, 0.4, 0.08 }, { "hihat", 6000.0, 0.2, 0.03 },
+                                        { "tom", 110.0, 0.5, 0.15 }, { "cymbal", 1000.0, 1.2, 2.0 } };
+
+    bool writeWav (const juce::File& file, const juce::AudioBuffer<float>& buffer, double rate, int bits)
+    {
+        juce::WavAudioFormat wav;
+        file.deleteFile();
+        std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream> (file);
+        auto writer = wav.createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (rate)
+                                                       .withNumChannels (buffer.getNumChannels()).withBitsPerSample (bits)
+                                                       .withSampleFormat (bits == 32 ? juce::AudioFormatWriterOptions::SampleFormat::floatingPoint
+                                                                                     : juce::AudioFormatWriterOptions::SampleFormat::integral));
+        return writer != nullptr && writer->writeFromAudioSampleBuffer (buffer, 0, buffer.getNumSamples());
+    }
+
+    /** 種類ごとに 1 音のキットを書いて、kit.json の場所を返す（PluginMixTest と同じキット）。 */
+    juce::File writeTestKit (const juce::File& folder)
+    {
+        folder.createDirectory();
+        auto* parts = new juce::DynamicObject();
+        for (const auto& tone : tones)
+        {
+            const int n = (int) (tone.seconds * sampleRate);
+            juce::AudioBuffer<float> buffer (1, n);
+            const int fade = (int) (0.005 * sampleRate);
+            for (int i = 0; i < n; ++i)
+            {
+                const double t = i / sampleRate;
+                const double end = juce::jmin (1.0, (double) (n - 1 - i) / fade);
+                buffer.setSample (0, i, (float) (0.5 * std::sin (juce::MathConstants<double>::twoPi * tone.hz * t) * std::exp (-t / tone.decaySeconds) * end));
+            }
+            const auto name = juce::String (tone.cls) + ".wav";
+            if (! writeWav (folder.getChildFile (name), buffer, sampleRate, 24))
+                return {};
+            auto* layer = new juce::DynamicObject();
+            layer->setProperty ("vel_lo", 1);
+            layer->setProperty ("vel_hi", 127);
+            layer->setProperty ("files", juce::Array<juce::var> { juce::var (name) });
+            parts->setProperty (tone.cls, juce::Array<juce::var> { juce::var (layer) });
+        }
+        auto* root = new juce::DynamicObject();
+        root->setProperty ("sr", (int) sampleRate);
+        root->setProperty ("parts", juce::var (parts));
+        root->setProperty ("lead_sec", 0.002);
+        const auto kitJson = folder.getChildFile ("kit.json");
+        return kitJson.replaceWithText (juce::JSON::toString (juce::var (root))) ? kitJson : juce::File();
+    }
+
+    /** 4 秒ぶんの打点（全部の種類。強さもいろいろ。同じ時刻の打もある）。 */
+    HitList makeHits()
+    {
+        HitList hits;
+        for (int k = 0; k < 32; ++k)
+            hits.push_back ({ 0.125 * k + 0.0031, drum::analysis::hihat, k % 2 == 0 ? 110 : 64 });
+        for (int k = 0; k < 8; ++k)
+            hits.push_back ({ 0.5 * k + 0.0017, drum::analysis::kick, 127 - 5 * k });
+        for (int k = 0; k < 4; ++k)
+            hits.push_back ({ 1.0 * k + 0.5008, drum::analysis::snare, 100 + 5 * k });
+        hits.push_back ({ 0.0031, drum::analysis::cymbal, 120 }); // ハイハットと同じ時刻
+        hits.push_back ({ 2.0, drum::analysis::cymbal, 90 });
+        hits.push_back ({ 3.6, drum::analysis::tom, 96 });
+        hits.push_back ({ 3.75, drum::analysis::tom, 80 });
+        hits.push_back ({ 1.2345, drum::analysis::snare, -1 }); // 強さの無い打（100 として鳴る）
+        drum::sortHits (hits);
+        return hits;
+    }
+
+    /** 確認用のステム: 左右で違う、でたらめな値に、ゆっくりした山を掛けたもの（位置がずれると、すぐ分かる）。 */
+    juce::AudioBuffer<float> makeStem (double seconds, double rate, int channels, juce::int64 seed)
+    {
+        const int n = (int) (seconds * rate);
+        juce::AudioBuffer<float> buffer (channels, n);
+        juce::Random random (seed);
+        for (int ch = 0; ch < channels; ++ch)
+            for (int i = 0; i < n; ++i)
+                buffer.setSample (ch, i, (random.nextFloat() - 0.5f) * (0.3f + 0.2f * (float) std::sin (i * 0.0003 + ch)));
+        return buffer;
+    }
+
+    // ---- DAW の代わり ----
+
+    struct Event
+    {
+        int sample = 0;
+        int note = 0;
+        int velocity = 127;
+    };
+
+    std::unique_ptr<Processor> makeProcessor (const juce::File& kitJson)
+    {
+        auto p = std::make_unique<Processor>();
+        juce::String error;
+        if (kitJson != juce::File() && ! p->loadKit (kitJson, error))
+            check (false, "確認用のキットを読める " + text (error));
+        return p;
+    }
+
+    bool prepare (Processor& p, const juce::AudioChannelSet& main, const std::array<juce::AudioChannelSet, numStrips>& aux,
+                  double rate = sampleRate, int blockSize = 256)
+    {
+        auto layout = p.getBusesLayout();
+        layout.outputBuses.getReference (0) = main;
+        for (int i = 0; i < numStrips; ++i)
+            layout.outputBuses.getReference (1 + i) = aux[(size_t) i];
+        if (! p.setBusesLayout (layout))
+            return false;
+        p.setRateAndBufferSizeDetails (rate, blockSize);
+        p.prepareToPlay (rate, blockSize);
+        return true;
+    }
+
+    /** processBlock を blockSize ずつ回して、全部の出力のチャンネルを返す。 */
+    juce::AudioBuffer<float> render (Processor& p, const std::vector<Event>& events, int numSamples, int blockSize = 256, const Hook& beforeBlock = {})
+    {
+        const int channels = p.getTotalNumOutputChannels();
+        juce::AudioBuffer<float> out (channels, numSamples);
+        out.clear();
+        juce::AudioBuffer<float> block (channels, blockSize);
+        juce::MidiBuffer midi;
+        for (int pos = 0; pos < numSamples; pos += blockSize)
+        {
+            const int n = juce::jmin (blockSize, numSamples - pos);
+            juce::AudioBuffer<float> view (block.getArrayOfWritePointers(), channels, n);
+            for (int ch = 0; ch < channels; ++ch) // ホストは、前の中身が残ったバッファを渡すことがある
+                juce::FloatVectorOperations::fill (view.getWritePointer (ch), 0.25f, n);
+            midi.clear();
+            for (const auto& e : events)
+                if (e.sample >= pos && e.sample < pos + n)
+                    midi.addEvent (juce::MidiMessage::noteOn (10, e.note, (juce::uint8) e.velocity), e.sample - pos);
+            if (beforeBlock)
+                beforeBlock (pos);
+            {
+                const AllocationWatch watch;
+                p.processBlock (view, midi);
+            }
+            for (int ch = 0; ch < channels; ++ch)
+                out.copyFrom (ch, pos, view, ch, 0, n);
+        }
+        return out;
+    }
+
+    Signal channel (const juce::AudioBuffer<float>& out, int ch)
+    {
+        const auto* data = out.getReadPointer (ch);
+        return Signal (data, data + out.getNumSamples());
+    }
+
+    Signal busChannel (const Processor& p, const juce::AudioBuffer<float>& out, int bus, int ch)
+    {
+        if (ch >= p.getChannelCountOfBus (false, bus))
+            return {};
+        return channel (out, p.getChannelIndexInProcessBlockBuffer (false, bus, ch));
+    }
+
+    double peak (const Signal& a, size_t from = 0)
+    {
+        double m = 0.0;
+        for (size_t i = from; i < a.size(); ++i)
+            m = std::max (m, (double) std::abs (a[i]));
+        return m;
+    }
+
+    constexpr size_t toTheEnd = (size_t) -1;
+
+    /** from から to の手前までの、差の最大。to を渡さなければ終わりまで（長さが違えば、大きな値）。to を渡したときは、
+        どちらも to より長ければよい（長さの違う音の、頭の部分を比べる）。 */
+    double maxDiff (const Signal& a, const Signal& b, size_t from = 0, size_t to = toTheEnd)
+    {
+        if (to == toTheEnd ? a.size() != b.size() : (a.size() < to || b.size() < to))
+            return 1.0e9;
+        double m = 0.0;
+        for (size_t i = from; i < std::min (a.size(), to); ++i)
+            m = std::max (m, (double) std::abs (a[i] - b[i]));
+        return m;
+    }
+
+    double maxDiff (const juce::AudioBuffer<float>& a, const juce::AudioBuffer<float>& b, size_t from = 0)
+    {
+        if (a.getNumChannels() != b.getNumChannels())
+            return 1.0e9;
+        double m = 0.0;
+        for (int ch = 0; ch < a.getNumChannels(); ++ch)
+            m = std::max (m, maxDiff (channel (a, ch), channel (b, ch), from));
+        return m;
+    }
+
+    /** 打点を、MIDI で送る形に直す（プレビューと同じ決め方: 時刻 × サンプリング周波数を、いちばん近い整数に）。from 秒より前の打は除き、
+        残りを shift サンプルだけずらす。 */
+    std::vector<Event> eventsFor (const HitList& hits, double rate = sampleRate, double fromSeconds = 0.0, juce::int64 shift = 0)
+    {
+        std::vector<Event> events;
+        const auto fromSample = (juce::int64) std::llround (fromSeconds * rate);
+        for (const auto& h : hits)
+        {
+            const auto at = (juce::int64) std::llround (h.time * rate);
+            if (at >= fromSample)
+                events.push_back ({ (int) (at - fromSample + shift), drum::analysis::midiNoteForClass (h.cls), drum::hitVelocity (h) });
+        }
+        return events;
+    }
+
+    bool sameHits (const HitList& a, const HitList& b, double timeTolerance = 0.0)
+    {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::abs (a[i].time - b[i].time) > timeTolerance || a[i].cls != b[i].cls || drum::hitVelocity (a[i]) != drum::hitVelocity (b[i]))
+                return false;
+        return true;
+    }
+
+    /** メッセージの仕組みを回しながら、条件が成り立つのを待つ。 */
+    bool pumpUntil (const std::function<bool()>& done, int timeoutMs = 10000)
+    {
+        const auto start = juce::Time::getMillisecondCounter();
+        while (! done())
+        {
+            if (juce::Time::getMillisecondCounter() - start > (juce::uint32) timeoutMs)
+                return false;
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (10);
+        }
+        return true;
+    }
+
+    std::vector<std::uint8_t> readBytes (const juce::File& file)
+    {
+        juce::MemoryBlock block;
+        file.loadFileAsData (block);
+        const auto* data = static_cast<const std::uint8_t*> (block.getData());
+        return std::vector<std::uint8_t> (data, data + block.getSize());
+    }
+
+    struct FixedTempo final : juce::AudioPlayHead
+    {
+        explicit FixedTempo (double b) : bpm (b) {}
+        juce::Optional<PositionInfo> getPosition() const override
+        {
+            PositionInfo info;
+            info.setBpm (bpm);
+            return info;
+        }
+        double bpm;
+    };
+
+    // ---- 検査 ----
+
+    int run (const juce::StringArray& args)
+    {
+        drum::tools::useUtf8Console();
+        if (args.size() != 1)
+        {
+            std::cerr << "使い方: PluginPreviewTest <作業フォルダ>" << std::endl;
+            return 2;
+        }
+        const juce::ScopedJuceInitialiser_GUI juceInitialiser;
+        const auto work = juce::File::getCurrentWorkingDirectory().getChildFile (args[0]);
+        work.deleteRecursively();
+        work.createDirectory();
+
+        // キット（打点つき）、打点の無いキット、ステム
+        const auto kitFolder = work.getChildFile (drum::utf8 ("キット"));
+        const auto kitJson = writeTestKit (kitFolder);
+        const auto bareKitJson = writeTestKit (work.getChildFile (drum::utf8 ("打点の無いキット")));
+        const HitList written = makeHits();
+        const bool wroteHits = drum::analysis::saveHitsMidi (written, drum::toStdPath (kitFolder.getChildFile ("hits.mid")), 120.0, 0.0);
+        const auto stemBuffer = makeStem (5.0, sampleRate, 2, 1234);
+        const auto stemFile = work.getChildFile (drum::utf8 ("ステム")).getChildFile ("drums.wav");
+        stemFile.getParentDirectory().createDirectory();
+        if (kitJson == juce::File() || bareKitJson == juce::File() || ! wroteHits || ! writeWav (stemFile, stemBuffer, sampleRate, 32))
+        {
+            std::cerr << "確認用のファイルを書けない: " << work.getFullPathName().toRawUTF8() << std::endl;
+            return 1;
+        }
+        const Signal stemLeft = channel (stemBuffer, 0), stemRight = channel (stemBuffer, 1);
+        const int total = (int) (5.2 * sampleRate);
+
+        // ステムの i 番目のサンプルが出る位置は i + leadSamples。出力の位置 → ステムの値（範囲の外は 0）
+        const auto stemAt = [] (const Signal& stem, juce::int64 outputIndex, juce::int64 stemOffset = 0)
+        {
+            const auto index = outputIndex - leadSamples + stemOffset;
+            return index >= 0 && index < (juce::int64) stem.size() ? stem[(size_t) index] : 0.0f;
+        };
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "1. 打点の MIDI ファイル" << std::endl;
+        HitList hits;
+        {
+            juce::String error;
+            const bool ok = drum::readHitsMidi (kitFolder.getChildFile ("hits.mid"), hits, error);
+            check (ok && hits.size() == written.size(), "解析が書く形の hits.mid を読める（打 " + std::to_string (hits.size()) + " 個）" + text (error));
+            // 書くときの刻みは 1/1920 秒（120 BPM、1 拍 960）
+            HitList rounded (written);
+            for (auto& h : rounded)
+                h.time = std::nearbyint (h.time * 1920.0) / 1920.0;
+            drum::sortHits (rounded);
+            check (sameHits (hits, rounded, 1.0e-12), "時刻（書いたときの刻みに丸めた値）、種類、強さが戻る。強さの無い打は 100");
+            const auto again = drum::analysis::hitsToMidi (hits, 120.0, 0.0);
+            check (again == readBytes (kitFolder.getChildFile ("hits.mid")), "読んだ打点を書き直すと、同じバイト列（" + std::to_string (again.size()) + " バイト）");
+
+            HitList none;
+            check (! drum::readHitsMidi (work.getChildFile ("no_such.mid"), none, error) && error.isNotEmpty(), "無いファイルは、理由を付けて断る");
+            work.getChildFile ("broken.mid").replaceWithText ("this is not a MIDI file");
+            check (! drum::readHitsMidi (work.getChildFile ("broken.mid"), none, error) && none.empty(), "MIDI でないファイルは断る");
+
+            // ほかの道具が書いた MIDI: 形式 1、テンポ 90、1 拍 480、ドラムマップの別のノート（35 = キック、40 = スネア、46 = ハイハット、57 = シンバル）、
+            // ドラムでないノート（60）は捨てる
+            juce::MidiMessageSequence tempoTrack, noteTrack;
+            tempoTrack.addEvent (juce::MidiMessage::tempoMetaEvent (666667), 0.0); // 90 BPM
+            const int notes[] = { 35, 40, 46, 57, 60 };
+            for (int k = 0; k < 5; ++k)
+            {
+                noteTrack.addEvent (juce::MidiMessage::noteOn (10, notes[k], (juce::uint8) (50 + 10 * k)), 480.0 * k);
+                noteTrack.addEvent (juce::MidiMessage::noteOff (10, notes[k]), 480.0 * k + 100.0);
+            }
+            juce::MidiFile other;
+            other.setTicksPerQuarterNote (480);
+            other.addTrack (tempoTrack);
+            other.addTrack (noteTrack);
+            const auto otherFile = work.getChildFile ("other.mid");
+            {
+                juce::FileOutputStream out (otherFile);
+                other.writeTo (out, 1);
+            }
+            HitList fromOther;
+            const bool readOther = drum::readHitsMidi (otherFile, fromOther, error);
+            const HitList expected { { 0.0, drum::analysis::kick, 50 }, { 0.666667, drum::analysis::snare, 60 }, { 1.333334, drum::analysis::hihat, 70 },
+                                     { 2.000001, drum::analysis::cymbal, 80 } };
+            check (readOther && sameHits (fromOther, expected, 1.0e-9), "ほかの道具が書いた MIDI（形式 1、90 BPM、1 拍 480）も、テンポで秒に直して読む。ドラムでないノートは捨てる");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "2. 打点を、状態に入れる文字列にする" << std::endl;
+        {
+            HitList awkward (hits);
+            awkward.push_back ({ 1.0 / 3.0, drum::analysis::tom, 1 });
+            awkward.push_back ({ 3599.999999999, drum::analysis::cymbal, 127 });
+            awkward.push_back ({ 0.1 + 0.2, drum::analysis::kick, -1 });
+            drum::sortHits (awkward);
+            const auto encoded = drum::encodeHits (awkward);
+            HitList decoded;
+            const bool ok = drum::decodeHits (encoded, decoded);
+            bool exact = ok && decoded.size() == awkward.size();
+            for (size_t i = 0; exact && i < awkward.size(); ++i)
+                exact = juce::exactlyEqual (decoded[i].time, awkward[i].time) && decoded[i].cls == awkward[i].cls && decoded[i].velocity == awkward[i].velocity;
+            check (exact, "読み直すと、時刻（倍精度のまま）、種類、強さが同じ（" + std::to_string (awkward.size()) + " 打で " + std::to_string (encoded.length()) + " 文字）");
+            HitList junk;
+            check (! drum::decodeHits ("@@@ not base64 @@@", junk) && junk.empty(), "文字列が壊れていたら断る");
+            check (! drum::decodeHits (encoded.dropLastCharacters (4), junk) && junk.empty(), "長さが合わなければ断る");
+            HitList empty;
+            check (drum::decodeHits (drum::encodeHits ({}), empty) && empty.empty(), "打が無いときは、空のまま");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "3. 手直しと履歴" << std::endl;
+        {
+            drum::Transcription t;
+            check (t.size() == 0 && ! t.isEdited() && ! t.canUndo() && ! t.canRedo(), "始めは空で、履歴も無い");
+            t.reset (hits);
+            const auto original = t.hits();
+            check (t.size() == (int) hits.size() && ! t.isEdited() && ! t.canUndo(), "解析の結果を置く（履歴は無い）");
+
+            const int added = t.add (2.2, drum::analysis::snare, 99);
+            check (t.size() == (int) hits.size() + 1 && added >= 0 && juce::exactlyEqual ((*t.hits())[(size_t) added].time, 2.2) && t.isEdited() && t.canUndo(),
+                   "打を足す（並びの中の正しい位置に入る。番号 " + std::to_string (added) + "）");
+            bool sorted = true;
+            for (size_t i = 1; i < t.hits()->size(); ++i)
+                sorted = sorted && (*t.hits())[i - 1].time <= (*t.hits())[i].time;
+            check (sorted, "足した後も、時刻の順");
+
+            const int moved = t.move (added, 0.01, drum::analysis::tom);
+            check (moved >= 0 && moved < added && (*t.hits())[(size_t) moved].cls == drum::analysis::tom && juce::exactlyEqual ((*t.hits())[(size_t) moved].time, 0.01)
+                       && (*t.hits())[(size_t) moved].velocity == 99,
+                   "打の時刻と種類を変える（位置が前に移る。強さはそのまま）");
+            t.setVelocity (moved, 300);
+            check ((*t.hits())[(size_t) moved].velocity == 127, "強さは 1〜127 に収める");
+            t.remove (moved);
+            check (t.size() == (int) hits.size() && ! t.isEdited(), "足した打を消すと、解析の結果と同じに戻る（「直してある」の印も消える）");
+
+            t.undo();
+            check (t.size() == (int) hits.size() + 1 && t.canRedo(), "元に戻す（消した打が戻る）");
+            t.undo();
+            t.undo();
+            t.undo();
+            check (t.hits() == original && ! t.canUndo(), "全部戻すと、最初の一覧そのもの");
+            t.redo();
+            t.redo();
+            check (t.size() == (int) hits.size() + 1 && (*t.hits())[(size_t) moved].cls == drum::analysis::tom, "やり直す");
+            t.add (1.0, drum::analysis::kick, 100);
+            check (! t.canRedo(), "新しい手直しをすると、やり直しの分は消える");
+
+            // ドラッグ: 細かい移動が続いても、履歴は 1 つ
+            const auto before = t.hits();
+            int index = 5;
+            {
+                const drum::Transcription::Gesture gesture (t);
+                for (int step = 1; step <= 20; ++step)
+                    index = t.move (index, (*before)[5].time + 0.001 * step, (*before)[5].cls);
+            }
+            check (juce::exactlyEqual ((*t.hits())[(size_t) index].time, (*before)[5].time + 0.02), "ドラッグの間の移動が効いている");
+            t.undo();
+            check (t.hits() == before, "ドラッグは、1 回の「元に戻す」で、始める前に戻る");
+
+            t.revertToAnalysis();
+            check (! t.isEdited() && sameHits (*t.hits(), hits) && t.canUndo(), "解析の結果に戻す（これも、元に戻せる）");
+            t.undo();
+            check (t.isEdited(), "「解析の結果に戻す」を、元に戻す");
+
+            const int size = t.size();
+            t.remove (-1);
+            t.remove (size);
+            t.setVelocity (size, 10);
+            check (t.move (size + 3, 1.0, 0) == -1 && t.size() == size, "無い番号の打への操作は、何もしない");
+            const int clamped = t.add (-5.0, 99, 0);
+            check (juce::exactlyEqual ((*t.hits())[(size_t) clamped].time, 0.0) && (*t.hits())[(size_t) clamped].cls == drum::analysis::cymbal
+                       && (*t.hits())[(size_t) clamped].velocity == 1,
+                   "範囲の外の値（負の時刻、無い種類、強さ 0）は、端に寄せる");
+
+            drum::Transcription many;
+            many.reset (hits);
+            for (int k = 0; k < drum::Transcription::maxHistory + 50; ++k)
+                many.setVelocity (0, 1 + k % 127);
+            int undone = 0;
+            while (many.canUndo())
+            {
+                many.undo();
+                ++undone;
+            }
+            check (undone == drum::Transcription::maxHistory, "履歴は " + std::to_string (drum::Transcription::maxHistory) + " 回まで（それより前は捨てる）");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "4. 再現（B）: 打点でキットを鳴らす" << std::endl;
+        juce::AudioBuffer<float> kitReference; // 打点を MIDI で送ったときの音（全部の出力）
+        {
+            auto host = makeProcessor (bareKitJson);
+            prepare (*host, stereo, noAux);
+            kitReference = render (*host, eventsFor (hits), total);
+            check (peak (channel (kitReference, 0)) > 0.3, "比べる相手（同じ打点を MIDI で送った音）が鳴っている（ピーク " + fixed (peak (channel (kitReference, 0)), 3) + "）");
+
+            auto p = makeProcessor (kitJson);
+            check (sameHits (*p->transcription().hits(), hits), "キットを読むと、フォルダの hits.mid が打点になる（" + std::to_string (p->transcription().size()) + " 個）");
+            check (p->stemFile() == juce::File() && p->stemAudio() == nullptr, "source.json の無いキットでは、元のステムは「無し」");
+            check (std::abs (p->previewLength() - (hits.back().time + drum::Preview::tailSeconds)) < 1.0e-9,
+                   "ステムが無いときの長さは、最後の打の 2 秒後（" + fixed (p->previewLength(), 3) + " 秒）");
+            prepare (*p, stereo, noAux);
+            const auto idle = render (*p, {}, 4096);
+            check (peak (channel (idle, 0)) <= 0.0 && ! p->previewPlaying(), "再生を始めるまでは、何も鳴らない");
+
+            p->setPreviewSource (PreviewSource::kit);
+            p->setPreviewPlaying (true);
+            const auto out = render (*p, {}, total);
+            check (maxDiff (out, kitReference) <= 0.0, "プレビューで鳴らした音が、同じ打点を MIDI で送った音と同じ（差 " + sci (maxDiff (out, kitReference)) + "）");
+            check (std::abs (p->previewPosition() - total / sampleRate) < 1.0e-9, "再生の位置が進む（" + fixed (p->previewPosition(), 3) + " 秒）");
+
+            for (int blockSize : { 64, 1000, 4096 })
+            {
+                auto q = makeProcessor (kitJson);
+                prepare (*q, stereo, noAux, sampleRate, blockSize);
+                q->setPreviewPlaying (true);
+                const auto other = render (*q, {}, total, blockSize);
+                check (maxDiff (other, kitReference) <= 0.0, "ブロックの大きさ " + std::to_string (blockSize) + " でも同じ（差 " + sci (maxDiff (other, kitReference)) + "）");
+            }
+
+            // 48 kHz: 打の位置は、その周波数でのいちばん近いサンプル
+            auto host48 = makeProcessor (bareKitJson);
+            prepare (*host48, stereo, noAux, 48000.0);
+            const int total48 = (int) (5.2 * 48000.0);
+            const auto reference48 = render (*host48, eventsFor (hits, 48000.0), total48);
+            auto p48 = makeProcessor (kitJson);
+            prepare (*p48, stereo, noAux, 48000.0);
+            p48->setPreviewPlaying (true);
+            const auto out48 = render (*p48, {}, total48);
+            check (maxDiff (out48, reference48) <= 0.0 && peak (channel (out48, 0)) > 0.3, "48 kHz でも同じ（差 " + sci (maxDiff (out48, reference48)) + "）");
+
+            // ホストの MIDI と一緒でも鳴る（同じ打が、両方から来る ＝ 2 倍にはならない: 同じ種類の前の音を止めるので。ここでは、別の位置の打で確かめる）
+            auto both = makeProcessor (kitJson);
+            prepare (*both, stereo, noAux);
+            both->setPreviewPlaying (true);
+            const std::vector<Event> extra { { 30000, noteFor[3], 100 } };
+            auto merged = eventsFor (hits);
+            merged.push_back (extra[0]);
+            std::stable_sort (merged.begin(), merged.end(), [] (const Event& a, const Event& b) { return a.sample < b.sample; });
+            auto hostBoth = makeProcessor (bareKitJson);
+            prepare (*hostBoth, stereo, noAux);
+            const auto wantBoth = render (*hostBoth, merged, total);
+            const auto gotBoth = render (*both, extra, total);
+            check (maxDiff (gotBoth, wantBoth) <= 0.0, "ホストの MIDI と重なっても、位置の順に鳴らす（差 " + sci (maxDiff (gotBoth, wantBoth)) + "）");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "5. 元のステム（A）" << std::endl;
+        {
+            auto p = makeProcessor (kitJson);
+            p->setStemFile (stemFile);
+            check (p->stemLoading() && p->stemAudio() == nullptr, "ステムは、裏で読む（読んでいる間は、まだ無い）");
+            const bool loaded = pumpUntil ([&p] { return p->stemAudio() != nullptr; });
+            check (loaded && p->stemMessage().isEmpty() && ! p->stemLoading(), "読み終わると、使えるようになる");
+            if (! loaded)
+                return 1;
+            const auto stem = p->stemAudio();
+            check (stem->numSamples() == stemBuffer.getNumSamples() && stem->audio.getNumChannels() == 2 && juce::exactlyEqual (stem->sampleRate, sampleRate)
+                       && maxDiff (channel (stem->audio, 0), stemLeft) <= 0.0 && maxDiff (channel (stem->audio, 1), stemRight) <= 0.0,
+                   "読んだ音は、ファイルのサンプルと同じ値（" + std::to_string (stem->numSamples()) + " サンプル、2 チャンネル）");
+            bool peaksOk = stem->peakMax.size() == (size_t) ((stem->numSamples() + 255) / 256) && stem->peakMin.size() == stem->peakMax.size();
+            for (size_t k = 0; peaksOk && k < stem->peakMax.size(); k += 97)
+            {
+                float lo = 1.0e9f, hi = -1.0e9f;
+                for (size_t i = k * 256; i < std::min ((k + 1) * 256, stemLeft.size()); ++i)
+                {
+                    lo = std::min (lo, 0.5f * (stemLeft[i] + stemRight[i]));
+                    hi = std::max (hi, 0.5f * (stemLeft[i] + stemRight[i]));
+                }
+                peaksOk = juce::exactlyEqual (stem->peakMin[k], lo) && juce::exactlyEqual (stem->peakMax[k], hi);
+            }
+            check (peaksOk, "波形の表（256 サンプルごとの、左右の平均の最小と最大）ができている（" + std::to_string (stem->peakMax.size()) + " 点）");
+            check (std::abs (p->previewLength() - (5.0 + 0.002)) < 1.0e-9, "長さは、ステムの長さ（＋ 立ち上がりまでの 2 ms）: " + fixed (p->previewLength(), 3) + " 秒");
+
+            prepare (*p, stereo, allAux);
+            p->getState().getParameter (drum::mix::parameterId (1, drum::mix::Item::separateOut))->setValueNotifyingHost (1.0f); // スネアは個別の出力へ
+            p->getState().getParameter ("gain")->setValueNotifyingHost (p->getState().getParameter ("gain")->convertTo0to1 (-12.0f));
+            // 比べる相手: 同じ設定で B を鳴らしたときの、キットの音（全体の音量 −12 dB、スネアは個別の出力）
+            auto kitOnly = makeProcessor (kitJson);
+            prepare (*kitOnly, stereo, allAux);
+            kitOnly->getState().getParameter (drum::mix::parameterId (1, drum::mix::Item::separateOut))->setValueNotifyingHost (1.0f);
+            kitOnly->getState().getParameter ("gain")->setValueNotifyingHost (kitOnly->getState().getParameter ("gain")->convertTo0to1 (-12.0f));
+            kitOnly->setPreviewPlaying (true);
+            const auto kitOut = render (*kitOnly, {}, total);
+
+            p->setPreviewSource (PreviewSource::stem);
+            p->setPreviewPlaying (true);
+            const auto out = render (*p, {}, total);
+            const auto left = busChannel (*p, out, 0, 0), right = busChannel (*p, out, 0, 1);
+            double worstAfter = 0.0, worstFade = 0.0;
+            for (int i = 0; i < total; ++i)
+            {
+                if (i >= fadeSamples)
+                {
+                    worstAfter = std::max ({ worstAfter, (double) std::abs (left[(size_t) i] - stemAt (stemLeft, i)), (double) std::abs (right[(size_t) i] - stemAt (stemRight, i)) });
+                }
+                else
+                {
+                    // 始めの 10 ms は、キットからステムへ入れ替わる
+                    const float m = (float) i / (float) fadeSamples;
+                    const float want = busChannel (*kitOnly, kitOut, 0, 0)[(size_t) i] * (1.0f - m) + stemAt (stemLeft, i) * m;
+                    worstFade = std::max (worstFade, (double) std::abs (left[(size_t) i] - want));
+                }
+            }
+            check (worstAfter <= 0.0, "始めの 10 ms より後は、ステムのサンプルそのもの（" + std::to_string (leadSamples) + " サンプル遅らせて。差 " + sci (worstAfter)
+                                          + "）。全体の音量（−12 dB）は掛からない");
+            check (worstFade < 2.0e-6, "始めの 10 ms は、まっすぐな坂で入る（差 " + sci (worstFade) + "）");
+            const auto snareBus = busChannel (*p, out, 2, 0);
+            check (peak (busChannel (*kitOnly, kitOut, 2, 0)) > 0.05 && peak (snareBus, (size_t) fadeSamples) <= 0.0,
+                   "A を聞いている間は、個別の出力にも、キットの音は出ない（B のときのピーク " + fixed (peak (busChannel (*kitOnly, kitOut, 2, 0)), 3) + "）");
+            check (! p->previewPlaying() && p->previewPosition() <= 0.0, "ステムの終わりまで来たら、止まって、頭に戻る");
+
+            // モノラルの出力
+            auto monoP = makeProcessor (bareKitJson);
+            monoP->setStemFile (stemFile);
+            pumpUntil ([&monoP] { return monoP->stemAudio() != nullptr; });
+            prepare (*monoP, mono, noAux);
+            monoP->setPreviewSource (PreviewSource::stem);
+            monoP->setPreviewPlaying (true);
+            const auto monoOut = channel (render (*monoP, {}, 20000), 0);
+            double worstMono = 0.0;
+            for (int i = fadeSamples; i < 20000; ++i)
+                worstMono = std::max (worstMono, (double) std::abs (monoOut[(size_t) i] - 0.5f * (stemAt (stemLeft, i) + stemAt (stemRight, i))));
+            check (worstMono <= 0.0, "モノラルの出力には、左右の平均（差 " + sci (worstMono) + "）");
+
+            // モノラルのステムは、左右に同じ音。サンプリング周波数の違うステム（48 kHz、1 kHz のサイン波）は、補間して出す
+            const int n48 = 48000 * 2;
+            juce::AudioBuffer<float> sine (1, n48);
+            for (int i = 0; i < n48; ++i)
+                sine.setSample (0, i, (float) (0.5 * std::sin (juce::MathConstants<double>::twoPi * 1000.0 * i / 48000.0)));
+            const auto sineFile = work.getChildFile ("sine_48k.wav");
+            writeWav (sineFile, sine, 48000.0, 24);
+            auto sineP = makeProcessor (bareKitJson);
+            sineP->setStemFile (sineFile);
+            pumpUntil ([&sineP] { return sineP->stemAudio() != nullptr; });
+            prepare (*sineP, stereo, noAux);
+            sineP->setPreviewSource (PreviewSource::stem);
+            sineP->setPreviewPlaying (true);
+            const auto sineOut = render (*sineP, {}, 44100);
+            double worstSine = 0.0;
+            for (int i = fadeSamples; i < 44100; ++i)
+                worstSine = std::max (worstSine, std::abs ((double) sineOut.getSample (0, i)
+                                                           - 0.5 * std::sin (juce::MathConstants<double>::twoPi * 1000.0 * (i - leadSamples) / sampleRate)));
+            check (worstSine < 1.0e-3 && maxDiff (channel (sineOut, 0), channel (sineOut, 1)) <= 0.0,
+                   "48 kHz のモノラルのステムを 44.1 kHz で: 同じ高さで、左右に同じ音（サイン波との差 " + sci (worstSine) + "）");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "6. 再生の途中で、A と B を入れ替える" << std::endl;
+        {
+            auto p = makeProcessor (kitJson);
+            p->setStemFile (stemFile);
+            pumpUntil ([&p] { return p->stemAudio() != nullptr; });
+            prepare (*p, stereo, noAux);
+            const int toStem = 256 * 80, toKit = 256 * 300; // 入れ替えるブロックの頭
+            p->setPreviewSource (PreviewSource::kit);
+            p->setPreviewPlaying (true);
+            const auto out = render (*p, {}, total, 256, [&p, toStem, toKit] (int pos)
+            {
+                if (pos == toStem)
+                    p->setPreviewSource (PreviewSource::stem);
+                if (pos == toKit)
+                    p->setPreviewSource (PreviewSource::kit);
+            });
+            const auto left = channel (out, 0);
+            const auto kitLeft = channel (kitReference, 0);
+            double worst = 0.0, worstInStem = 0.0, worstBack = 0.0;
+            for (int i = 0; i < total; ++i)
+            {
+                float m = 0.0f; // 0 = キット、1 = ステム
+                if (i >= toStem && i < toKit)
+                    m = juce::jmin (1.0f, (float) (i - toStem) / (float) fadeSamples);
+                else if (i >= toKit)
+                    m = juce::jmax (0.0f, 1.0f - (float) (i - toKit) / (float) fadeSamples);
+                const float want = kitLeft[(size_t) i] * (1.0f - m) + stemAt (stemLeft, i) * m;
+                const double diff = std::abs (left[(size_t) i] - want);
+                worst = std::max (worst, diff);
+                if (i >= toStem + fadeSamples && i < toKit)
+                    worstInStem = std::max (worstInStem, (double) std::abs (left[(size_t) i] - stemAt (stemLeft, i)));
+                if (i >= toKit + fadeSamples)
+                    worstBack = std::max (worstBack, (double) std::abs (left[(size_t) i] - kitLeft[(size_t) i]));
+            }
+            check (worst < 2.0e-6, "入れ替えは、10 ms のまっすぐな坂（キット ×（1 − m）＋ ステム × m との差 " + sci (worst) + "）");
+            check (worstInStem <= 0.0, "A に入れ替えた後は、ステムのサンプルそのもの（差 " + sci (worstInStem) + "）");
+            check (worstBack <= 0.0, "B に戻した後は、止めずに鳴らし続けたときの音そのもの（シンバルの余韻も途中から。差 " + sci (worstBack) + "）");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "7. 位置を飛ばす、終わり、止める" << std::endl;
+        {
+            // B: 1 秒のあたりで、2.5 秒へ飛ぶ
+            auto p = makeProcessor (kitJson);
+            prepare (*p, stereo, noAux);
+            p->setPreviewPlaying (true);
+            const int jumpAt = 256 * 170;
+            const double jumpTo = 2.5;
+            const int length = 256 * 400;
+            const auto out = render (*p, {}, length, 256, [&p, jumpAt, jumpTo] (int pos)
+            {
+                if (pos == jumpAt)
+                    p->seekPreview (jumpTo);
+            });
+            check (maxDiff (channel (out, 0), channel (kitReference, 0), 0, (size_t) jumpAt) <= 0.0, "飛ぶ前は、頭から鳴らしたときと同じ");
+            auto host = makeProcessor (bareKitJson);
+            prepare (*host, stereo, noAux);
+            const auto after = render (*host, eventsFor (hits, sampleRate, jumpTo, jumpAt), length);
+            const int chokeFade = 220; // 飛ぶ前に鳴っていた音は、5 ms（220 サンプル）で消える
+            const size_t settled = (size_t) (jumpAt + chokeFade);
+            check (maxDiff (channel (out, 0), channel (after, 0), settled) <= 0.0 && peak (channel (out, 0), settled) > 0.3,
+                   "飛んだ後は、2.5 秒からの打が鳴る（飛んだ先からの打を MIDI で送った音との差 " + sci (maxDiff (channel (out, 0), channel (after, 0), settled)) + "）");
+            // 消えていく間の音 = 飛んだ先の音 ＋ 飛ばなかったときの音 ×（1 から 0 へ、まっすぐな坂）
+            double worstFade = 0.0, oldPeak = 0.0;
+            for (int i = jumpAt; i < jumpAt + chokeFade; ++i)
+            {
+                const float old = kitReference.getSample (0, i);
+                const float want = after.getSample (0, i) + old * (1.0f - (float) (i - jumpAt) / (float) chokeFade);
+                worstFade = std::max (worstFade, (double) std::abs (out.getSample (0, i) - want));
+                oldPeak = std::max (oldPeak, (double) std::abs (old));
+            }
+            check (worstFade < 2.0e-6 && oldPeak > 0.05,
+                   "飛ぶ前に鳴っていた音（ピーク " + fixed (oldPeak, 3) + "）は、プチッと切れずに、5 ms の坂で消える（差 " + sci (worstFade) + "）");
+            check (std::abs (p->previewPosition() - (jumpTo + (length - jumpAt) / sampleRate)) < 1.0e-9, "位置は、飛んだ先から進む（" + fixed (p->previewPosition(), 3) + " 秒）");
+
+            // 止めている間に位置を変える → そこから鳴る
+            auto q = makeProcessor (kitJson);
+            prepare (*q, stereo, noAux);
+            q->seekPreview (2.5);
+            check (std::abs (q->previewPosition() - 2.5) < 1.0e-12, "止めている間も、位置を変えられる（すぐ読める）");
+            render (*q, {}, 512);
+            check (std::abs (q->previewPosition() - 2.5) < 1.0e-9 && ! q->previewPlaying(), "止めている間は、位置は進まない");
+            q->setPreviewPlaying (true);
+            const auto fromMiddle = render (*q, {}, 256 * 100);
+            auto host2 = makeProcessor (bareKitJson);
+            prepare (*host2, stereo, noAux);
+            const auto middleReference = render (*host2, eventsFor (hits, sampleRate, 2.5, 0), 256 * 100);
+            check (maxDiff (fromMiddle, middleReference) <= 0.0, "2.5 秒から再生すると、そこからの打が鳴る（差 " + sci (maxDiff (fromMiddle, middleReference)) + "）");
+
+            // 終わり: ステムが無いとき、最後の打の 2 秒後で止まって、頭に戻る
+            q->seekPreview (hits.back().time + 1.9);
+            render (*q, {}, 256 * 40);
+            check (! q->previewPlaying() && q->previewPosition() <= 0.0, "終わりまで来たら、止まって、頭に戻る");
+            q->setPreviewPlaying (true);
+            const auto again = render (*q, {}, 256 * 60);
+            const double againDiff = maxDiff (channel (again, 0), channel (kitReference, 0), 0, (size_t) (256 * 60));
+            check (againDiff <= 0.0 && q->previewPlaying(), "もう一度再生すると、頭から鳴る（頭から鳴らした音との差 " + sci (againDiff) + "）");
+
+            // A: 飛ぶときは、10 ms で消してから飛び、10 ms で戻す。止めるときも 10 ms で消す。打点のあるキットで確かめる:
+            // その間、裏で鳴らしているキットの音が漏れない
+            auto a = makeProcessor (kitJson);
+            a->setStemFile (stemFile);
+            pumpUntil ([&a] { return a->stemAudio() != nullptr; });
+            prepare (*a, stereo, allAux);
+            a->getState().getParameter (drum::mix::parameterId (0, drum::mix::Item::separateOut))->setValueNotifyingHost (1.0f); // キックは個別の出力へ
+            a->setPreviewSource (PreviewSource::stem);
+            a->setPreviewPlaying (true);
+            const int seekAt = 256 * 60, stopAt = 256 * 200, stemLength = 256 * 260;
+            const double seekTo = 3.0;
+            const auto aOut = render (*a, {}, stemLength, 256, [&a, seekAt, stopAt, seekTo] (int pos)
+            {
+                if (pos == seekAt)
+                    a->seekPreview (seekTo);
+                if (pos == stopAt)
+                    a->setPreviewPlaying (false);
+            });
+            const auto stemOut = busChannel (*a, aOut, 0, 0);
+            // 頼んだブロックから 441 サンプルで消え、消えた次のブロックの頭（頼んでから 512 サンプル後）で飛ぶ
+            const int jumped = seekAt + 512;
+            const auto offset = (juce::int64) std::llround (seekTo * sampleRate) - jumped;
+            double worst = 0.0;
+            for (int i = fadeSamples; i < stemLength; ++i)
+            {
+                float want = 0.0f;
+                if (i < seekAt)
+                    want = stemAt (stemLeft, i);
+                else if (i < seekAt + fadeSamples)
+                    want = stemAt (stemLeft, i) * (1.0f - (float) (i - seekAt) / (float) fadeSamples);
+                else if (i < jumped)
+                    want = 0.0f;
+                else if (i < stopAt)
+                    want = stemAt (stemLeft, i, offset) * juce::jmin (1.0f, (float) (i - jumped) / (float) fadeSamples);
+                else
+                    want = stemAt (stemLeft, i, offset) * juce::jmax (0.0f, 1.0f - (float) (i - stopAt) / (float) fadeSamples);
+                worst = std::max (worst, (double) std::abs (stemOut[(size_t) i] - want));
+            }
+            check (worst < 2.0e-6, "A で飛ぶ: 10 ms で消してから飛び、10 ms で戻す。止めるときも 10 ms で消す。その間も、裏で鳴らしているキットの音は漏れない（差 "
+                                       + sci (worst) + "）");
+            check (peak (busChannel (*a, aOut, 1, 0), (size_t) fadeSamples) <= 0.0, "個別の出力（キック）にも、漏れない");
+            const double stopped = a->previewPosition();
+            const auto afterStop = render (*a, {}, 8192);
+            check (! a->previewPlaying() && std::abs (a->previewPosition() - stopped) < 1.0e-12, "止めた後は、位置は進まない（" + fixed (stopped, 3) + " 秒）");
+            check (peak (channel (afterStop, 0)) <= 0.0 && peak (busChannel (*a, afterStop, 1, 0)) <= 0.0,
+                   "A の途中で止めた後、裏で鳴らしていたキットの音（シンバルの余韻など）が出てこない");
+            a->audition (38, 100);
+            auto host3 = makeProcessor (bareKitJson);
+            prepare (*host3, stereo, allAux);
+            const auto auditioned = render (*a, {}, 8192);
+            const auto wantAuditioned = render (*host3, { { 0, 38, 100 } }, 8192);
+            check (maxDiff (channel (auditioned, 0), channel (wantAuditioned, 0)) <= 0.0 && peak (channel (auditioned, 0)) > 0.1,
+                   "止めた後は、キットの音はふつうに出る（試し打ち。差 " + sci (maxDiff (channel (auditioned, 0), channel (wantAuditioned, 0))) + "）");
+
+            // B の途中で止める: 新しい打は鳴らないが、鳴っていた音は、最後まで鳴る（切らない）
+            auto b = makeProcessor (kitJson);
+            prepare (*b, stereo, noAux);
+            b->setPreviewPlaying (true);
+            const int stopB = 256 * 20; // 0.116 秒（シンバル、キック、ハイハットが鳴っている）
+            const auto bOut = render (*b, {}, 256 * 300, 256, [&b, stopB] (int pos)
+            {
+                if (pos == stopB)
+                    b->setPreviewPlaying (false);
+            });
+            auto host4 = makeProcessor (bareKitJson);
+            prepare (*host4, stereo, noAux);
+            std::vector<Event> early;
+            for (const auto& e : eventsFor (hits))
+                if (e.sample < stopB)
+                    early.push_back (e);
+            const auto wantB = render (*host4, early, 256 * 300);
+            check (maxDiff (bOut, wantB) <= 0.0 && peak (channel (bOut, 0), (size_t) stopB + 4410) > 0.01,
+                   "B の途中で止めると、新しい打は鳴らず、鳴っていた音は最後まで鳴る（" + std::to_string (early.size()) + " 打だけを送った音との差 "
+                       + sci (maxDiff (bOut, wantB)) + "）");
+
+            // A の途中で、ステムを差し替える（解析が終わって、次のステムに切り替わる場面）: 鳴っているステムを 10 ms で消してから、次を出す
+            const auto secondStem = makeStem (2.0, sampleRate, 2, 4321);
+            const auto secondFile = work.getChildFile ("second.wav");
+            writeWav (secondFile, secondStem, sampleRate, 32);
+            auto c = makeProcessor (bareKitJson);
+            c->setStemFile (stemFile);
+            pumpUntil ([&c] { return c->stemAudio() != nullptr; });
+            prepare (*c, stereo, noAux);
+            c->setPreviewSource (PreviewSource::stem);
+            c->setPreviewPlaying (true);
+            render (*c, {}, 256 * 40);
+            c->setStemFile (secondFile); // 前のステムは、ここで外れる（次のステムは、裏で読んでいる）
+            const auto swapOut = channel (render (*c, {}, 256 * 4), 0);
+            const int swapAt = 256 * 40;
+            double worstSwap = 0.0;
+            for (int i = 0; i < 256 * 4; ++i)
+            {
+                const float want = stemAt (stemLeft, swapAt + i) * juce::jmax (0.0f, 1.0f - (float) i / (float) fadeSamples);
+                worstSwap = std::max (worstSwap, (double) std::abs (swapOut[(size_t) i] - want));
+            }
+            check (worstSwap < 2.0e-6, "A の途中でステムを外すと、鳴っているステムは、プチッと切れずに 10 ms で消える（差 " + sci (worstSwap) + "）");
+            check (! c->previewPlaying() && c->previewPosition() <= 0.0, "鳴らすもの（ステムも打点も）が無くなったら、止まって、頭に戻る");
+            const bool swapped = pumpUntil ([&c, &secondFile] { return c->stemAudio() != nullptr && c->stemAudio()->file == secondFile; });
+            c->setPreviewPlaying (true);
+            const auto second = channel (render (*c, {}, 256 * 8), 0);
+            double worstSecond = 0.0;
+            const Signal secondLeft = channel (secondStem, 0);
+            for (int i = fadeSamples; i < 256 * 8; ++i)
+                worstSecond = std::max (worstSecond, (double) std::abs (second[(size_t) i] - stemAt (secondLeft, i)));
+            check (swapped && worstSecond <= 0.0 && peak (second) > 0.05, "次のステムが載ってから再生すると、それが頭から鳴る（差 " + sci (worstSecond) + "）");
+
+            // キットを読み直す（解析が終わって、キット・打点・ステムが入れ替わる場面）と、プレビューは止まって、頭に戻る
+            auto d = makeProcessor (kitJson);
+            prepare (*d, stereo, noAux);
+            d->setPreviewPlaying (true);
+            render (*d, {}, 256 * 100);
+            juce::String loadError;
+            const bool reloaded = d->loadKit (kitJson, loadError);
+            check (reloaded && ! d->previewPlaying() && d->previewPosition() <= 0.0, "キットを読み込むと、プレビューは止まって、頭に戻る");
+            render (*d, {}, 256 * 100); // 前のキットの音が消えるのを待つ
+            d->setPreviewPlaying (true);
+            const auto fromTop = render (*d, {}, 256 * 60);
+            check (maxDiff (channel (fromTop, 0), channel (kitReference, 0), 0, (size_t) (256 * 60)) <= 0.0, "もう一度再生すると、頭から鳴る");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "8. 再生の途中の手直し" << std::endl;
+        HitList editedHits;
+        juce::MemoryBlock editedState;
+        juce::AudioBuffer<float> editedReference;
+        {
+            auto p = makeProcessor (kitJson);
+            p->setStemFile (stemFile);
+            pumpUntil ([&p] { return p->stemAudio() != nullptr; });
+            prepare (*p, stereo, noAux);
+            p->setPreviewPlaying (true);
+            const int editAt = 256 * 100; // 0.58 秒のあたり
+            const auto out = render (*p, {}, total, 256, [&p, editAt] (int pos)
+            {
+                if (pos != editAt)
+                    return;
+                p->editHits ([] (drum::Transcription& t)
+                {
+                    t.add (1.111, drum::analysis::tom, 120);  // 先の打を足す
+                    const auto list = t.hits();
+                    for (int i = 0; i < (int) list->size(); ++i)
+                        if ((*list)[(size_t) i].cls == drum::analysis::cymbal && std::abs ((*list)[(size_t) i].time - 2.0) < 1.0e-3)
+                        {
+                            t.remove (i); // 2 秒のシンバルを消す
+                            break;
+                        }
+                });
+                p->beginHitGesture();
+                for (int step = 1; step <= 5; ++step)
+                    p->editHits ([step] (drum::Transcription& t)
+                    {
+                        const auto list = t.hits();
+                        for (int i = 0; i < (int) list->size(); ++i)
+                            if ((*list)[(size_t) i].cls == drum::analysis::snare && (*list)[(size_t) i].time > 1.4 && (*list)[(size_t) i].time < 1.6)
+                            {
+                                t.move (i, 1.5008 + 0.01 * step, drum::analysis::snare); // 1.5 秒のスネアを、0.05 秒後ろへ（ドラッグ）
+                                break;
+                            }
+                    });
+                p->endHitGesture();
+            });
+            editedHits = *p->transcription().hits();
+            check ((int) editedHits.size() == (int) hits.size() && p->transcription().isEdited(), "打を 1 つ足し、1 つ消し、1 つ動かした（" + std::to_string (editedHits.size()) + " 個）");
+            auto host = makeProcessor (bareKitJson);
+            prepare (*host, stereo, noAux);
+            editedReference = render (*host, eventsFor (editedHits), total);
+            check (maxDiff (out, kitReference, 0) > 0.01, "手直しの後の音は、前と違う");
+            check (maxDiff (channel (out, 0), channel (kitReference, 0), 0, (size_t) editAt) <= 0.0
+                       && maxDiff (channel (out, 0), channel (editedReference, 0), (size_t) editAt) <= 0.0,
+                   "手直しは、次のブロックから効く（その先は、直した打点を MIDI で送った音と同じ）");
+            p->editHits ([] (drum::Transcription& t) { t.undo(); });
+            check ((int) p->transcription().size() == (int) hits.size() && p->transcription().canRedo(), "ドラッグは、1 回の「元に戻す」で戻る");
+            p->editHits ([] (drum::Transcription& t) { t.redo(); });
+            p->getStateInformation (editedState);
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "9. 状態の保存と復元" << std::endl;
+        {
+            auto q = std::make_unique<Processor>();
+            q->setStateInformation (editedState.getData(), (int) editedState.getSize());
+            check (q->currentKitFile() == kitJson && q->stemFile() == stemFile, "キットの場所と、元のステムの場所が戻る");
+            bool exact = q->transcription().hits()->size() == editedHits.size();
+            for (size_t i = 0; exact && i < editedHits.size(); ++i)
+                exact = juce::exactlyEqual ((*q->transcription().hits())[i].time, editedHits[i].time) && (*q->transcription().hits())[i].cls == editedHits[i].cls
+                        && (*q->transcription().hits())[i].velocity == editedHits[i].velocity;
+            check (exact, "直した打点が、同じ値で戻る（" + std::to_string (editedHits.size()) + " 個）");
+            check (q->transcription().isEdited() && sameHits (*q->transcription().analysisHits(), hits), "「解析の結果に戻す」の行き先は、キットのフォルダの hits.mid");
+            check (pumpUntil ([&q] { return q->stemAudio() != nullptr; }), "元のステムも読み込まれる");
+            prepare (*q, stereo, noAux);
+            q->setPreviewPlaying (true);
+            const auto out = render (*q, {}, total);
+            check (maxDiff (out, editedReference) <= 0.0, "復元した後の B の音が、保存する前と同じ（差 " + sci (maxDiff (out, editedReference)) + "）");
+            juce::MemoryBlock again;
+            q->getStateInformation (again);
+            check (again == editedState, "保存し直すと、同じ中身（" + std::to_string (again.getSize()) + " バイト）");
+            q->editHits ([] (drum::Transcription& t) { t.revertToAnalysis(); });
+            check (sameHits (*q->transcription().hits(), hits) && ! q->transcription().isEdited(), "解析の結果に戻せる");
+
+            // 段階 3 までの形の状態（打点も、ステムの場所も無い）: 打点は hits.mid、ステムは source.json
+            auto xml = juce::AudioProcessor::getXmlFromBinary (editedState.getData(), (int) editedState.getSize());
+            check (xml != nullptr && xml->hasAttribute ("hits") && xml->hasAttribute ("stemPath"), "状態に、打点と、ステムの場所が入っている");
+            if (xml != nullptr)
+            {
+                xml->removeAttribute ("hits");
+                xml->removeAttribute ("stemPath");
+                juce::MemoryBlock old;
+                juce::AudioProcessor::copyXmlToBinary (*xml, old);
+                auto r = std::make_unique<Processor>();
+                r->setStateInformation (old.getData(), (int) old.getSize());
+                check (sameHits (*r->transcription().hits(), hits) && ! r->transcription().isEdited() && r->stemFile() == juce::File(),
+                       "段階 3 までの形の状態: 打点は、キットのフォルダの hits.mid から。ステムは「無し」");
+                auto* source = new juce::DynamicObject();
+                source->setProperty ("stem", stemFile.getFullPathName());
+                kitFolder.getChildFile ("source.json").replaceWithText (juce::JSON::toString (juce::var (source)));
+                auto s = std::make_unique<Processor>();
+                s->setStateInformation (old.getData(), (int) old.getSize());
+                check (s->stemFile() == stemFile, "キットのフォルダに source.json があれば、ステムの場所は、そこから（日本語の入ったパス）");
+            }
+
+            // メッセージスレッド以外からの復元: パラメータはすぐ戻り、キット・打点・ステムは、メッセージスレッドで読み込む
+            auto t = std::make_unique<Processor>();
+            std::thread other ([&t, &editedState] { t->setStateInformation (editedState.getData(), (int) editedState.getSize()); });
+            other.join();
+            check (t->currentKitFile() == juce::File() && t->transcription().size() == 0, "別のスレッドから渡された状態は、その場では読み込まない");
+            juce::MemoryBlock early;
+            t->getStateInformation (early);
+            check (early == editedState, "読み込む前に保存し直しても、渡された状態がそのまま出る");
+            const bool applied = pumpUntil ([&t, &kitJson] { return t->currentKitFile() == kitJson; });
+            check (applied && sameHits (*t->transcription().hits(), editedHits) && t->stemFile() == stemFile, "メッセージスレッドが回ると、キット・打点・ステムが読み込まれる");
+
+            // こわれた状態
+            auto broken = std::make_unique<Processor>();
+            if (xml != nullptr)
+            {
+                auto bad = juce::AudioProcessor::getXmlFromBinary (editedState.getData(), (int) editedState.getSize());
+                bad->setAttribute ("hits", "@@@@");
+                juce::MemoryBlock block;
+                juce::AudioProcessor::copyXmlToBinary (*bad, block);
+                broken->setStateInformation (block.getData(), (int) block.getSize());
+                check (sameHits (*broken->transcription().hits(), hits), "状態の打点が壊れていたら、キットのフォルダの hits.mid を使う");
+            }
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "10. キットとステムの出し入れ" << std::endl;
+        {
+            auto p = makeProcessor (kitJson); // 9 節で source.json を書いた
+            check (p->stemFile() == stemFile && sameHits (*p->transcription().hits(), hits), "キットを読むと、フォルダの打点と、source.json のステムが付いてくる");
+            pumpUntil ([&p] { return p->stemAudio() != nullptr; });
+            p->editHits ([] (drum::Transcription& t) { t.add (0.5, 0, 100); });
+            juce::String error;
+            p->loadKit (bareKitJson, error);
+            check (p->transcription().size() == 0 && p->stemFile() == juce::File() && p->stemAudio() == nullptr && ! p->transcription().canUndo(),
+                   "別のキットを読むと、前のキットの打点・ステム・履歴は持ち越さない");
+            p->loadKit (kitJson, error);
+            pumpUntil ([&p] { return p->stemAudio() != nullptr; });
+            p->useBuiltInKit();
+            check (p->transcription().size() == 0 && p->stemFile() == juce::File() && p->stemAudio() == nullptr && p->previewLength() <= 0.0,
+                   "仮の音に戻すと、打点もステムも「無し」");
+            prepare (*p, stereo, noAux);
+            p->setPreviewPlaying (true);
+            render (*p, {}, 512);
+            check (! p->previewPlaying(), "打点もステムも無いときは、再生を押しても、すぐ止まる");
+
+            p->setStemFile (work.getChildFile ("no_such.wav"));
+            check (p->stemAudio() == nullptr && ! p->stemLoading() && p->stemMessage().contains (drum::utf8 ("見つからない")), "ステムが見つからないときは、知らせる: " + text (p->stemMessage()));
+            p->setPreviewSource (PreviewSource::stem);
+            p->editHits ([] (drum::Transcription& t) { t.add (0.01, drum::analysis::kick, 127); });
+            p->setPreviewPlaying (true);
+            const auto withoutStem = render (*p, {}, 4096);
+            check (peak (channel (withoutStem, 0)) > 0.01, "A を選んでいても、ステムが無ければ、キットの音を出す（無音にしない）");
+
+            // 長すぎるステム（10 分まで）: 8 kHz、8 bit、モノラルで 601 秒
+            juce::AudioBuffer<float> longBuffer (1, 8000 * 601);
+            longBuffer.clear();
+            const auto longFile = work.getChildFile ("long.wav");
+            writeWav (longFile, longBuffer, 8000.0, 8);
+            p->setStemFile (longFile);
+            pumpUntil ([&p] { return ! p->stemLoading(); });
+            check (p->stemAudio() == nullptr && p->stemMessage().contains (drum::utf8 ("長すぎる")), "長すぎるステムは断る: " + text (p->stemMessage()));
+            work.getChildFile ("not_audio.wav").replaceWithText ("hello");
+            p->setStemFile (work.getChildFile ("not_audio.wav"));
+            pumpUntil ([&p] { return ! p->stemLoading(); });
+            check (p->stemAudio() == nullptr && p->stemMessage().isNotEmpty(), "音声でないファイルは断る: " + text (p->stemMessage()));
+
+            // 続けて選び直す: 最後に選んだものが残る。読み込みの途中で閉じても、待たされない
+            const auto bigBuffer = makeStem (120.0, sampleRate, 2, 77);
+            const auto bigFile = work.getChildFile ("big.wav");
+            writeWav (bigFile, bigBuffer, sampleRate, 16);
+            p->setStemFile (bigFile);
+            p->setStemFile (stemFile);
+            const bool settled = pumpUntil ([&p] { return p->stemAudio() != nullptr; });
+            check (settled && p->stemAudio()->file == stemFile && p->stemMessage().isEmpty(), "続けて選び直すと、最後に選んだステムが載る");
+            auto closing = makeProcessor (bareKitJson);
+            closing->setStemFile (bigFile);
+            const auto start = juce::Time::getMillisecondCounterHiRes();
+            closing = nullptr;
+            const double closeSeconds = (juce::Time::getMillisecondCounterHiRes() - start) / 1000.0;
+            check (closeSeconds < 2.0, "120 秒のステムを読んでいる途中で閉じても、すぐ閉じる（" + fixed (closeSeconds, 3) + " 秒）");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "11. MIDI の書き出し" << std::endl;
+        {
+            auto p = makeProcessor (kitJson);
+            prepare (*p, stereo, noAux);
+            render (*p, {}, 256);
+            check (p->hostTempo() <= 0.0 && juce::exactlyEqual (p->exportTempo(), 120.0), "ホストがテンポを知らせないときは、120 で書く");
+            const auto file120 = work.getChildFile ("export_120.mid");
+            juce::String error;
+            check (p->exportMidi (file120, error) && readBytes (file120) == readBytes (kitFolder.getChildFile ("hits.mid")),
+                   "手直しの前の打点を 120 で書くと、解析が書いた hits.mid と同じバイト列");
+
+            FixedTempo tempo (140.0);
+            p->setPlayHead (&tempo);
+            render (*p, {}, 256);
+            check (juce::exactlyEqual (p->hostTempo(), 140.0) && juce::exactlyEqual (p->exportTempo(), 140.0), "ホストのテンポ（140）を拾う");
+            p->editHits ([] (drum::Transcription& t) { t.add (4.321, drum::analysis::snare, 77); });
+            const auto dragged = p->exportMidiForDrag (error);
+            check (dragged != juce::File() && dragged.existsAsFile() && dragged.getParentDirectory() == kitFolder && dragged.getFileName().endsWith ("_140bpm.mid"),
+                   "ドラッグ用の MIDI は、キットのフォルダに、テンポの入った名前で書く: " + text (dragged.getFileName()));
+            juce::MidiFile midi;
+            {
+                juce::FileInputStream in (dragged);
+                midi.readFrom (in);
+            }
+            const auto current = *p->transcription().hits();
+            std::vector<juce::int64> ticks;
+            int tempoMicros = 0;
+            for (int t = 0; t < midi.getNumTracks(); ++t)
+                for (int i = 0; i < midi.getTrack (t)->getNumEvents(); ++i)
+                {
+                    const auto& m = midi.getTrack (t)->getEventPointer (i)->message;
+                    if (m.isNoteOn())
+                        ticks.push_back ((juce::int64) std::llround (m.getTimeStamp()));
+                    if (m.isTempoMetaEvent())
+                        tempoMicros = juce::roundToInt (m.getTempoSecondsPerQuarterNote() * 1.0e6);
+                }
+            bool ticksOk = ticks.size() == current.size();
+            for (size_t i = 0; ticksOk && i < current.size(); ++i)
+                ticksOk = ticks[i] == (juce::int64) std::nearbyint (current[i].time * 140.0 / 60.0 * 960.0);
+            check (midi.getTimeFormat() == 960 && tempoMicros == 428571 && ticksOk,
+                   "テンポ 140、1 拍 960 で、打の位置は 時刻 × 140 ÷ 60 × 960 の拍（140 のプロジェクトに置くと、元の時刻に重なる）");
+            HitList back;
+            check (drum::readHitsMidi (dragged, back, error) && sameHits (back, current, 4.0e-4), "書いた MIDI を読み直すと、同じ打点（時刻の差は、刻みの半分 0.22 ms と、テンポの丸めの分まで）");
+
+            // キットのフォルダに書けないとき（ここでは、同じ名前のフォルダを置いて、書けなくする）は、一時フォルダに書く
+            dragged.deleteFile();
+            dragged.createDirectory();
+            const auto fallback = p->exportMidiForDrag (error);
+            check (fallback != juce::File() && fallback.existsAsFile() && fallback.getParentDirectory() != kitFolder && fallback.getFileName() == dragged.getFileName()
+                       && readBytes (fallback).size() > 100,
+                   "キットのフォルダに書けないときは、一時フォルダに書く: " + text (fallback.getFullPathName()));
+            fallback.deleteFile();
+            dragged.deleteRecursively();
+
+            FixedTempo odd (97.5);
+            p->setPlayHead (&odd);
+            render (*p, {}, 256);
+            const auto oddFile = p->exportMidiForDrag (error);
+            check (oddFile.getFileName().endsWith ("_97.50bpm.mid"), "半端なテンポは、小数 2 桁で名前に入れる: " + text (oddFile.getFileName()));
+            p->setPlayHead (nullptr);
+
+            auto builtIn = std::make_unique<Processor>();
+            error = {};
+            const bool wroteEmpty = builtIn->exportMidi (work.getChildFile ("empty.mid"), error);
+            check (! wroteEmpty && error.isNotEmpty() && ! work.getChildFile ("empty.mid").existsAsFile(), "打が無いときは、書かずに知らせる: " + text (error));
+            builtIn->editHits ([] (drum::Transcription& t) { t.add (0.5, drum::analysis::kick, 100); });
+            const auto temp = builtIn->exportMidiForDrag (error);
+            check (temp != juce::File() && temp.existsAsFile() && temp.getFileName() == "drums_120bpm.mid", "仮の音のキットのときは、一時フォルダに書く: " + text (temp.getFullPathName()));
+            temp.deleteFile();
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "12. 画面からの試し打ち" << std::endl;
+        {
+            auto p = makeProcessor (bareKitJson);
+            prepare (*p, stereo, noAux);
+            p->audition (38, 90);
+            p->audition (49, 127);
+            const auto out = render (*p, {}, 8192);
+            auto host = makeProcessor (bareKitJson);
+            prepare (*host, stereo, noAux);
+            const auto want = render (*host, { { 0, 38, 90 }, { 0, 49, 127 } }, 8192);
+            check (maxDiff (out, want) <= 0.0 && peak (channel (out, 0)) > 0.1, "試し打ちは、次のブロックの頭で、MIDI のノートと同じに鳴る（差 " + sci (maxDiff (out, want)) + "）");
+            // 受け渡しの入れ物（64 個）より多く頼んでも、こわれない（入らない分は捨てる）。その後も、ふつうに鳴る
+            auto flooded = makeProcessor (bareKitJson);
+            prepare (*flooded, stereo, noAux);
+            for (int i = 0; i < 200; ++i)
+                flooded->audition (36, 100);
+            render (*flooded, {}, 44100);
+            flooded->audition (38, 90);
+            flooded->audition (49, 127);
+            auto host2 = makeProcessor (bareKitJson);
+            prepare (*host2, stereo, noAux);
+            render (*host2, { { 0, 36, 100 } }, 44100);
+            const auto afterFlood = render (*flooded, {}, 8192);
+            const auto wantAfterFlood = render (*host2, { { 0, 38, 90 }, { 0, 49, 127 } }, 8192);
+            check (maxDiff (afterFlood, wantAfterFlood) <= 0.0 && peak (channel (afterFlood, 0)) > 0.1,
+                   "入れ物（64 個）より多く頼んでも、こわれない。その後の試し打ちも、同じに鳴る（差 " + sci (maxDiff (afterFlood, wantAfterFlood)) + "）");
+            auto quiet = makeProcessor (bareKitJson);
+            prepare (*quiet, stereo, noAux);
+            for (int i = 0; i < 64; ++i)
+                quiet->audition (36, 100);
+            juce::Thread::sleep (600);
+            check (peak (channel (render (*quiet, {}, 4096), 0)) <= 0.0, "音を鳴らす処理が止まっていた間（0.5 秒より前）の試し打ちは、後からまとめて鳴らさない");
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "13. 音を鳴らす処理を別のスレッドで回したまま、操作を重ねる" << std::endl;
+        {
+            auto p = makeProcessor (kitJson);
+            pumpUntil ([&p] { return p->stemAudio() != nullptr; });
+            prepare (*p, stereo, allAux);
+            const auto otherStem = work.getChildFile ("other_stem.wav");
+            writeWav (otherStem, makeStem (3.0, 48000.0, 1, 99), 48000.0, 16);
+
+            std::atomic<bool> stop { false };
+            std::atomic<int> blocks { 0 };
+            std::atomic<bool> finite { true };
+            std::thread audio ([&p, &stop, &blocks, &finite]
+            {
+                const int channels = p->getTotalNumOutputChannels();
+                juce::AudioBuffer<float> buffer (channels, 256);
+                juce::MidiBuffer midi;
+                while (! stop.load())
+                {
+                    midi.clear();
+                    if (blocks.load() % 50 == 0)
+                        midi.addEvent (juce::MidiMessage::noteOn (10, 36, (juce::uint8) 100), 3);
+                    {
+                        const AllocationWatch watch;
+                        p->processBlock (buffer, midi);
+                    }
+                    for (int ch = 0; ch < channels; ++ch)
+                        if (! std::isfinite (buffer.getMagnitude (ch, 0, 256)) || buffer.getMagnitude (ch, 0, 256) > 8.0f)
+                            finite.store (false);
+                    blocks.fetch_add (1);
+                }
+            });
+            std::atomic<bool> stopState { false };
+            std::atomic<int> stateRounds { 0 };
+            std::thread stateThread ([&p, &stopState, &stateRounds, &editedState]
+            {
+                // ホストによっては、状態の保存と復元を、別のスレッドから呼ぶ
+                while (! stopState.load())
+                {
+                    juce::MemoryBlock block;
+                    p->getStateInformation (block);
+                    if (stateRounds.load() % 4 == 3)
+                        p->setStateInformation (editedState.getData(), (int) editedState.getSize());
+                    stateRounds.fetch_add (1);
+                    std::this_thread::sleep_for (std::chrono::milliseconds (3));
+                }
+            });
+
+            // 操作は、決まった回数だけ回す（検査を付けたビルドは遅いので、時間では切らない。キットの差し替えも 6 回入る）
+            juce::Random random (4);
+            const int numRounds = 144;
+            int rounds = 0;
+            juce::String error;
+            p->setPreviewPlaying (true);
+            while (rounds < numRounds)
+            {
+                switch (rounds % 8)
+                {
+                    case 0: p->setPreviewSource (PreviewSource::stem); break;
+                    case 1: p->editHits ([&random] (drum::Transcription& t) { t.add (random.nextDouble() * 5.0, random.nextInt (5), 1 + random.nextInt (127)); }); break;
+                    case 2: p->seekPreview (random.nextDouble() * 4.0); break;
+                    case 3: p->setPreviewSource (PreviewSource::kit); break;
+                    case 4: p->editHits ([] (drum::Transcription& t) { if (t.size() > 0) t.remove (t.size() / 2); }); break;
+                    case 5: p->setStemFile (rounds % 16 == 5 ? otherStem : stemFile); break;
+                    case 6: p->setPreviewPlaying (true); p->audition (38, 100); break;
+                    case 7:
+                        if (rounds % 24 == 7)
+                            p->loadKit (rounds % 48 == 7 ? bareKitJson : kitJson, error);
+                        else
+                            p->editHits ([] (drum::Transcription& t) { t.undo(); });
+                        break;
+                    default: break;
+                }
+                ++rounds;
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (5);
+            }
+            stopState.store (true);
+            stateThread.join();
+            stop.store (true);
+            audio.join();
+            pumpUntil ([] { return false; }, 100); // 残っている知らせ（ステムの読み込み、状態の読み込み）を流す
+            check (finite.load() && blocks.load() > 100 && rounds == numRounds && stateRounds.load() > 20,
+                   "こわれない、音が数でない値にならない（ブロック " + std::to_string (blocks.load()) + " 個、操作 " + std::to_string (rounds) + " 回、状態の保存と復元 "
+                       + std::to_string (stateRounds.load()) + " 回）");
+            p->setPreviewPlaying (false);
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "14. 音を鳴らす処理の中の、メモリの確保と解放" << std::endl;
+       #if DRUM_WATCH_ALLOCATIONS
+        check (watchedAllocations.load() == 0 && watchedFrees.load() == 0,
+               "ここまでの processBlock の中で、メモリを確保も解放もしていない（確保 " + std::to_string (watchedAllocations.load()) + " 回、解放 "
+                   + std::to_string (watchedFrees.load()) + " 回）");
+        {
+            const AllocationWatch watch;
+            auto* leak = new int[16];
+            leak[0] = failures;
+            std::cout << "";
+            delete[] leak;
+        }
+        check (watchedAllocations.load() >= 1 && watchedFrees.load() >= 1, "見張りは働いている（わざと確保して解放すると、数える）");
+       #else
+        std::cout << "  （この環境では数えない: glibc の Linux で、検査を付けていないビルドだけ）" << std::endl;
+       #endif
+
+        std::cout << (failures == 0 ? "合格" : "不合格（× の数: " + std::to_string (failures) + "）") << std::endl;
+        return failures == 0 ? 0 : 1;
+    }
+}
+
+#if JUCE_WINDOWS
+int wmain (int argc, wchar_t** argv)
+{
+    juce::StringArray args;
+    for (int i = 1; i < argc; ++i)
+        args.add (juce::String (argv[i]));
+    return run (args);
+}
+#else
+int main (int argc, char** argv)
+{
+    juce::StringArray args;
+    for (int i = 1; i < argc; ++i)
+        args.add (juce::String::fromUTF8 (argv[i]));
+    return run (args);
+}
+#endif
