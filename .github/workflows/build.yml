@@ -60,13 +60,43 @@ jobs:
           Invoke-WebRequest -Uri "https://github.com/Tracktion/pluginval/releases/download/${{ env.PLUGINVAL_VERSION }}/pluginval_Windows.zip" -OutFile pluginval.zip
           Expand-Archive pluginval.zip -DestinationPath pluginval
 
+      # pluginval.exe は、ウィンドウを持つアプリ。PowerShell は、そういうプログラムを `&` だけで呼ぶと、終わるのを待たず、終了コードも
+      # 受け取らない。2026-12-06 まで、この段は pluginval が途中で落ちても緑のままだった（16 回のうち 2 回、「Automation」の途中で
+      # 落ちていた。原因は、解放した後のキットを読むこと。plugin/Source/SampleEngine.h の「キットの寿命」）。
+      # 出力をパイプに通して終わるのを待ち、終了コードが 0 で、出力に「SUCCESS」の行があることの両方を確かめる。
+      # 最初に、無いプラグインを検査させて、この確かめ方が失敗を拾えることを確かめる。本番は、乱数の種を変えて 3 回:
+      # 落ちた 2 回の種（0xfced9d、0x1fe51d6）と、毎回違う種
       - name: Run pluginval
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Continue"
           $vst3 = "build/DrumSamplerPlugin_artefacts/${{ env.BUILD_TYPE }}/VST3/DrumSamplerPlugin.vst3"
           New-Item -ItemType Directory -Force -Path pluginval-logs | Out-Null
-          & "pluginval/pluginval.exe" --strictness-level ${{ env.PLUGINVAL_STRICTNESS }} --validate-in-process --timeout-ms 120000 --output-dir pluginval-logs --validate $vst3
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          function Invoke-Pluginval([string] $plugin, [string] $name, [string[]] $extra) {
+            $log = "pluginval-logs/console_$name.txt"
+            & "pluginval/pluginval.exe" --strictness-level ${{ env.PLUGINVAL_STRICTNESS }} --validate-in-process --timeout-ms 120000 --output-dir pluginval-logs @extra --validate $plugin 2>&1 | Tee-Object -FilePath $log | Out-Host
+            $code = $LASTEXITCODE
+            $success = [bool] (Select-String -Path $log -Pattern '^\s*SUCCESS\s*$' -Quiet)
+            Write-Host "pluginval ($name): exit code $code, SUCCESS line: $success"
+            return ($code -eq 0) -and $success
+          }
+          if (Invoke-Pluginval "build/no_such_plugin.vst3" "negative_control" @()) {
+            Write-Host "::error::pluginval の失敗を拾えていない（無いプラグインの検査が、成功の扱いになった）"
+            exit 1
+          }
+          $runs = @(
+            @{ name = "seed_fced9d"; extra = @("--random-seed", "0xfced9d") },
+            @{ name = "seed_1fe51d6"; extra = @("--random-seed", "0x1fe51d6") },
+            @{ name = "random_seed"; extra = @() }
+          )
+          $failed = @()
+          foreach ($run in $runs) {
+            if (-not (Invoke-Pluginval $vst3 $run.name $run.extra)) { $failed += $run.name }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "::error::pluginval が SUCCESS で終わらなかった: $($failed -join ', ')"
+            exit 1
+          }
 
       # 同じキットと打点から、C++ のエンジン（SampleEngine と Mixer）と Python の参照実装（render_midi、render_mix）が同じ音を出すか。
       # 鳴らし方だけと、ミキサーの設定 3 通り（EQ・コンプ・音量・定位、ミュートとソロ）
