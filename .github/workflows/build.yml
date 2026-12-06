@@ -1,5 +1,7 @@
 # プラグインのビルドと pluginval による検査（Phase 0 から）。
-# Windows が本線（計画書 3.7）。Linux はコンパイルの確認、macOS は Phase 5 に備えた確認だけ。
+# Windows が本線（計画書 3.7）。Linux は開発環境（クラウド）と同じ結果になることの確認、macOS は Phase 5 に備えたコンパイルの確認だけ。
+# Windows と Linux では、エンジンとミキサーを Python の参照実装と突き合わせ（engine_parity）、プロセッサーのパラメータ・個別出力・
+# 状態の保存を画面なしで確かめる（PluginMixTest）。
 name: build
 
 on:
@@ -21,6 +23,8 @@ jobs:
     # windows-latest は Windows Server 2025 + Visual Studio 2026 で、"Visual Studio 17 2022" が無い（2026-10-23 確認）。
     # 開発環境（VS 2022）に合わせて windows-2022 を使う。
     runs-on: windows-2022
+    env:
+      PYTHONUTF8: "1" # スクリプトの日本語の出力を、コンソールの文字コードに依らず書けるようにする
     steps:
       - uses: actions/checkout@v4
 
@@ -37,7 +41,7 @@ jobs:
         run: cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
 
       - name: Build
-        run: cmake --build build --config ${{ env.BUILD_TYPE }} --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone
+        run: cmake --build build --config ${{ env.BUILD_TYPE }} --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest PluginMixTest
 
       # 解析に使う ONNX Runtime の DLL は、プラグインの本体の隣に置く（実行時に、そこから絶対パスで読み込む。無いと、解析だけが失敗する）。
       # ビルドが置けているかを確かめる（VST3 は .vst3 のフォルダの中）
@@ -64,6 +68,27 @@ jobs:
           & "pluginval/pluginval.exe" --strictness-level ${{ env.PLUGINVAL_STRICTNESS }} --validate-in-process --timeout-ms 120000 --output-dir pluginval-logs --validate $vst3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      # 同じキットと打点から、C++ のエンジン（SampleEngine と Mixer）と Python の参照実装（render_midi、render_mix）が同じ音を出すか。
+      # 鳴らし方だけと、ミキサーの設定 3 通り（EQ・コンプ・音量・定位、ミュートとソロ）
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Engine and mixer parity (C++ vs Python)
+        shell: pwsh
+        run: |
+          pip install -r analysis/requirements.txt
+          python analysis/make_demo_kit.py build/demo_kit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python analysis/engine_parity.py run build/demo_kit build/parity --tool "build/KitRenderTest_artefacts/${{ env.BUILD_TYPE }}/KitRenderTest.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # プロセッサーを画面なしで動かす: パラメータ、出力の組み合わせ、個別出力、鳴っている途中の変更、状態の保存と復元、mix.json
+      - name: Plugin mixer (parameters, separate outputs, state)
+        shell: pwsh
+        run: |
+          & "build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest.exe" build/plugin_mix_test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Upload VST3
         uses: actions/upload-artifact@v4
         with:
@@ -85,7 +110,7 @@ jobs:
           if-no-files-found: ignore
 
   linux:
-    name: Linux (compile check)
+    name: Linux (build + engine and mixer checks)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -109,7 +134,7 @@ jobs:
         run: cmake -S plugin -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }}
 
       - name: Build
-        run: cmake --build build --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest
+        run: cmake --build build --target DrumSamplerPlugin_VST3 DrumSamplerPlugin_Standalone KitRenderTest PluginMixTest
 
       # Python が作った kit.json を C++ のエンジンが読んで鳴らせるか（解析 → 音源 の受け渡しの回帰テスト）
       - uses: actions/setup-python@v5
@@ -121,12 +146,14 @@ jobs:
           python analysis/make_demo_kit.py build/demo_kit
       - name: Render the demo kit with the C++ engine
         run: ./build/KitRenderTest_artefacts/${{ env.BUILD_TYPE }}/KitRenderTest build/demo_kit/kit.json build/demo_render.wav 6
-      # 同じキットと打点から、C++ のエンジンと Python の参照実装（render_midi）が同じ音を出すか（1 サンプル単位）
-      - name: Engine parity (C++ SampleEngine vs Python render_midi)
-        run: |
-          python analysis/engine_parity.py make build/demo_kit build/parity
-          ./build/KitRenderTest_artefacts/${{ env.BUILD_TYPE }}/KitRenderTest build/demo_kit/kit.json build/parity/cpp.wav --events build/parity/events.csv
-          python analysis/engine_parity.py check build/demo_kit build/parity
+      # 同じキットと打点から、C++ のエンジン（SampleEngine と Mixer）と Python の参照実装（render_midi、render_mix）が同じ音を出すか
+      # （1 サンプル単位）。鳴らし方だけと、ミキサーの設定 3 通り（EQ・コンプ・音量・定位、ミュートとソロ）
+      - name: Engine and mixer parity (C++ vs Python)
+        run: python analysis/engine_parity.py run build/demo_kit build/parity --tool ./build/KitRenderTest_artefacts/${{ env.BUILD_TYPE }}/KitRenderTest
+      # プロセッサーを画面なしで動かす: パラメータ、出力の組み合わせ、個別出力、鳴っている途中の変更、状態の保存と復元、mix.json、
+      # 音を鳴らす処理の中でメモリを確保しないこと（malloc の呼び出しを数える。Linux だけ）
+      - name: Plugin mixer (parameters, separate outputs, state, no allocation while processing)
+        run: ./build/PluginMixTest_artefacts/${{ env.BUILD_TYPE }}/PluginMixTest build/plugin_mix_test
 
   macos:
     name: macOS (compile check)

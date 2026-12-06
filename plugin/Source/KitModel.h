@@ -14,6 +14,14 @@
 //   - 各音は、打点の leadSeconds だけ前から始まる（立ち上がりは音の頭からこの位置。kit.json の lead_sec）。
 namespace kit
 {
+    // 種類（kick、snare、hihat、tom、cymbal）は、エンジンの中では 0〜4 の番号で扱う（解析の種類の番号と同じ順）。
+    // ミキサーのチャンネル（Mixer.h）も、この番号ごとに 1 つ。
+    constexpr int numStrips = 5;
+    /** 種類の名前（"kick" など。kit.json の種類の名前と同じ）。範囲の外なら空の文字列。 */
+    const char* stripName (int strip) noexcept;
+    /** 種類の名前 → 番号。知らない名前は −1。 */
+    int stripForClass (const juce::String& cls) noexcept;
+
     struct Sample
     {
         juce::AudioBuffer<float> buffer; // モノラル
@@ -25,6 +33,7 @@ namespace kit
     struct Part
     {
         juce::String cls;                 // kick / snare / hihat / tom / cymbal
+        int strip = -1;                   // 種類の番号（stripForClass。知らない種類は −1 で、鳴らさない）
         int midiNote = 36;                // GM ドラムマップの代表ノート
         bool choke = false;               // 同じ種類の次の打で前の音を止める（シンバル以外）
         std::vector<Sample> samples;      // ピークの小さい順（同じピークなら kit.json の順）

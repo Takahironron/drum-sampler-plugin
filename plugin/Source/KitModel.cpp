@@ -8,6 +8,21 @@
 
 namespace kit
 {
+    static constexpr const char* stripNames[numStrips] = { "kick", "snare", "hihat", "tom", "cymbal" };
+
+    const char* stripName (int strip) noexcept
+    {
+        return strip >= 0 && strip < numStrips ? stripNames[strip] : "";
+    }
+
+    int stripForClass (const juce::String& cls) noexcept
+    {
+        for (int i = 0; i < numStrips; ++i)
+            if (cls == stripNames[i])
+                return i;
+        return -1;
+    }
+
     const char* KitModel::classForNote (int n) noexcept
     {
         switch (n)
@@ -57,6 +72,7 @@ namespace kit
         part.levelHiDb = part.maxPeakDb;
         part.levelLoDb = juce::jmin (part.minPeakDb, part.maxPeakDb - KitModel::velocityRangeDb);
         part.midiNote = KitModel::noteForClass (part.cls);
+        part.strip = stripForClass (part.cls);
         part.choke = (part.cls != "cymbal");
     }
 

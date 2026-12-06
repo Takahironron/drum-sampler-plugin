@@ -7,10 +7,19 @@
 using drum::utf8;
 
 DrumSamplerAudioProcessor::DrumSamplerAudioProcessor()
-    : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
+    // 出力: メインと、種類ごとの個別の出力（並びは種類の番号の順。既定では無効で、使うときにホストが有効にする）
+    : AudioProcessor (BusesProperties()
+                          .withOutput ("Main", juce::AudioChannelSet::stereo(), true)
+                          .withOutput ("Kick", juce::AudioChannelSet::stereo(), false)
+                          .withOutput ("Snare", juce::AudioChannelSet::stereo(), false)
+                          .withOutput ("HiHat", juce::AudioChannelSet::stereo(), false)
+                          .withOutput ("Tom", juce::AudioChannelSet::stereo(), false)
+                          .withOutput ("Cymbal", juce::AudioChannelSet::stereo(), false)),
       state (*this, nullptr, "STATE", createLayout())
 {
     gainParam = state.getRawParameterValue ("gain");
+    for (int s = 0; s < kit::numStrips; ++s)
+        stripParams[(size_t) s] = drum::mix::attach (state, s);
     useBuiltInKit();
     analysisJob.onFinished = [this] (const drum::StemAnalysisResult& result) { analysisFinished (result); };
 }
@@ -24,19 +33,28 @@ juce::AudioProcessorValueTreeState::ParameterLayout DrumSamplerAudioProcessor::c
         juce::ParameterID { "gain", 1 }, "Gain",
         juce::NormalisableRange<float> (-60.0f, 6.0f, 0.1f), 0.0f,
         juce::AudioParameterFloatAttributes().withLabel ("dB")));
+    drum::mix::addParameters (layout); // 種類ごとの音量・定位・EQ・コンプ・個別出力
     return layout;
 }
 
-void DrumSamplerAudioProcessor::useBuiltInKit()
+void DrumSamplerAudioProcessor::installBuiltInKit()
 {
+    // 仮の音（合成）を、いまのサンプリング周波数で作って鳴らす。プロジェクトに保存する状態（キットの場所）には触らない
     auto model = kit::KitModel::makeBuiltIn (currentSampleRate);
     previousKit = kitForDisplay;
     kitForDisplay = model;
     kitFile = juce::File();
     engine.setKit (model);
-    state.state.setProperty ("kitPath", "", nullptr);
     updateLatency();
     ++revisionCounter;
+}
+
+void DrumSamplerAudioProcessor::useBuiltInKit()
+{
+    // 利用者が仮の音を選んだ（か、仮の音で保存した状態を読んだ）: キットの場所を空にする
+    installBuiltInKit();
+    missingKit = {};
+    state.state.setProperty ("kitPath", "", nullptr);
 }
 
 void DrumSamplerAudioProcessor::updateLatency()
@@ -55,11 +73,53 @@ bool DrumSamplerAudioProcessor::loadKit (const juce::File& kitJson, juce::String
     previousKit = kitForDisplay;
     kitForDisplay = model;
     kitFile = kitJson;
+    missingKit = {};
     engine.setKit (model);
     state.state.setProperty ("kitPath", kitJson.getFullPathName(), nullptr);
     updateLatency();
     ++revisionCounter;
     return true;
+}
+
+// ---- ミックス ----
+
+juce::File DrumSamplerAudioProcessor::kitMixFile() const
+{
+    return kitFile != juce::File() ? kitFile.getSiblingFile ("mix.json") : juce::File();
+}
+
+bool DrumSamplerAudioProcessor::saveMixToKit (juce::String& error)
+{
+    const auto file = kitMixFile();
+    if (file == juce::File())
+    {
+        error = utf8 ("仮の音のキットには、保存する場所が無い（ステムを解析するか、kit.json を読んでから）");
+        return false;
+    }
+    if (! kit::saveMixFile (file, drum::mix::readMix (state), error))
+        return false;
+    ++revisionCounter;
+    return true;
+}
+
+bool DrumSamplerAudioProcessor::loadMixFromKit (juce::String& error)
+{
+    error = {};
+    const auto file = kitMixFile();
+    if (file == juce::File() || ! file.existsAsFile())
+        return false;
+    kit::MixSettings mix;
+    if (! kit::loadMixFile (file, mix, error))
+        return false;
+    drum::mix::applyMix (state, mix);
+    ++revisionCounter;
+    return true;
+}
+
+bool DrumSamplerAudioProcessor::separateOutputEnabled (int strip) const
+{
+    const auto* bus = getBus (false, 1 + strip);
+    return bus != nullptr && bus->isEnabled();
 }
 
 // ---- 解析（ステム → キット） ----
@@ -193,19 +253,74 @@ void DrumSamplerAudioProcessor::analysisFinished (const drum::StemAnalysisResult
     ++revisionCounter;
 }
 
-void DrumSamplerAudioProcessor::prepareToPlay (double sampleRate, int)
+void DrumSamplerAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     currentSampleRate = sampleRate;
     engine.prepare (sampleRate);
+    pushMixSettings (nullptr);
+    mixer.prepare (sampleRate, samplesPerBlock); // いまの設定と行き先から始める（動かしていく途中の値にしない）
+    masterGain.reset (sampleRate, 0.02);
+    masterGain.setCurrentAndTargetValue (masterGainNow());
     if (kitFile == juce::File() && kitForDisplay != nullptr && kitForDisplay->name() == "Built-in")
-        useBuiltInKit(); // 合成の仮の音はサンプリング周波数に合わせて作り直す
+        installBuiltInKit(); // 合成の仮の音はサンプリング周波数に合わせて作り直す（見つからなかったキットの場所は、覚えたまま）
     updateLatency();
 }
 
 bool DrumSamplerAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
-    const auto& out = layouts.getMainOutputChannelSet();
-    return out == juce::AudioChannelSet::mono() || out == juce::AudioChannelSet::stereo();
+    // メインはモノラルかステレオ。個別の出力は、無効か、モノラルか、ステレオ
+    const auto mono = juce::AudioChannelSet::mono();
+    const auto stereo = juce::AudioChannelSet::stereo();
+    const auto& main = layouts.getMainOutputChannelSet();
+    if (main != mono && main != stereo)
+        return false;
+    for (int i = 1; i < layouts.outputBuses.size(); ++i)
+    {
+        const auto& set = layouts.outputBuses.getReference (i);
+        if (! set.isDisabled() && set != mono && set != stereo)
+            return false;
+    }
+    return true;
+}
+
+float DrumSamplerAudioProcessor::masterGainNow() const noexcept
+{
+    // パラメータの値は 0.1 dB の刻みに丸めて使う（ホストが持つ値は、0 dB が -0.0000038 のように少しずれていることがある。
+    // そのまま使うと、既定の設定でも、音がちょうど 1 倍にならない）
+    return juce::Decibels::decibelsToGain (std::round (gainParam->load() * 10.0f) / 10.0f);
+}
+
+kit::Mixer::Destination DrumSamplerAudioProcessor::busDestination (juce::AudioBuffer<float>& buffer, int bus) const noexcept
+{
+    // その出力の、ブロックのバッファの中の場所。出力が無効（チャンネル数 0）なら、行き先なし
+    if (bus >= getBusCount (false))
+        return {};
+    const int channels = getChannelCountOfBus (false, bus);
+    const int offset = getChannelIndexInProcessBlockBuffer (false, bus, 0);
+    if (channels <= 0 || offset + channels > buffer.getNumChannels())
+        return {};
+    return { buffer.getWritePointer (offset), channels > 1 ? buffer.getWritePointer (offset + 1) : nullptr };
+}
+
+void DrumSamplerAudioProcessor::pushMixSettings (juce::AudioBuffer<float>* buffer) noexcept
+{
+    // パラメータ → ミキサーの設定と行き先。buffer があれば（processBlock）、その中の出力の場所も渡す
+    if (buffer != nullptr)
+        mixer.setOutput (0, busDestination (*buffer, 0));
+    for (int s = 0; s < kit::numStrips; ++s)
+    {
+        const auto& params = stripParams[(size_t) s];
+        mixer.setSettings (s, params.read());
+        // 個別の出力へ出すのは、利用者が選んでいて、ホストがその出力を有効にしているときだけ（無効ならメインに出す。音は消えない）
+        bool separate = params.isOn (drum::mix::Item::separateOut) && getChannelCountOfBus (false, 1 + s) > 0;
+        if (buffer != nullptr)
+        {
+            const auto own = busDestination (*buffer, 1 + s);
+            mixer.setOutput (1 + s, own);
+            separate = separate && own.left != nullptr;
+        }
+        mixer.setSeparate (s, separate);
+    }
 }
 
 void DrumSamplerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -213,25 +328,45 @@ void DrumSamplerAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, 
     juce::ScopedNoDenormals noDenormals;
     buffer.clear();
     engine.beginBlock();
+    pushMixSettings (&buffer);
+    mixer.applySettings();
 
     int pos = 0;
     const int total = buffer.getNumSamples();
     for (const auto meta : midi)
     {
-        const auto msg = meta.getMessage();
+        // ノートオン（強さ 1 以上）だけを拾う。juce::MidiMessage には直さない（長いメッセージ（SysEx）は、作るときにメモリを確保する）
+        if (meta.numBytes != 3 || (meta.data[0] & 0xf0) != 0x90 || meta.data[2] == 0)
+            continue;
         const int at = juce::jlimit (0, total, meta.samplePosition);
         if (at > pos)
         {
-            engine.render (buffer, pos, at - pos);
+            mixer.render (engine, pos, at - pos);
             pos = at;
         }
-        if (msg.isNoteOn())
-            engine.noteOn (msg.getNoteNumber(), (int) msg.getVelocity());
+        engine.noteOn (meta.data[1], meta.data[2]);
     }
     if (total > pos)
-        engine.render (buffer, pos, total - pos);
+        mixer.render (engine, pos, total - pos);
 
-    buffer.applyGain (juce::Decibels::decibelsToGain (gainParam->load()));
+    // 全体の音量は、メインの出力にだけ掛ける（個別の出力は、DAW の側で混ぜる）。動かしたときは 20 ms かけて変える
+    masterGain.setTargetValue (masterGainNow());
+    const int mainChannels = juce::jmin (getChannelCountOfBus (false, 0), buffer.getNumChannels());
+    if (masterGain.isSmoothing())
+    {
+        for (int i = 0; i < total; ++i)
+        {
+            const float g = masterGain.getNextValue();
+            for (int ch = 0; ch < mainChannels; ++ch)
+                buffer.getWritePointer (ch)[i] *= g;
+        }
+    }
+    else
+    {
+        const float g = masterGain.getTargetValue();
+        for (int ch = 0; ch < mainChannels; ++ch)
+            buffer.applyGain (ch, 0, total, g);
+    }
 }
 
 juce::AudioProcessorEditor* DrumSamplerAudioProcessor::createEditor()
@@ -253,12 +388,18 @@ void DrumSamplerAudioProcessor::setStateInformation (const void* data, int sizeI
         {
             state.replaceState (juce::ValueTree::fromXml (*xml));
             const auto path = state.state.getProperty ("kitPath").toString();
-            if (path.isNotEmpty())
+            juce::String error;
+            if (path.isEmpty())
             {
-                juce::String error;
-                const juce::File f (path);
-                if (! (f.existsAsFile() && loadKit (f, error)))
-                    useBuiltInKit();
+                useBuiltInKit(); // 仮の音で保存した状態
+            }
+            else if (! (juce::File::isAbsolutePath (path) && juce::File (path).existsAsFile() && loadKit (juce::File (path), error)))
+            {
+                // キットが見つからない（フォルダを動かした、別の PC で開いた、外付けのディスクをつないでいない）。仮の音で鳴らすが、
+                // 覚えていた場所（状態の kitPath）は残す（このまま保存し直しても、キットの場所を失わない。フォルダが戻れば、
+                // 次に開いたときに読める）
+                installBuiltInKit();
+                missingKit = path;
             }
         }
     }

@@ -79,6 +79,12 @@ set(DRUM_PLUGIN_SOURCES
     Source/BuiltInSounds.h
     Source/KitModel.cpp
     Source/KitModel.h
+    Source/MixFile.cpp
+    Source/MixFile.h
+    Source/MixParameters.cpp
+    Source/MixParameters.h
+    Source/Mixer.cpp
+    Source/Mixer.h
     Source/SampleEngine.cpp
     Source/SampleEngine.h
     Source/StemAnalysis.cpp
@@ -107,11 +113,13 @@ target_link_libraries(DrumSamplerPlugin PRIVATE
 drum_copy_onnxruntime(DrumSamplerPlugin_VST3)
 drum_copy_onnxruntime(DrumSamplerPlugin_Standalone)
 
-# DAW 無しでエンジンを通す確認用のコンソールプログラム（kit.json → WAV）
+# DAW 無しでエンジンとミキサーを通す確認用のコンソールプログラム（kit.json → WAV）
 juce_add_console_app(KitRenderTest PRODUCT_NAME "KitRenderTest")
 target_sources(KitRenderTest PRIVATE
     Tools/KitRenderTest.cpp
     Source/KitModel.cpp
+    Source/MixFile.cpp
+    Source/Mixer.cpp
     Source/SampleEngine.cpp
     Source/BuiltInSounds.cpp
 )
@@ -148,3 +156,13 @@ target_compile_definitions(PluginJobTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CUR
 target_link_libraries(PluginJobTest PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 drum_use_utf8(PluginJobTest)
 drum_copy_onnxruntime(PluginJobTest)
+
+# プラグインのプロセッサーを画面なしで動かして、ミキサーと出力まわりを通す確認用のコンソールプログラム:
+# 個別出力、音量・定位・ミュート・ソロ、EQ・コンプ、鳴っている途中の変更、状態の保存、mix.json、processBlock の中のメモリ確保。
+#   cmake --build build --target PluginMixTest
+juce_add_console_app(PluginMixTest PRODUCT_NAME "PluginMixTest")
+target_sources(PluginMixTest PRIVATE Tools/PluginMixTest.cpp ${DRUM_PLUGIN_SOURCES})
+target_compile_definitions(PluginMixTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=1 JucePlugin_Name="DrumSamplerPlugin")
+target_link_libraries(PluginMixTest PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+drum_use_utf8(PluginMixTest)
+drum_copy_onnxruntime(PluginMixTest)

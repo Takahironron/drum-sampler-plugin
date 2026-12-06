@@ -6,7 +6,7 @@ namespace kit
 {
     std::atomic<juce::int64> SampleVoice::counter { 0 };
 
-    void SampleVoice::start (const Sample* s, double hostRate, float g, int part) noexcept
+    void SampleVoice::start (const Sample* s, double hostRate, float g, int part, int strip) noexcept
     {
         sample = s;
         position = 0.0;
@@ -15,6 +15,7 @@ namespace kit
         chokeCountdown = -1;
         fadePos = 0;
         ownerPart = part;
+        stripIndex = strip;
         startOrder = ++counter;
     }
 
@@ -27,13 +28,12 @@ namespace kit
         fadeLength = juce::jmax (1, fadeSamples);
     }
 
-    void SampleVoice::render (juce::AudioBuffer<float>& out, int startSample, int numSamples) noexcept
+    void SampleVoice::render (float* dest, int numSamples) noexcept
     {
         if (sample == nullptr)
             return;
         const auto* src = sample->buffer.getReadPointer (0);
         const int n = sample->buffer.getNumSamples();
-        const int numCh = out.getNumChannels();
         for (int i = 0; i < numSamples; ++i)
         {
             const int idx = (int) position;
@@ -60,9 +60,7 @@ namespace kit
             }
             const float frac = (float) (position - idx);
             const float next = idx + 1 < n ? src[idx + 1] : 0.0f;
-            const float v = (src[idx] + (next - src[idx]) * frac) * g;
-            for (int ch = 0; ch < numCh; ++ch)
-                out.addSample (ch, startSample + i, v);
+            dest[i] += (src[idx] + (next - src[idx]) * frac) * g;
             position += increment;
         }
     }
@@ -109,7 +107,7 @@ namespace kit
         if (kit == nullptr)
             return;
         const Part* part = kit->partForNote (midiNote);
-        if (part == nullptr || part->samples.empty())
+        if (part == nullptr || part->samples.empty() || part->strip < 0)
             return;
         const int partIndex = (int) (part - kit->parts().data());
 
@@ -144,12 +142,14 @@ namespace kit
                 if (v.startedAt() < target->startedAt())
                     target = &v;
         }
-        target->start (&s, sampleRate, gain, partIndex);
+        target->start (&s, sampleRate, gain, partIndex, part->strip);
     }
 
-    void SampleEngine::render (juce::AudioBuffer<float>& out, int startSample, int numSamples) noexcept
+    void SampleEngine::renderParts (juce::AudioBuffer<float>& parts, int numSamples) noexcept
     {
+        jassert (parts.getNumChannels() >= numStrips && parts.getNumSamples() >= numSamples);
         for (auto& v : voices)
-            v.render (out, startSample, numSamples);
+            if (v.isActive())
+                v.render (parts.getWritePointer (v.strip()), numSamples);
     }
 }

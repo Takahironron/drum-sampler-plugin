@@ -1,5 +1,6 @@
-# 鳴らし方の参照実装（Python の render_midi）を変えたときに、C++ のエンジンと同じ音が出るかを確かめる。
-# プラグイン側（plugin/**）を変えたときは build.yml の Linux のジョブが同じ検査をする。
+# 鳴らし方の参照実装（Python の render_midi）と、ミキサーの参照実装（drumeval/mixer.py の render_mix）を変えたときに、
+# C++ のエンジン（SampleEngine と Mixer）と同じ音が出るかを確かめる。
+# プラグイン側（plugin/**）を変えたときは build.yml の Windows と Linux のジョブが同じ検査をする。
 name: engine-parity
 
 on:
@@ -8,6 +9,7 @@ on:
     paths:
       - "analysis/drumeval/extract.py"
       - "analysis/drumeval/labels.py"
+      - "analysis/drumeval/mixer.py"
       - "analysis/drumeval/synth.py"
       - "analysis/engine_parity.py"
       - "analysis/make_demo_kit.py"
@@ -16,6 +18,7 @@ on:
     paths:
       - "analysis/drumeval/extract.py"
       - "analysis/drumeval/labels.py"
+      - "analysis/drumeval/mixer.py"
       - "analysis/drumeval/synth.py"
       - "analysis/engine_parity.py"
       - "analysis/make_demo_kit.py"
@@ -24,7 +27,7 @@ on:
 
 jobs:
   parity:
-    name: C++ SampleEngine vs Python render_midi
+    name: C++ SampleEngine and Mixer vs Python render_midi and render_mix
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -51,10 +54,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Engine parity
+      - name: Engine and mixer parity
         run: |
           pip install -r analysis/requirements.txt
           python analysis/make_demo_kit.py build/demo_kit
-          python analysis/engine_parity.py make build/demo_kit build/parity
-          ./build/KitRenderTest_artefacts/Release/KitRenderTest build/demo_kit/kit.json build/parity/cpp.wav --events build/parity/events.csv
-          python analysis/engine_parity.py check build/demo_kit build/parity
+          python analysis/engine_parity.py run build/demo_kit build/parity --tool ./build/KitRenderTest_artefacts/Release/KitRenderTest

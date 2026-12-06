@@ -6,6 +6,8 @@
 #include <atomic>
 
 // 音を鳴らすエンジン（計画書のモジュール `Engine` の最小版: SampleVoice、強さに合う音の選択、チョーク）。
+// 鳴った音は、種類（kick、snare、hihat、tom、cymbal）ごとのモノラルの音として出す。その後の音量・定位・EQ・コンプと、
+// 出力への振り分けは Mixer（Mixer.h）がする。
 // 実時間の決まり: processBlock の中ではメモリ確保・ロック待ち・ファイル入出力をしない。
 //
 // 鳴らし方は Python の参照実装（analysis/drumeval/extract.py の `render_midi`）と同じで、1 サンプル単位で同じ結果になる
@@ -20,12 +22,14 @@ namespace kit
     class SampleVoice
     {
     public:
-        void start (const Sample* s, double hostRate, float gain, int ownerPart) noexcept;
+        void start (const Sample* s, double hostRate, float gain, int ownerPart, int strip) noexcept;
         // delaySamples 後から、fadeSamples かけて止める。すでに止めている途中なら何もしない
         void choke (int delaySamples, int fadeSamples) noexcept;
-        void render (juce::AudioBuffer<float>& out, int startSample, int numSamples) noexcept;
+        // dest（モノラル）の頭から numSamples の分だけ、この音を足す
+        void render (float* dest, int numSamples) noexcept;
         bool isActive() const noexcept { return sample != nullptr; }
         int owner() const noexcept { return ownerPart; }
+        int strip() const noexcept { return stripIndex; } // 種類の番号（KitModel.h の stripForClass）
         juce::int64 startedAt() const noexcept { return startOrder; }
 
         static std::atomic<juce::int64> counter;
@@ -39,6 +43,7 @@ namespace kit
         int fadePos = 0;
         int fadeLength = 1;
         int ownerPart = -1;
+        int stripIndex = 0;
         juce::int64 startOrder = 0;
     };
 
@@ -56,7 +61,9 @@ namespace kit
 
         // 音を鳴らすスレッドから。velocity は MIDI の強さ（1〜127）
         void noteOn (int midiNote, int velocity) noexcept;
-        void render (juce::AudioBuffer<float>& out, int startSample, int numSamples) noexcept;
+        // 鳴っている音を numSamples の分だけ進めて、種類ごとの音に足す（parts のチャンネル = 種類の番号、位置は頭から）。
+        // parts は numStrips 以上のチャンネルと、numSamples 以上の長さが要る
+        void renderParts (juce::AudioBuffer<float>& parts, int numSamples) noexcept;
         void beginBlock() noexcept; // 保留中のキットを取り込む
 
         std::shared_ptr<const KitModel> currentKit() const; // メッセージスレッド用（表示）
