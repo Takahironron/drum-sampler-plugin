@@ -80,7 +80,7 @@ def check_offsets(offsets: dict[str, tuple[float, float]]) -> dict[str, str]:
     """ずれの一覧（`read_offsets` の形）を同じ録音のまとまり（`recording_group`）の中で突き合わせ、midi_filename → 使わない理由を返す
     （使うものは空）。
 
-    使わないもの: 測れていない（確かさ 0。打が 5 未満か、読めなかった）、確かさが `MIN_SHARPNESS` 未満（山がはっきりしない）、
+    使わないもの: 測れていない（確かさ 0。音の長さの中の打が 5 未満か、読めなかった。E-GMD には、MIDI の打が全部音の終わりより後ろにある演奏がある）、確かさが `MIN_SHARPNESS` 未満（山がはっきりしない）、
     探す範囲の端（`OFFSET_EDGE_SEC` 以上）、まとまりの中で値が割れている（測れたもののうち、中央値の ±`GROUP_TOL_SEC` に入るものが
     `GROUP_AGREE` 未満。まとまりの全員を使わない）、まとまりの中央値から `GROUP_TOL_SEC` より離れている。
     測れたものが `GROUP_MIN` 本未満のまとまりは、突き合わせない。
