@@ -98,7 +98,7 @@ python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir dat
   (3) **にじみを自作の合成音にする**（`make_bleed_set.py`。ベース・撥弦・鍵盤・パッド・リード・声の母音と子音を合成する。音声の素材も既存の曲の MIDI も使わない。60 分ぶんで 1 分ほど）。
   どれも権利の明確な材料だけなので、**v6 は製品に入れられる**（E-GMD は CC BY 4.0。出典の表示が要る）。モデルの `.json` に、にじみのフォルダ、ずれを直した本数、使わなかった本数（`label_offsets_excluded`）、ノートの読み方（`egmd_note_map`）が残る。
 - それ以外の設定（8,000 本、16 エポック、GRU 160 × 2 層、EMA など）は v5 と同じ。7〜10 時間（夜に回す）。
-- 終わったら、E-GMD の test（`eval_egmd.py … crnn_egmd_v6.onnx`）と区分 A（`run_eval.py … --model analysis\models\crnn_egmd_v6.onnx --parts nmfd --render --tag v6`）で v5 と比べる。
+- 終わったら、4 節の 3 行（検証の分割でしきい値を選んで書く → test → v5 にも検証で選んだしきい値を当てる）と、区分 A（`run_eval.py … --model analysis\models\crnn_egmd_v6.onnx --parts nmfd --render --tag v6`）で v5 と比べる。
   v5 はにじみに区分 A そのもののステムを使っていたので、区分 A では v5 が有利な条件だった。v6 が区分 A で下がるなら、にじみの材料の差（Slakh などの CC BY の音を足すかは `ライセンス一覧.md` #15）。
 
 ### v5 まで（評価用）
@@ -124,13 +124,15 @@ python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir dat
 E-GMD の test 分割（正解は MIDI なので本当の F 値。ただし電子ドラムの音に対して）:
 
 ```
+python analysis\eval_egmd.py analysis\models\crnn_egmd_v6.onnx D:\data\e-gmd-v1.0.0 --split validation --max-tracks 160 --write-thresholds
 python analysis\eval_egmd.py analysis\models\crnn_egmd_v6.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --by-kit --worst 10 --diagnose --sweep
-python analysis\eval_egmd.py analysis\models\crnn_egmd_v6.onnx D:\data\e-gmd-v1.0.0 --split validation --max-tracks 160 --sweep
+python analysis\eval_egmd.py analysis\models\crnn_egmd_v5.onnx D:\data\e-gmd-v1.0.0 --split validation --max-tracks 160 --sweep
 ```
 
-- 1 行目が本番の数字。**「打をまとめた値」を主に見る**（全部の曲の打を足して数える）。上の表（曲ごとの平均）は、その種類の打が無い曲を 0 か 1 と数えるので、フィルのような短い曲に引かれる。v5 の基準は、曲ごとの平均で M0-1 0.819、打をまとめた値で 0.898（キック 0.971、スネア 0.855、ハイハット 0.868。`結果/2026-12-06_EGMD_v5の基準_直した正解での内訳.md`）。**この数字は 2026-12-18 の変更（正解の時刻が確かでない曲を外す、タンバリンをハイハットの正解に数える）の前のもの。新しい正解で測り直した v5 は、曲ごとの平均 0.819、打をまとめた値 0.892（キック 0.971、スネア 0.854、ハイハット 0.851。58 本。`結果/2026-12-18_EGMD_全体のずれ_と_正解の確かめ.md` の 9 節）。v6 はこちらと比べる。**
+- 1 行目（数分）: しきい値を選んで、モデルの設定（`.json` の `thresholds`）に書く。**しきい値は検証の分割で選ぶ**（test で選ぶと、test の数字が甘くなる。`--write-thresholds` は test の分割では止まる）。選び方は、種類ごとに、打をまとめた F が最も高い値（0.3〜0.8）。学習が選んだ値は、曲ごとの平均で選ぶので適合率の側に寄る（`結果/2026-12-06_EGMD_v5の基準_直した正解での内訳.md` の 4 節）。その値は `.json` の `thresholds_trained` に残る（戻すときは、その値を `thresholds` に書き戻す）。Python もプラグイン（C++）も `thresholds` を読むので、学習し直さずに替わる。
+- 2 行目が本番の数字（1 行目で書いたしきい値で測る）。**「打をまとめた値」を主に見る**（全部の曲の打を足して数える）。上の表（曲ごとの平均）は、その種類の打が無い曲を 0 か 1 と数えるので、フィルのような短い曲に引かれる。v5 の基準は、曲ごとの平均で M0-1 0.819、打をまとめた値で 0.898（キック 0.971、スネア 0.855、ハイハット 0.868。`結果/2026-12-06_EGMD_v5の基準_直した正解での内訳.md`）。**この数字は 2026-12-18 の変更（正解の時刻が確かでない曲を外す、タンバリンをハイハットの正解に数える）の前のもの。新しい正解で測り直した v5 は、曲ごとの平均 0.819、打をまとめた値 0.892（キック 0.971、スネア 0.854、ハイハット 0.851。58 本。`結果/2026-12-18_EGMD_全体のずれ_と_正解の確かめ.md` の 9 節）。v6 はこちらと比べる。**
 - `--by-kit` でキットごとの M0-1、`--worst 10` で低い曲（ずれ・確かさ・キットつき）、`--diagnose` で取りこぼしと誤検出の内訳、`--sweep` でしきい値ごとの F（曲ごとの平均と、打をまとめた値）。
-- 2 行目は、しきい値を選び直すためのもの。**しきい値は検証の分割で選ぶ**（test で選ぶと、test の数字が甘くなる）。出力の最後の「打をまとめた値が最も高いしきい値」が、モデルの設定（`.json` の `thresholds`）と違えば、書き換えるかを決める。しきい値は `.json` にあるので、学習し直さずに替えられる。
+- 3 行目は、比べ方をそろえるためのもの（v5 の `.json` は書き換えない）。v5 の基準（0.892）は、学習で選んだしきい値での数字。v5 にも検証の分割で選んだしきい値を当てた数字を出して、「モデルの差」と「しきい値の選び方の差」を分ける。ある種類の F は、その種類のしきい値だけで決まる（打は種類ごとに別に拾う）ので、どちらの組み合わせの数字も、test の `--sweep` の表から読める。
 
 区分 A の実ステム（疑似正解に対する目安）:
 

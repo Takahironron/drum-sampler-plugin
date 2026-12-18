@@ -42,7 +42,7 @@ pip install -r analysis/requirements-ml.txt
 | `make_bleed_set.py` | 学習の増強に使う「にじみ」（ドラム以外の楽器の音）を自作の合成音で作る（権利の明確な音だけ。製品に入れるモデル用） | `python analysis/make_bleed_set.py data/bleed_synth --minutes 60` |
 | `make_demo_kit.py` | 合成音からデモ用のキット（kit.json と WAV）を作る（プラグインの確認用） | `python analysis/make_demo_kit.py data/kits/demo` |
 | `train_transcriber.py` | 小さな CRNN を学習し ONNX に書き出す。合成データ（`--steps`）か E-GMD（`--egmd`）。`--finetune-stems` で実ステムの疑似ラベルに合わせる微調整（`--holdout all` で leave-one-out） | `python analysis/train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir data\stems --epochs 8 --out analysis/models/crnn_egmd_v1.onnx` |
-| `eval_egmd.py` | ONNX の採譜モデルを E-GMD の test 分割で測る（正解は MIDI） | `python analysis/eval_egmd.py analysis/models/crnn_egmd_v1.onnx D:\data\e-gmd-v1.0.0` |
+| `eval_egmd.py` | ONNX の採譜モデルを E-GMD の test 分割で測る（正解は MIDI）。`--split validation --write-thresholds` で、種類ごとに打をまとめた F が最も高いしきい値を選んで、モデルの `.json` に書く（学習が選んだ値は `thresholds_trained` に残る） | `python analysis/eval_egmd.py analysis/models/crnn_egmd_v1.onnx D:\data\e-gmd-v1.0.0` |
 | `transcribe_onnx.py` | ONNX の採譜モデルを ONNX Runtime で動かす | `python analysis/transcribe_onnx.py analysis/models/crnn_synth.onnx ステム.wav 推定.csv` |
 
 - 正解・推定の打点は CSV（`time_sec,class[,velocity]`）か MIDI（GM ドラムマップ、チャンネル10）。種類の名前は `drumeval/labels.py` の `FINE_TO_COARSE` を見る。採点では粗い5種（kick / snare / hihat / tom / cymbal）にまとめる。

@@ -135,6 +135,24 @@ def test_train_egmd_and_eval(tmp_path):
                        capture_output=True, text=True)
     assert r.returncode == 0 and "直さない（--no-label-offsets）" in r.stdout
 
+    # しきい値は検証の分割で選んで、モデルの設定に書く。test の分割では書かない。学習で選んだ値は残す（2 回書いても、最初の値のまま）
+    trained = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))["thresholds"]
+    r = subprocess.run([sys.executable, str(ev), str(out), str(root), "--split", "test", "--seconds", "5", "--write-thresholds"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--split validation で使う" in r.stderr
+    assert json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))["thresholds"] == trained
+    for _ in range(2):
+        r = subprocess.run([sys.executable, str(ev), str(out), str(root), "--split", "validation", "--seconds", "5", "--write-thresholds"],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert "しきい値ごとの F（打をまとめた値" in r.stdout and "モデルの設定（" in r.stdout and "thresholds_trained に残した" in r.stdout, r.stdout
+    meta = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["thresholds_trained"] == trained
+    assert meta["thresholds_chosen_on"]["split"] == "validation" and meta["thresholds_chosen_on"]["tracks"] == 1
+    assert set(meta["thresholds"]) == set(meta["classes"]) and all(t in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8) for t in meta["thresholds"].values())
+    from drumeval.infer import load_meta
+
+    assert load_meta(out)[2] == meta["thresholds"]  # 採譜（Python。C++ も同じ項目を読む）は、書いた値を使う
+
 
 def test_tracks_with_uncertain_label_times_are_not_used(tmp_path):
     """ずれの一覧で正解の時刻が確かでないトラック（drumeval.egmd.check_offsets）は、学習にも採点にも使わない。"""

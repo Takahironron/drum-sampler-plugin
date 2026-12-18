@@ -5,6 +5,7 @@
 
     python eval_egmd.py models/crnn_egmd_v1.onnx D:\\data\\e-gmd-v1.0.0 [--split test] [--max-tracks 60] [--seconds 30] [--no-label-offsets]
                         [--by-kit] [--worst 10] [--diagnose] [--sweep] [--min-velocity 40]
+    python eval_egmd.py models/crnn_egmd_v6.onnx D:\\data\\e-gmd-v1.0.0 --split validation --max-tracks 160 --write-thresholds
 
 E-GMD の正解の MIDI は、ファイルごとに音とずれていることがある（test 分割の 9% が 50 ms 以上 = 採点の許容を超える）。
 `egmd_offsets.py` で測った一覧（`label_offsets.csv`）が E-GMD のフォルダにあれば、ずれを直した正解で採点する。
@@ -18,12 +19,17 @@ E-GMD の正解の MIDI は、ファイルごとに音とずれていること�
 - 打をまとめた値（全部の曲の打を足して数える）と、正解の打の数、打のある曲の数。
 - 正解のずれが 10 ms 以上の曲と 10 ms 未満の曲の M0-1（直した後も「10 ms 以上」の側だけ低ければ、直し方が合っていない疑い）。
 - `--worst N`: M0-1 の低い曲を N 本、ずれ・確かさ・キットと一緒に。`--by-kit`: キットごとの M0-1。
+- `--write-thresholds`（検証の分割でだけ）: 種類ごとに、打をまとめた F が最も高いしきい値（0.3〜0.8）を選び、モデルの `.json` の
+  `thresholds` に書く（2026-12-18 から。学習が選ぶ値は曲ごとの平均で選ぶので、適合率の側に寄る）。学習で選んだ値は `thresholds_trained` に
+  残す（何度書いても、最初の値を残す。戻すときは、その値を `thresholds` に書き戻す）。Python も C++ も `thresholds` だけを読む。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -99,6 +105,21 @@ def _diagnose(ref, est, diag: dict, tol: float = 0.05) -> None:
                 d["fp_none"] += 1
 
 
+def write_thresholds(model: str | Path, chosen: dict[str, float], note: dict) -> tuple[Path, dict]:
+    """モデルの `.json` の `thresholds` を `chosen` で書き換える（`chosen` に無い種類は今の値のまま）。
+    学習で選んだ値は、最初に書くときだけ `thresholds_trained` に残す。返り値は json のパスと、学習で選んだ値。"""
+    path = Path(model).with_suffix(".json")
+    meta = json.loads(path.read_text(encoding="utf-8"))
+    current = meta.get("thresholds") or {c: float(meta.get("threshold", 0.5)) for c in meta["classes"]}
+    meta.setdefault("thresholds_trained", current)
+    new = {c: float(chosen.get(c, current.get(c, 0.5))) for c in meta["classes"]}
+    meta["thresholds"] = new
+    meta["threshold"] = float(np.mean(list(new.values())))  # 種類別の辞書に無い種類があったときの値（学習の書き出しと同じく平均）
+    meta["thresholds_chosen_on"] = note
+    path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return path, meta["thresholds_trained"]
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model")
@@ -115,8 +136,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sweep", action="store_true", help="しきい値 0.3〜0.8 で種類ごとの F を出す（曲ごとの平均と、打をまとめた値）。しきい値を選ぶのは検証の分割で（--split validation）")
     ap.add_argument("--min-velocity", type=int, default=0, help="この velocity 未満の正解の打を評価から外す（例: 40。ゴーストノートを除いた F 値）。"
                     "外した打に対応する推定（±50 ms）も数えない")
+    ap.add_argument("--write-thresholds", action="store_true",
+                    help="種類ごとに、打をまとめた F が最も高いしきい値を、モデルの .json に書く（--sweep を含む。--split validation でだけ使える）")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
+    if args.write_thresholds:
+        # しきい値は検証の分割で選ぶ（test で選ぶと、test の数字が良く見えるだけで、本当の良さが分からなくなる）。
+        # ゴーストノートを外した採点や、ずれを直さない正解では選ばない
+        if args.split != "validation" or args.min_velocity > 0 or args.no_label_offsets:
+            print("--write-thresholds は --split validation で使う（--min-velocity と --no-label-offsets とは一緒に使わない）", file=sys.stderr)
+            return 2
+        args.sweep = True
 
     ort = import_onnxruntime()
 
@@ -255,6 +285,17 @@ def main(argv: list[str] | None = None) -> int:
         best = {c: max(sweep_pooled, key=lambda t: _pooled_f(sweep_pooled[t][c])) for c in classes}
         print("打をまとめた値が最も高いしきい値: " + " ".join(f"{c} {best[c]:.1f}" for c in classes)
               + "（今のモデルの設定: " + (" ".join(f"{c} {thr.get(c, 0.5):.1f}" for c in classes) if isinstance(thr, dict) else f"{thr:.1f}") + "）")
+        if args.write_thresholds:
+            # 正解の打が 1 つも無い種類は、F で選べないので今の値のまま
+            chosen = {c: float(best[c]) for c in classes if sweep_pooled[best[c]][c][0] > 0}
+            note = {"split": args.split, "tracks": len(tracks), "seconds": args.seconds, "seed": args.seed,
+                    "rule": "種類ごとに、打をまとめた F が最も高いしきい値（0.3〜0.8）",
+                    "pooled_f": {c: round(_pooled_f(sweep_pooled[best[c]][c]), 4) for c in chosen}, "date": date.today().isoformat()}
+            path, trained = write_thresholds(args.model, chosen, note)
+            kept = [c for c in classes if c not in chosen]
+            print(f"モデルの設定（{path}）のしきい値を書き換えた: " + " ".join(f"{c} {best[c]:.1f}" for c in chosen)
+                  + (f"（正解の打が無いので今のまま: {', '.join(kept)}）" if kept else "")
+                  + "。学習で選んだ値（" + " ".join(f"{c} {float(v):.1f}" for c, v in trained.items()) + "）は thresholds_trained に残した")
     if args.diagnose:
         print("誤りの内訳（正解は MIDI。小さい打 = velocity < 40、同時 = 30 ms 以内にキックかスネア）:")
         for c, d in diag.items():
