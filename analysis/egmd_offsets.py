@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """E-GMD の正解（MIDI）と音の時刻のずれを、ファイルごとに測って一覧にする。
 
-E-GMD の配布物では、正解の MIDI と音がファイルごとに一定量ずれているものがある（2026-11-16、標本 67 本: 10 ms 以上が 34%、
-30 ms 以上が 15%、50 ms 以上が 7%、範囲は −73〜+119 ms。同じキットでもファイルによって違う）。ずれたままだと、
-採譜モデルは数フレームずれたラベルで学習し、採点（許容 ±50 ms）は正しい検出を誤りと数える。
+E-GMD の配布物では、正解の MIDI と音がファイルごとに一定量ずれているものがある（2026-12-18、全 45,537 本: 測れた 45,048 本のうち
+10 ms 以上が 18%、50 ms 以上が 3%）。ずれは演奏（同じ MIDI を 43 のキットで録ったもの）と録音のまとまり（キット 1〜44 と 51〜58）で決まり、
+キットでは決まらない。ずれたままだと、採譜モデルは数フレームずれたラベルで学習し、採点（許容 ±50 ms）は正しい検出を誤りと数える。
 
 使い方::
 
@@ -15,15 +15,18 @@ E-GMD の配布物では、正解の MIDI と音がファイルごとに一定�
         run_eval.py は、正解の打点にこの値を足して使う。
 
 - ずれ（offset_ms）は「音が MIDI より何 ms 遅れているか」。正解の打点に足すと音に合う。測り方は `drumeval/align.py`
-  （音の立ち上がりの強さと打点の列の相互相関、±250 ms）。sharpness は山のはっきりさで、1.5 未満のものは使わない。
+  （音の立ち上がりの強さと打点の列の相互相関、±250 ms）。sharpness は山のはっきりさ。
+- 学習と採点は、正解の時刻が確かでないトラックを使わない（`drumeval.egmd.check_offsets`）: 打が少なくて測れない（5 未満）、
+  山がはっきりしない（sharpness 1.5 未満）、探す範囲の端、同じ演奏・同じ録音のまとまりの中で値が割れている、まとまりの中央値と
+  10 ms より離れている。最後の要約に、その本数が出る。
 - 時間の目安: 音 1 分あたり 0.2〜0.3 秒（1 プロセス）。E-GMD 全体（444 時間）で、4 プロセスなら 30〜40 分 ＋ 読み込み。
+  全部を測り終えた後に同じコマンドを走らせると、要約だけが出る（数秒）。
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import re
 import sys
 from pathlib import Path
 
@@ -40,12 +43,14 @@ SR = 22050  # ずれを測るときの sr（半分にしても結果の差は 0.
 
 def measure(audio: str, midi: str) -> tuple[float, float, int]:
     """1 トラックのずれ（ms）、確かさ、打の数。読めなければ (0, 0, 0)。"""
-    from drumeval.egmd import load_audio
-    from drumeval.labels import load_hits
+    from drumeval.egmd import EGMD_NOTE_MAP, load_audio
+    from drumeval.labels import load_hits_midi
 
     try:
         x = load_audio(audio, SR)
-        hits = load_hits(midi)
+        # 学習のラベルと同じ読み方（タンバリンの 54 も打に数える）。2026-12-18 より前に測った分は GM ドラムマップで読んだ（54 と 56 の打を
+        # 数えていない）が、測り直さなくてよい（ずれは同じ演奏の他のキットと突き合わせて確かめる。`check_offsets`）
+        hits = load_hits_midi(midi, note_map=EGMD_NOTE_MAP)
         off, sharp = label_offset(x, SR, hits)
     except Exception as e:  # noqa: BLE001  壊れたファイルで全体を止めない
         print(f"読めない: {audio}（{e}）", file=sys.stderr)
@@ -75,23 +80,29 @@ def summarize(offsets_ms: list[float], sharpness: list[float]) -> str:
 
 def sequence_of(key: str) -> str:
     """E-GMD の midi_filename から、演奏（元の MIDI。キット違いの録音で共通）の名前を取る: 末尾の「_キット番号」を外す。"""
-    m = re.match(r"^(.*)_(\d+)\.midi?$", key)
-    return m.group(1) if m else key
+    from drumeval.egmd import recording_group
+
+    return recording_group(key)[0]
 
 
 def structure(rows: list[tuple[str, str, float]]) -> list[str]:
-    """ずれが、演奏（元の MIDI）とキットのどちらで決まっているかの要約。`rows` は (演奏, キット, ずれ ms)。
+    """ずれが、演奏（元の MIDI）、録音のまとまり、キットのどれで決まっているかの要約。`rows` は (midi_filename, キット名, ずれ ms)。
 
-    組（同じ演奏、または同じキット。3 本以上あるもの）で分けたときに、ずれのばらつき（平均からの差の二乗和）のうち
-    組の平均で説明できる割合と、組の中での散らばり（組の中央値からの差の絶対値の中央値。組をまたいだ中央値）を出す。
+    組（同じ演奏、同じ演奏・同じ録音のまとまり（`drumeval.egmd.recording_group`）、同じキット。3 本以上あるもの）で分けたときに、
+    ずれのばらつき（平均からの差の二乗和）のうち組の平均で説明できる割合と、組の中での散らばり（組の中央値からの差の絶対値の中央値。
+    組をまたいだ中央値）を出す。
     """
+    from drumeval.egmd import recording_group
+
     lines: list[str] = []
     if len(rows) < 30:
         return lines
-    for label, idx in (("演奏（元の MIDI。キット違いの録音で共通）", 0), ("キット", 1)):
-        groups: dict[str, list[float]] = {}
+    for label, group_of in (("演奏（元の MIDI。キット違いの録音で共通）", lambda r: recording_group(r[0])[0]),
+                            ("演奏 × 録音のまとまり（キット 1〜44 と 51〜58）", lambda r: recording_group(r[0])),
+                            ("キット", lambda r: r[1])):
+        groups: dict = {}
         for r in rows:
-            groups.setdefault(r[idx], []).append(r[2])
+            groups.setdefault(group_of(r), []).append(r[2])
         big = [np.asarray(v) for v in groups.values() if len(v) >= 3]
         if len(big) < 2:
             continue
@@ -104,10 +115,31 @@ def structure(rows: list[tuple[str, str, float]]) -> list[str]:
     return lines
 
 
+def describe_checks(notes: dict[str, str], keys: list[str]) -> str:
+    """学習と採点に使わないトラック（`drumeval.egmd.check_offsets` の理由）の本数の要約。`keys` は数える対象（midi_filename）。"""
+    from drumeval.egmd import GROUP_TOL_SEC, recording_group
+
+    if not keys:
+        return ""
+    counts: dict[str, int] = {}
+    split_groups = set()
+    for k in keys:
+        note = notes.get(k, "")
+        if note:
+            counts[note] = counts.get(note, 0) + 1
+            if note == "まとまりの中で値が割れている":
+                split_groups.add(recording_group(k))
+    n = sum(counts.values())
+    detail = "、".join(f"{note} {c}" + (f"（{len(split_groups)} 組）" if note == "まとまりの中で値が割れている" else "")
+                      for note, c in sorted(counts.items(), key=lambda kv: -kv[1]))
+    return (f"正解の時刻が確かでないので、学習と採点に使わないもの {n} 本（{100.0 * n / len(keys):.1f}%）" + (f": {detail}" if detail else "")
+            + f"。同じ演奏・同じ録音のまとまりの中央値と {GROUP_TOL_SEC * 1000:.0f} ms 以内で合うものを使う")
+
+
 def run_dataset(root: Path, workers: int, split: str, max_tracks: int) -> int:
     from concurrent.futures import ProcessPoolExecutor
 
-    from drumeval.egmd import OFFSETS_CSV, find_index_csv, read_index, read_offsets
+    from drumeval.egmd import OFFSETS_CSV, check_offsets, find_index_csv, read_index, read_offsets
 
     base = find_index_csv(root).parent
     out = base / OFFSETS_CSV
@@ -136,7 +168,10 @@ def run_dataset(root: Path, workers: int, split: str, max_tracks: int) -> int:
     allv = read_offsets(base)
     keys = [t.key for t in tracks if t.key in allv]
     print(summarize([allv[k][0] * 1000 for k in keys], [allv[k][1] for k in keys]))
-    for line in structure([(sequence_of(t.key), t.kit or "?", allv[t.key][0] * 1000) for t in tracks if t.key in allv and allv[t.key][1] >= MIN_SHARPNESS]):
+    for line in structure([(t.key, t.kit or "?", allv[t.key][0] * 1000) for t in tracks if t.key in allv and allv[t.key][1] >= MIN_SHARPNESS]):
+        print(line)
+    line = describe_checks(check_offsets(allv), keys)
+    if line:
         print(line)
     return 0
 

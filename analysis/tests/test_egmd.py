@@ -136,6 +136,43 @@ def test_train_egmd_and_eval(tmp_path):
     assert r.returncode == 0 and "直さない（--no-label-offsets）" in r.stdout
 
 
+def test_tracks_with_uncertain_label_times_are_not_used(tmp_path):
+    """ずれの一覧で正解の時刻が確かでないトラック（drumeval.egmd.check_offsets）は、学習にも採点にも使わない。"""
+    import json
+
+    root = tmp_path / "egmd"
+    _fake_egmd(root)
+    tools = Path(__file__).resolve().parents[1]
+    r = subprocess.run([sys.executable, str(tools / "egmd_offsets.py"), str(root), "--workers", "1"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "学習と採点に使わないもの 0 本" in r.stdout
+    path = root / "label_offsets.csv"
+    with open(path, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    for row in rows:  # train の 1 本を、山がはっきりしないことにする
+        if row["midi_filename"] == "drummer1/session0/0.mid":
+            row["sharpness"] = "1.1"
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    r = subprocess.run([sys.executable, str(tools / "egmd_offsets.py"), str(root), "--workers", "1"], capture_output=True, text=True)
+    assert r.returncode == 0 and "学習と採点に使わないもの 1 本（25.0%）: 山がはっきりしない 1" in r.stdout, r.stdout
+
+    out = tmp_path / "m.onnx"
+    r = subprocess.run([sys.executable, str(tools / "train_transcriber.py"), "--egmd", str(root), "--epochs", "1", "--batch", "2", "--seconds", "3",
+                        "--chunks-per-track", "1", "--workers", "0", "--hidden", "16", "--val-tracks", "1", "--val-seconds", "5",
+                        "--max-tracks", "3", "--out", str(out)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "正解の時刻が確かでないので使わない: train と検証の分割の 1 本（山がはっきりしない 1）" in r.stdout and "E-GMD: 学習 2 本" in r.stdout, r.stdout
+    meta = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["label_offsets_excluded"] == 1 and meta["egmd_note_map"] == "54=hihat, 56=cymbal"
+
+    r = subprocess.run([sys.executable, str(tools / "eval_egmd.py"), str(out), str(root), "--split", "train", "--seconds", "5"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "正解の時刻が確かでないので採点しない: 1 本（山がはっきりしない 1）: drummer1/session0/0.mid" in r.stdout and "train 分割 2 本" in r.stdout, r.stdout
+
+
 def test_training_stops_when_label_offsets_are_only_partly_measured(tmp_path):
     """ずれの一覧が途中まで（例: test 分割だけ測った）か、無いとき、学習を始めない（測っていないトラックはずれたラベルのままになる）。"""
     root = tmp_path / "egmd"

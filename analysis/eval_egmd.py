@@ -10,6 +10,8 @@ E-GMD の正解の MIDI は、ファイルごとに音とずれていること�
 `egmd_offsets.py` で測った一覧（`label_offsets.csv`）が E-GMD のフォルダにあれば、ずれを直した正解で採点する。
 `--no-label-offsets` で直さない（v5 までの数字はこの状態）。両方を出して比べると、ずれの影響が分かる
 （v5: 直さない正解で M0-1 0.773、直した正解で 0.819）。
+正解の時刻が確かでないトラック（`drumeval.egmd.check_offsets`）は、選んだ後に外す（「採点しない」と出る。2026-12-18 から）。
+正解の打は `drumeval.egmd.EGMD_NOTE_MAP` で読む（タンバリン 54 はハイハット、カウベル 56 はシンバル。2026-12-18 から。それより前の数字は数えていない）。
 
 出力:
 - 種類ごとの P／R／F（曲ごとの値の平均。正解にも推定にも打の無い曲は 1 と数えるので、タムやシンバルは高く出る）と M0-1。
@@ -125,6 +127,10 @@ def main(argv: list[str] | None = None) -> int:
     rng = np.random.default_rng(args.seed)
     rng.shuffle(tracks)  # type: ignore[arg-type]
     tracks = tracks[: args.max_tracks]
+    # 正解の時刻が確かでないトラック（drumeval.egmd.check_offsets）は採点しない。選んだ後に外す（外す前と同じ曲の並びの部分集合になり、
+    # これまでの数字と比べやすい）。--no-label-offsets のときも外す（直す前と後を、同じ曲で比べる）
+    skipped = [t for t in tracks if t.offset_note]
+    tracks = [t for t in tracks if not t.offset_note]
     if not tracks:
         print("トラックが無い", file=sys.stderr)
         return 1
@@ -184,6 +190,13 @@ def main(argv: list[str] | None = None) -> int:
     print("正解の時刻のずれ: " + ("直さない（--no-label-offsets）" if args.no_label_offsets else
                            f"{n_shifted} / {len(tracks)} 本を 5 ms 以上直した（label_offsets.csv）" if n_shifted else
                            "直していない（label_offsets.csv が無い。python analysis/egmd_offsets.py <E-GMD のフォルダ> で作る）"))
+    if skipped:
+        reasons: dict[str, int] = {}
+        for t in skipped:
+            reasons[t.offset_note] = reasons.get(t.offset_note, 0) + 1
+        print(f"正解の時刻が確かでないので採点しない: {len(skipped)} 本（"
+              + "、".join(f"{k} {v}" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])) + "）: "
+              + "、".join(t.key for t in skipped[:10]) + (f" ほか {len(skipped) - 10} 本" if len(skipped) > 10 else ""))
     print(f"E-GMD {args.split} 分割 {len(tracks)} 本 × {args.seconds:.0f} 秒、しきい値 {thr}（特徴量: {cfg.n_mels} メル）"
           + (f"、velocity {args.min_velocity} 未満の打を除く" if args.min_velocity > 0 else ""))
     print(f"{'種類':8s} {'P':>6s} {'R':>6s} {'F':>6s}")

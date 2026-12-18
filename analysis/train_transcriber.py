@@ -234,6 +234,9 @@ def train_egmd(args) -> int:
     device = pick_device(args.device)
 
     tracks = read_index(args.egmd, use_offsets=not args.no_label_offsets)
+    # 正解の時刻が確かでないトラック（ずれの一覧を、同じ演奏・同じ録音のまとまりの中で突き合わせた結果。drumeval.egmd.check_offsets）は使わない
+    excluded = [t for t in tracks if t.offset_note and t.split in ("train", "validation")]
+    tracks = [t for t in tracks if not t.offset_note]
     train = [t for t in tracks if t.split == "train"]
     val = [t for t in tracks if t.split == "validation"] or [t for t in tracks if t.split == "test"]
     if not train:
@@ -261,6 +264,12 @@ def train_egmd(args) -> int:
                   "直さずに学習するなら --no-label-offsets を付ける（v5 まではこの状態）。", file=sys.stderr)
             return 1
         print(f"正解の時刻のずれの補正: 学習と検証の {len(train) + len(val)} 本のうち {n_shifted} 本を 5 ms 以上直す（label_offsets.csv）", flush=True)
+    if excluded:
+        reasons: dict[str, int] = {}
+        for t in excluded:
+            reasons[t.offset_note] = reasons.get(t.offset_note, 0) + 1
+        print(f"正解の時刻が確かでないので使わない: train と検証の分割の {len(excluded)} 本（"
+              + "、".join(f"{k} {v}" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])) + "）", flush=True)
     bleed = collect_bleed_files(args.bleed_dir) if args.bleed_dir else []
     kits = sorted({t.kit for t in train})
     print(f"E-GMD: 学習 {len(train)} 本（キット {len(kits)} 種）、検証 {len(val)} 本、にじみ用の音声 {len(bleed)} 本、device={device}", flush=True)
@@ -363,6 +372,8 @@ def train_egmd(args) -> int:
                          "delta": not args.no_delta, "weights": best_name, "ema": args.ema,
                          "bleed_files": len(bleed), "bleed_dir": str(args.bleed_dir or ""),  # にじみに使った音の出どころ（製品に入れるモデルは権利の明確な音だけ。R3）
                          "label_offsets_corrected": n_shifted,  # 正解の時刻のずれを直したトラックの数（0 なら直していない。v5 までは 0）
+                         "label_offsets_excluded": len(excluded),  # 正解の時刻が確かでないので使わなかった、train と検証の分割のトラックの数
+                         "egmd_note_map": "54=hihat, 56=cymbal",  # E-GMD のタンバリン（54）とカウベル（56）も正解に数えた（v5 までは数えていない）
                          "val_m0_1": best_m0, "val_scores": {str(k): v for k, v in scores.items()}, "seed": args.seed})
             model.to(device)
     log(f"終了。最良の検証 M0-1 {best_m0:.3f}（しきい値 {best_thr}）。モデル: {out}。ログ: {log_path}")
@@ -595,7 +606,7 @@ def finetune_stems(args) -> int:
     if args.egmd:
         import torch
 
-        tracks = read_index(args.egmd, use_offsets=not args.no_label_offsets)
+        tracks = [t for t in read_index(args.egmd, use_offsets=not args.no_label_offsets) if not t.offset_note]  # 正解の時刻が確かでないものは使わない
         tr = [t for t in tracks if t.split == "train"]
         va = [t for t in tracks if t.split == "validation"] or [t for t in tracks if t.split == "test"]
         rng.shuffle(tr)  # type: ignore[arg-type]

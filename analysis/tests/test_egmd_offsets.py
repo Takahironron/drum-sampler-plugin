@@ -70,6 +70,9 @@ def test_weak_estimates_are_not_applied(tmp_path):
         w.writerow(["drummer1/session1/b.midi", "40.0", "4.0", "50"])
     tracks = {Path(t.midi).stem: t for t in read_index(root)}
     assert tracks["a"].offset == 0.0 and abs(tracks["b"].offset - 0.040) < 1e-9 and tracks["c"].offset == 0.0
+    # 正解の時刻が確かでないものは、学習と採点に使わない（理由を持たせる）。一覧に無いもの（c）は空。直さずに読むときも同じものを外す
+    assert (tracks["a"].offset_note, tracks["b"].offset_note, tracks["c"].offset_note) == ("山がはっきりしない", "", "")
+    assert {Path(t.midi).stem: t.offset_note for t in read_index(root, use_offsets=False)}["a"] == "山がはっきりしない"
 
 
 def test_stems_mode_writes_label_offset_and_run_eval_uses_it(tmp_path, capsys):
@@ -132,11 +135,78 @@ def test_summary_reports_direction_tail_and_where_offsets_come_from():
 
     assert egmd_offsets.sequence_of("drummer1/session1/12_rock_120_beat_4-4_37.midi") == "drummer1/session1/12_rock_120_beat_4-4"
     assert egmd_offsets.sequence_of("drummer1/session1/a.midi") == "drummer1/session1/a.midi"
-    # 演奏ごとに決まるずれ（キットによらない）＋ 小さな測定の誤差
-    per_sequence = {f"seq{i}": float(rng.choice([0.0, 0.0, 15.0, -40.0, 80.0])) for i in range(12)}
-    rows = [(seq, f"kit{k}", off + float(rng.normal(0, 0.5))) for seq, off in per_sequence.items() for k in range(6)]
+    # 演奏と録音のまとまり（キット 1〜44 と 51〜58）ごとに決まるずれ（キットによらない）＋ 小さな測定の誤差。
+    # 3 つに 1 つの演奏は、2 つのまとまりの間でずれが違う
+    rows = []
+    for i in range(12):
+        a = float(rng.choice([0.0, 0.0, 15.0, -40.0, 80.0]))
+        b = a + (30.0 if i % 3 == 0 else 0.0)
+        for k in (1, 2, 3, 4, 5, 6, 51, 52, 53):
+            rows.append((f"drummer1/session1/{i}_rock_120_beat_4-4_{k}.midi", f"kit{k}", (a if k < 51 else b) + float(rng.normal(0, 0.5))))
     lines = egmd_offsets.structure(rows)
-    assert len(lines) == 2 and lines[0].startswith("演奏") and lines[1].startswith("キット")
+    assert len(lines) == 3 and lines[0].startswith("演奏（") and lines[1].startswith("演奏 × 録音のまとまり") and lines[2].startswith("キット")
     explained = [int(line.split("ばらつきの ")[1].split("%")[0]) for line in lines]
-    assert explained[0] >= 98 and explained[1] <= 10, lines
+    assert explained[1] >= 98 and explained[2] <= 10 and explained[0] < explained[1], lines
     assert egmd_offsets.structure(rows[:10]) == []  # 少なすぎるときは出さない
+
+
+def test_offsets_are_checked_within_the_same_performance_and_recording():
+    """ずれの一覧を、同じ演奏・同じ録音のまとまりの中で突き合わせ、正解の時刻が確かでないものを学習と採点から外す。"""
+    from drumeval.egmd import check_offsets, recording_group
+
+    assert recording_group("drummer1/session1/12_rock_120_beat_4-4_37.midi") == ("drummer1/session1/12_rock_120_beat_4-4", "1-44")
+    assert recording_group("drummer1/session1/12_rock_120_beat_4-4_51.midi") == ("drummer1/session1/12_rock_120_beat_4-4", "51-58")
+    assert recording_group("drummer1/session1/a.midi") == ("drummer1/session1/a.midi", "")
+
+    def key(perf: int, kit: int) -> str:
+        return f"drummer1/session1/{perf}_rock_120_beat_4-4_{kit}.midi"
+
+    off: dict[str, tuple[float, float]] = {}
+    # 演奏 1: キット 1〜44 の側は +30 ms でそろい、1 本だけ食い違う（+75 ms）。山がはっきりしないものと、測れていないものが 1 本ずつ。
+    # キット 51〜58 の側は、別の値（0 ms）でそろう（まとまりが違うので、食い違いではない）
+    for k in range(1, 11):
+        off[key(1, k)] = (0.030 + 0.0005 * (k % 3), 4.0)
+    off[key(1, 11)] = (0.075, 3.0)
+    off[key(1, 12)] = (0.150, 1.2)
+    off[key(1, 13)] = (0.0, 0.0)
+    for k in range(51, 59):
+        off[key(1, k)] = (0.0005 * (k % 2), 5.0)
+    # 演奏 2: 打が同じ間隔で並ぶフィル。キットによって選ぶ山が分かれる（+239.5 ms が 6 本、0 ms が 4 本）。多数決では直せないので、全員使わない
+    for k in range(1, 11):
+        off[key(2, k)] = (0.2395 if k <= 6 else 0.0, 3.0)
+    # 演奏 3: 測れたものが GROUP_MIN 本未満のまとまりは、突き合わせない。探す範囲の端のものは使わない
+    off[key(3, 1)], off[key(3, 2)], off[key(3, 3)] = (0.020, 3.0), (-0.060, 3.0), (0.245, 3.0)
+
+    notes = check_offsets(off)
+    assert notes[key(1, 11)] == "まとまりと食い違う" and notes[key(1, 12)] == "山がはっきりしない" and notes[key(1, 13)] == "打が少なくて測れない"
+    assert all(notes[key(1, k)] == "" for k in list(range(1, 11)) + list(range(51, 59)))
+    assert all(notes[key(2, k)] == "まとまりの中で値が割れている" for k in range(1, 11))
+    assert notes[key(3, 1)] == "" and notes[key(3, 2)] == "" and notes[key(3, 3)] == "探す範囲の端"
+
+    text = egmd_offsets.describe_checks(notes, list(off))
+    assert "使わないもの 14 本（41.2%）" in text, text
+    assert "まとまりの中で値が割れている 10（1 組）" in text and "まとまりと食い違う 1" in text and "打が少なくて測れない 1" in text
+    assert "10 ms 以内で合うものを使う" in text
+    assert egmd_offsets.describe_checks(notes, []) == ""
+
+
+def test_egmd_note_map_counts_tambourine_and_cowbell(tmp_path):
+    """E-GMD の MIDI は、パッドが鳴らす音に合わせてノート番号を書き換えてある。タンバリン（54。ハイハットのパッド）とカウベル（56。
+    タムのパッド）も正解の打に数える。GM ドラムマップ（区分 A の採点や、C++ と一致させた表が使う）は変えない。"""
+    import mido
+
+    from drumeval.egmd import EGMD_NOTE_MAP, Track
+    from drumeval.labels import GM_DRUM_MAP, to_coarse
+
+    path = tmp_path / "t.midi"
+    mid = mido.MidiFile(ticks_per_beat=480)
+    tr = mido.MidiTrack()
+    mid.tracks.append(tr)
+    for note in (36, 54, 56, 38):
+        tr.append(mido.Message("note_on", channel=9, note=note, velocity=100, time=240))
+        tr.append(mido.Message("note_off", channel=9, note=note, velocity=0, time=10))
+    mid.save(str(path))
+    assert [to_coarse(h.cls) for h in load_hits_midi(path)] == ["kick", "snare"]  # GM ドラムマップでは落ちる
+    track = Track(audio="", midi=str(path), split="test", duration=0.0, kit="Compact Lite (w/ Tambourine HH)", style="rock")
+    assert [to_coarse(h.cls) for h in track_hits(track)] == ["kick", "hihat", "cymbal", "snare"]
+    assert 54 not in GM_DRUM_MAP and 56 not in GM_DRUM_MAP and EGMD_NOTE_MAP[42] == GM_DRUM_MAP[42]
