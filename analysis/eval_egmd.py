@@ -4,7 +4,7 @@
 使い方::
 
     python eval_egmd.py models/crnn_egmd_v1.onnx D:\\data\\e-gmd-v1.0.0 [--split test] [--max-tracks 60] [--seconds 30] [--no-label-offsets]
-                        [--by-kit] [--worst 10] [--diagnose] [--sweep] [--min-velocity 40]
+                        [--by-kit] [--worst 10] [--diagnose] [--sweep] [--min-velocity 40] [--input-level peak:-15]
     python eval_egmd.py models/crnn_egmd_v6.onnx D:\\data\\e-gmd-v1.0.0 --split validation --max-tracks 160 --write-thresholds
 
 E-GMD の正解の MIDI は、ファイルごとに音とずれていることがある（test 分割の 9% が 50 ms 以上 = 採点の許容を超える）。
@@ -22,6 +22,8 @@ E-GMD の正解の MIDI は、ファイルごとに音とずれていること�
 - `--write-thresholds`（検証の分割でだけ）: 種類ごとに、打をまとめた F が最も高いしきい値（0.3〜0.95）を選び、モデルの `.json` の
   `thresholds` に書く（2026-12-18 から。学習が選ぶ値は曲ごとの平均で選ぶので、適合率の側に寄る）。学習で選んだ値は `thresholds_trained` に
   残す（何度書いても、最初の値を残す。戻すときは、その値を `thresholds` に書き戻す）。Python も C++ も `thresholds` だけを読む。
+- `--input-level 物差し:dBFS`（試し。2026-12-19）: 採点する区間の音量をそろえてから採譜する（`peak:-15` = 最大値を −15 dBFS に）。
+  モデルは音量をそろえずに対数メルを見るので、学習した音量から外れた音で、答えが変わる。プラグインには、まだ無い。
 """
 
 from __future__ import annotations
@@ -40,7 +42,7 @@ from drumeval import transcription_scores  # noqa: E402
 from drumeval.align import MIN_SHARPNESS  # noqa: E402
 from drumeval.egmd import estimate_offset, find_index_csv, load_audio, read_index, read_offsets, track_hits  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
-from drumeval.infer import import_onnxruntime, load_meta  # noqa: E402
+from drumeval.infer import import_onnxruntime, input_gain, load_meta, parse_input_level  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
 
 
@@ -138,13 +140,22 @@ def main(argv: list[str] | None = None) -> int:
                     "外した打に対応する推定（±50 ms）も数えない")
     ap.add_argument("--write-thresholds", action="store_true",
                     help="種類ごとに、打をまとめた F が最も高いしきい値を、モデルの .json に書く（--sweep を含む。--split validation でだけ使える）")
+    ap.add_argument("--input-level", default=None, metavar="物差し:dBFS",
+                    help="試し: 音量をそろえてから採譜する（例: peak:-15 = 採点する区間の最大値を −15 dBFS に。p95:-30 = 約 10 ms ごとの RMS の上から 5%% の値を"
+                         " −30 dBFS に）。既定はそろえない ＝ プラグインと同じ")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
+    if args.input_level:
+        try:
+            parse_input_level(args.input_level)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
     if args.write_thresholds:
         # しきい値は検証の分割で選ぶ（test で選ぶと、test の数字が良く見えるだけで、本当の良さが分からなくなる）。
-        # ゴーストノートを外した採点や、ずれを直さない正解では選ばない
-        if args.split != "validation" or args.min_velocity > 0 or args.no_label_offsets:
-            print("--write-thresholds は --split validation で使う（--min-velocity と --no-label-offsets とは一緒に使わない）", file=sys.stderr)
+        # ゴーストノートを外した採点や、ずれを直さない正解では選ばない。音量をそろえた採譜（試し）でも選ばない（プラグインは、そろえない）
+        if args.split != "validation" or args.min_velocity > 0 or args.no_label_offsets or args.input_level:
+            print("--write-thresholds は --split validation で使う（--min-velocity、--no-label-offsets、--input-level とは一緒に使わない）", file=sys.stderr)
             return 2
         args.sweep = True
 
@@ -179,6 +190,8 @@ def main(argv: list[str] | None = None) -> int:
     diag = {c: {"fn_quiet": 0, "fn_loud": 0, "fn_masked": 0, "fn_free": 0, "fp_other": {}, "fp_none": 0, "n_ref": 0, "n_est": 0} for c in ("hihat", "cymbal", "snare")}
     for tr in tracks:
         x = load_audio(tr.audio, cfg.sr, 0.0, args.seconds)
+        if args.input_level:
+            x = x * input_gain(x, cfg.hop, args.input_level)
         hits_all = [h for h in track_hits(tr) if h.time < x.size / cfg.sr]  # ずれの一覧があれば、直した時刻
         prob = sess.run(None, {sess.get_inputs()[0].name: log_mel(x, cfg)[None]})[0][0]
         est_all = pick_hits(prob, cfg, classes, thr)
@@ -228,7 +241,8 @@ def main(argv: list[str] | None = None) -> int:
               + "、".join(f"{k} {v}" for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])) + "）: "
               + "、".join(t.key for t in skipped[:10]) + (f" ほか {len(skipped) - 10} 本" if len(skipped) > 10 else ""))
     print(f"E-GMD {args.split} 分割 {len(tracks)} 本 × {args.seconds:.0f} 秒、しきい値 {thr}（特徴量: {cfg.n_mels} メル）"
-          + (f"、velocity {args.min_velocity} 未満の打を除く" if args.min_velocity > 0 else ""))
+          + (f"、velocity {args.min_velocity} 未満の打を除く" if args.min_velocity > 0 else "")
+          + (f"、入力の音量を {args.input_level} にそろえた（試し）" if args.input_level else ""))
     print(f"{'種類':8s} {'P':>6s} {'R':>6s} {'F':>6s}")
     for c in classes:
         print(f"{c:8s} {np.mean(per_class[c]['p']):6.3f} {np.mean(per_class[c]['r']):6.3f} {np.mean(per_class[c]['f']):6.3f}")

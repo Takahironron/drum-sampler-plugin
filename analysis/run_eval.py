@@ -167,7 +167,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                   model: str | None = None, render: bool = False, threshold: float | None = None, kit_size: str = "24",
                   choke: str = "all", start_sec: float | None = None, fit_fx: bool = False, fit_seconds: float = 20.0,
                   parts_mode: str = "sl", save_kit_dir: str | None = None, nmfd_residual: bool = True, nmfd_options: dict | None = None,
-                  nmfd_legacy: bool = False, tag: str = "") -> dict:
+                  nmfd_legacy: bool = False, tag: str = "", input_level: str | None = None) -> dict:
     wav = wav or find_stem(song_dir)
 
     def out_path(name: str) -> Path:
@@ -189,8 +189,9 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
     elif model:
         from drumeval.infer import transcribe_onnx
 
-        est = transcribe_onnx(x, sr, model, threshold)
-        row["est_source"] = Path(model).stem + ("" if threshold is None else f"@{threshold:g}")  # 既定は json の種類別しきい値
+        est = transcribe_onnx(x, sr, model, threshold, input_level)
+        # 既定は json の種類別しきい値。入力の音量をそろえた回（--input-level）は、名前に書く
+        row["est_source"] = Path(model).stem + ("" if threshold is None else f"@{threshold:g}") + (f"、入力 {input_level}" if input_level else "")
     else:
         est = transcribe(x, sr)
         row["est_source"] = "baseline"
@@ -672,6 +673,9 @@ def main(argv: list[str] | None = None) -> int:
                          "（leave-one-out の微調整モデルを曲ごとに使う。例: \"analysis\\models\\crnn_ft_v5_{id}.onnx\"。無い曲は飛ばす）")
     ap.add_argument("--render", action="store_true", help="聞き比べ用の WAV（original_cut / rerender_midi / rerender_midi_km / rerender_midi_k48 / rerender_parts / rerender_parts_3x3 / rerender_mix / rerender_self / kit_parts_audition）を各曲のフォルダに書く")
     ap.add_argument("--threshold", type=float, default=None, help="--model の打点のしきい値（既定はモデルの設定、0.5）")
+    ap.add_argument("--input-level", default=None, metavar="物差し:dBFS",
+                    help="試し: --model に渡す音の音量を、そろえてから採譜する（例: peak:-15 = 評価する区間の最大値を −15 dBFS に。p95:-30 = 約 10 ms ごとの RMS の"
+                         "上から 5%% の値を −30 dBFS に）。採譜だけに効く（切り出しと距離は、元の音量のまま）。既定はそろえない ＝ プラグインと同じ")
     ap.add_argument("--kit-size", default="24", help="キット（MIDI 用と方式 C）で種類ごとに残す音の数（既定 24）。種類別なら kick=48,snare=24,hihat=24,cymbal=24")
     ap.add_argument("--choke", choices=sorted(CHOKE_POLICIES), default="all", help="rerender_parts.wav に使うチョークの方針（表には 3 通りとも出る）")
     ap.add_argument("--only", default=None, help="曲 ID をコンマ区切りで指定すると、その曲だけ評価する（例: a01,a07）")
@@ -691,6 +695,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     if args.tag and not re.fullmatch(r"[A-Za-z0-9_-]+", args.tag):
         ap.error("--tag は英数字と _ - だけにする")
+    if args.input_level:
+        from drumeval.infer import parse_input_level
+
+        if not args.model:
+            ap.error("--input-level は --model と一緒に使う")
+        try:
+            parse_input_level(args.input_level)
+        except ValueError as e:
+            ap.error(str(e))
 
     stems_dir = Path(args.stems_dir)
     if not stems_dir.exists():
@@ -716,7 +729,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{song_id} ({f.name}) ...", file=sys.stderr)
         rows.append(evaluate_song(d, est, args.max_seconds, song_id=song_id, wav=f, model=model, render=args.render, threshold=args.threshold, kit_size=args.kit_size, choke=args.choke, start_sec=args.start,
                                   fit_fx=args.fit_fx, fit_seconds=args.fit_seconds, parts_mode=args.parts,
-                                  save_kit_dir=args.save_kit, nmfd_residual=not args.nmfd_no_residual, nmfd_legacy=args.nmfd_legacy, tag=args.tag))
+                                  save_kit_dir=args.save_kit, nmfd_residual=not args.nmfd_no_residual, nmfd_legacy=args.nmfd_legacy, tag=args.tag,
+                                  input_level=args.input_level))
     if args.json:
         import json
 
