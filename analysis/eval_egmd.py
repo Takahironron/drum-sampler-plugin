@@ -19,7 +19,7 @@ E-GMD の正解の MIDI は、ファイルごとに音とずれていること�
 - 打をまとめた値（全部の曲の打を足して数える）と、正解の打の数、打のある曲の数。
 - 正解のずれが 10 ms 以上の曲と 10 ms 未満の曲の M0-1（直した後も「10 ms 以上」の側だけ低ければ、直し方が合っていない疑い）。
 - `--worst N`: M0-1 の低い曲を N 本、ずれ・確かさ・キットと一緒に。`--by-kit`: キットごとの M0-1。
-- `--write-thresholds`（検証の分割でだけ）: 種類ごとに、打をまとめた F が最も高いしきい値（0.3〜0.8）を選び、モデルの `.json` の
+- `--write-thresholds`（検証の分割でだけ）: 種類ごとに、打をまとめた F が最も高いしきい値（0.3〜0.95）を選び、モデルの `.json` の
   `thresholds` に書く（2026-12-18 から。学習が選ぶ値は曲ごとの平均で選ぶので、適合率の側に寄る）。学習で選んだ値は `thresholds_trained` に
   残す（何度書いても、最初の値を残す。戻すときは、その値を `thresholds` に書き戻す）。Python も C++ も `thresholds` だけを読む。
 """
@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drumeval import transcription_scores  # noqa: E402
 from drumeval.align import MIN_SHARPNESS  # noqa: E402
 from drumeval.egmd import estimate_offset, find_index_csv, load_audio, read_index, read_offsets, track_hits  # noqa: E402
-from drumeval.features import log_mel, pick_hits  # noqa: E402
+from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
 from drumeval.infer import import_onnxruntime, load_meta  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
 
@@ -133,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--by-kit", action="store_true", help="キットごとの M0-1 も出す（電子系のキットが弱いかを見る）")
     ap.add_argument("--worst", type=int, default=0, metavar="N", help="M0-1 の低い曲を N 本、ずれ・確かさ・キットと一緒に出す（ずれの直し方が合っていない曲を探す）")
     ap.add_argument("--diagnose", action="store_true", help="ハイハットとシンバルの取りこぼし・誤検出の内訳（小さい打か、同時の打か、混同か）を出す")
-    ap.add_argument("--sweep", action="store_true", help="しきい値 0.3〜0.8 で種類ごとの F を出す（曲ごとの平均と、打をまとめた値）。しきい値を選ぶのは検証の分割で（--split validation）")
+    ap.add_argument("--sweep", action="store_true", help="しきい値 0.3〜0.95 で種類ごとの F を出す（曲ごとの平均と、打をまとめた値）。しきい値を選ぶのは検証の分割で（--split validation）")
     ap.add_argument("--min-velocity", type=int, default=0, help="この velocity 未満の正解の打を評価から外す（例: 40。ゴーストノートを除いた F 値）。"
                     "外した打に対応する推定（±50 ms）も数えない")
     ap.add_argument("--write-thresholds", action="store_true",
@@ -173,7 +173,7 @@ def main(argv: list[str] | None = None) -> int:
     per_track: list[tuple[float, str]] = []
     offsets = []
     by_kit: dict[str, list[float]] = {}
-    sweep: dict[float, dict[str, list[float]]] = {t: {c: [] for c in classes} for t in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8)}
+    sweep: dict[float, dict[str, list[float]]] = {t: {c: [] for c in classes} for t in THRESHOLD_GRID}
     sweep_pooled = {t: {c: [0, 0, 0] for c in classes} for t in sweep}  # 正解の打、推定の打、対応の付いた打
     by_type: dict[str, list[float]] = {"beat": [], "fill": []}
     diag = {c: {"fn_quiet": 0, "fn_loud": 0, "fn_masked": 0, "fn_free": 0, "fp_other": {}, "fp_none": 0, "n_ref": 0, "n_est": 0} for c in ("hihat", "cymbal", "snare")}
@@ -268,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.sweep:
         print("しきい値ごとの F（曲ごとの平均）:")
         for t, d in sweep.items():
-            print(f"  thr {t:.1f}: " + " ".join(f"{c} {np.mean(d[c]):.3f}" for c in classes))
+            print(f"  thr {t:g}: " + " ".join(f"{c} {np.mean(d[c]):.3f}" for c in classes))
 
         def _pooled_f(counts: list[int]) -> float:
             ref_n, est_n, hit_n = counts
@@ -280,22 +280,22 @@ def main(argv: list[str] | None = None) -> int:
         # 高いしきい値（誤検出が少ない方）に寄る
         print("しきい値ごとの F（打をまとめた値。P／R は種類の後ろのかっこの中）:")
         for t, d in sweep_pooled.items():
-            print(f"  thr {t:.1f}: " + " ".join(
+            print(f"  thr {t:g}: " + " ".join(
                 f"{c} {_pooled_f(d[c]):.3f}（{(d[c][2] / d[c][1] if d[c][1] else 0.0):.2f}／{(d[c][2] / d[c][0] if d[c][0] else 0.0):.2f}）" for c in classes))
         best = {c: max(sweep_pooled, key=lambda t: _pooled_f(sweep_pooled[t][c])) for c in classes}
-        print("打をまとめた値が最も高いしきい値: " + " ".join(f"{c} {best[c]:.1f}" for c in classes)
-              + "（今のモデルの設定: " + (" ".join(f"{c} {thr.get(c, 0.5):.1f}" for c in classes) if isinstance(thr, dict) else f"{thr:.1f}") + "）")
+        print("打をまとめた値が最も高いしきい値: " + " ".join(f"{c} {best[c]:g}" for c in classes)
+              + "（今のモデルの設定: " + (" ".join(f"{c} {thr.get(c, 0.5):g}" for c in classes) if isinstance(thr, dict) else f"{thr:g}") + "）")
         if args.write_thresholds:
             # 正解の打が 1 つも無い種類は、F で選べないので今の値のまま
             chosen = {c: float(best[c]) for c in classes if sweep_pooled[best[c]][c][0] > 0}
             note = {"split": args.split, "tracks": len(tracks), "seconds": args.seconds, "seed": args.seed,
-                    "rule": "種類ごとに、打をまとめた F が最も高いしきい値（0.3〜0.8）",
+                    "rule": f"種類ごとに、打をまとめた F が最も高いしきい値（{THRESHOLD_GRID[0]:g}〜{THRESHOLD_GRID[-1]:g}）",
                     "pooled_f": {c: round(_pooled_f(sweep_pooled[best[c]][c]), 4) for c in chosen}, "date": date.today().isoformat()}
             path, trained = write_thresholds(args.model, chosen, note)
             kept = [c for c in classes if c not in chosen]
-            print(f"モデルの設定（{path}）のしきい値を書き換えた: " + " ".join(f"{c} {best[c]:.1f}" for c in chosen)
+            print(f"モデルの設定（{path}）のしきい値を書き換えた: " + " ".join(f"{c} {best[c]:g}" for c in chosen)
                   + (f"（正解の打が無いので今のまま: {', '.join(kept)}）" if kept else "")
-                  + "。学習で選んだ値（" + " ".join(f"{c} {float(v):.1f}" for c, v in trained.items()) + "）は thresholds_trained に残した")
+                  + "。学習で選んだ値（" + " ".join(f"{c} {float(v):g}" for c, v in trained.items()) + "）は thresholds_trained に残した")
     if args.diagnose:
         print("誤りの内訳（正解は MIDI。小さい打 = velocity < 40、同時 = 30 ms 以内にキックかスネア）:")
         for c, d in diag.items():

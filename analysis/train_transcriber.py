@@ -19,7 +19,7 @@ E-GMD（実データ。CC BY 4.0。GPU があれば自動で使う）::
 
     python train_transcriber.py --finetune-stems data\\stems --init-from models/crnn_egmd_v5.pt --holdout all --egmd D:\\data\\e-gmd-v1.0.0 --out models/crnn_ft_v5.onnx
 
-- 検証: E-GMD の validation 分割から `--val-tracks` 本（先頭 `--val-seconds` 秒）で種類ごとの F 値を出し、しきい値 0.3〜0.8 のうち
+- 検証: E-GMD の validation 分割から `--val-tracks` 本（先頭 `--val-seconds` 秒）で種類ごとの F 値を出し、しきい値 0.3〜0.95 のうち
   種類ごとに F が最も高いものを選んで ONNX の設定（`thresholds`）に書く。M0-1（kick/snare/hihat の F の平均）が最良のエポックを残す。
 - 特徴量と形: 64 メル帯域、周波数方向の縮小 2 回（v3 で 96 メル・縮小 1 回を試したが効かなかった）。v4 から、対数メルの時間差分を
   2 つ目のチャンネルとしてモデルの中で作る（小さい打の立ち上がりを拾う）。
@@ -39,11 +39,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit, transcription_scores  # noqa: E402
-from drumeval.features import FeatureConfig, frame_targets, log_mel, pick_hits  # noqa: E402
+from drumeval.features import THRESHOLD_GRID, FeatureConfig, frame_targets, log_mel, pick_hits  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
 from drumeval.synth import render  # noqa: E402
 
-THRESHOLDS = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8)
+THRESHOLDS = THRESHOLD_GRID  # 0.3〜0.95（v6 までは 0.3〜0.8。v6 は 5 種類とも上限の 0.8 を選んだ）
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +116,7 @@ def score_examples(predict, examples: list[tuple[np.ndarray, list[Hit]]], cfg: F
 def format_scores(scores: dict, classes: tuple[str, ...]) -> str:
     lines = []
     for thr, f in scores.items():
-        lines.append(f"  thr {thr:.1f}: " + " ".join(f"{c} {f[c]:.3f}" for c in classes) + f"  M0-1 {f['m0_1']:.3f}")
+        lines.append(f"  thr {thr:g}: " + " ".join(f"{c} {f[c]:.3f}" for c in classes) + f"  M0-1 {f['m0_1']:.3f}")
     return "\n".join(lines)
 
 

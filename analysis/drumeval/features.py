@@ -75,6 +75,13 @@ def frame_targets(hits: list[Hit], n_frames: int, cfg: FeatureConfig, classes: t
     return y
 
 
+# しきい値の候補。学習の中の検証（train_transcriber.py）と、eval_egmd.py の --sweep／--write-thresholds が、同じものを使う。
+# 学習は、打のあるコマの誤差に重み（種類ごとに 4〜8 倍）を掛けるので、モデルの確率は高い側に寄る。正解のずれを直した v6 では、
+# 0.8 までの候補だと、5 種類のうち 4 種類が上限の 0.8 を選んだ（2026-12-19）ので、0.95 まで足した。
+# C++ の側には無い（プラグインは、モデルの .json に書いてある値を使うだけ）
+THRESHOLD_GRID = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95)
+
+
 def pick_hits(prob: np.ndarray, cfg: FeatureConfig, classes: tuple[str, ...], threshold: float | dict[str, float] = 0.5,
               min_gap_sec: float = 0.05) -> list[Hit]:
     """[frames, classes] の確率から打点を拾う（しきい値 ＋ 局所最大 ＋ 最小間隔）。`threshold` は種類ごとの辞書でもよい。"""

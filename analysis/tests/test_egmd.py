@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from drumeval import Hit  # noqa: E402
 from drumeval.egmd import EGMDChunks, augment, collect_bleed_files, estimate_offset, load_audio, read_index  # noqa: E402
-from drumeval.features import FeatureConfig  # noqa: E402
+from drumeval.features import THRESHOLD_GRID, FeatureConfig  # noqa: E402
 from drumeval.synth import render  # noqa: E402
 from make_eval_midi import STYLES, build_song  # noqa: E402
 
@@ -148,7 +148,7 @@ def test_train_egmd_and_eval(tmp_path):
     meta = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
     assert meta["thresholds_trained"] == trained
     assert meta["thresholds_chosen_on"]["split"] == "validation" and meta["thresholds_chosen_on"]["tracks"] == 1
-    assert set(meta["thresholds"]) == set(meta["classes"]) and all(t in (0.3, 0.4, 0.5, 0.6, 0.7, 0.8) for t in meta["thresholds"].values())
+    assert set(meta["thresholds"]) == set(meta["classes"]) and all(t in THRESHOLD_GRID for t in meta["thresholds"].values())
     from drumeval.infer import load_meta
 
     assert load_meta(out)[2] == meta["thresholds"]  # 採譜（Python。C++ も同じ項目を読む）は、書いた値を使う
