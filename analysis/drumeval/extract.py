@@ -225,7 +225,13 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
     E-GMD キック 4%／5% → 1%／1%、スネア 9%／5% → 8%／6%、ハイハット 15%／16% → 8%／10%。残るのは、小さい打（ゴーストノート）と、
     隣の打が 60 ms 以内にある打、スネアと同時に鳴るハイハット。ひな形との相関が 0.9 以上の打（キックの 9 割、スネアとハイハットの 5〜8 割）は、
     ずれるのが 1.4% 以下。
-    打が 4 つ未満の種類は従来の方法で合わせる。パートの無い種類、端の打、音の無い打は動かさない。
+    打が 4 つ未満の種類は従来の方法で合わせる。パートの無い種類、音の無い打は動かさない。
+
+    音の頭と終わりの間際の打（比べる区間が音の外に出る打）は、音の外を無音として比べる（2026-12-19。それまでは動かさなかった:
+    頭から 50 ms 以内と、終わりの 40 ms 以内）。ひな形は、窓が音の中に収まる打だけで作る。合わせた打点が音の頭より前に来る打
+    （音が、その打の途中から始まっている。パート分けの前ぶれが先に上がる種類では、頭ちょうどの打も）は、合わせなかったものとする。
+    見分けられないもの: 立ち上がりの鋭い音が途中から始まっていると、頭を立ち上がりとみなして合わせる。低い音が深く（数 ms）切れて
+    いると、包絡の次の山に合わせることがある（どちらも、音が打の途中から始まるステムでだけ起きる）。
 
     `stats`（空の dict を渡す）には、打ごとの `"corr"`（ひな形との相関の最大値、0〜1。合わせなかった打は None）を `hits` と同じ順で入れる。
     """
@@ -247,6 +253,10 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
             continue
         env, rate = _onset_envelope(x, sr)  # 1 ms の二乗平均を 0.25 ms 刻みで
         pre, post, span = int(0.03 * rate), int(post_sec * rate), int(search_sec * rate)
+        # 音の外は無音として扱う: 包絡の前後に 0 を足して、頭と終わりの間際の打も、ひな形と比べられるようにする（2026-12-19）。
+        # ここから先の位置は、足した `pad` 点だけ後ろへずれている
+        pad, n_real = pre + span, env.size
+        env = np.concatenate([np.zeros(pad), env, np.zeros(pad)])
         env_mark = env  # 立ち上がりの位置は、いつも包絡そのもので決める
         if shape == "rise":  # 立ち上がりの強さ（2 ms 前との差の正の部分）
             env = _rise_strength(env, rate)
@@ -262,7 +272,7 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
         margin = int(0.002 * rate)
         n_pre = np.clip(np.floor(gap_prev * rate) - margin, 0, pre).astype(int)  # 比べる区間（隣の同じ種類の打の手前まで）
         n_post = np.clip(np.floor(gap_next * rate) - margin, 0, post).astype(int)
-        orig = np.round(times * rate).astype(int)
+        orig = np.round(times * rate).astype(int) + pad
         cur = orig.copy()
         frac = np.zeros(len(idx))  # 0.25 ms より細かい分（放物線で補う）
         aligned = np.zeros(len(idx), dtype=bool)
@@ -271,7 +281,7 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
         def template(positions: np.ndarray) -> np.ndarray | None:
             rows = []
             for c in positions:
-                if c - pre < 0 or c + post > env.size:
+                if c - pre < pad or c + post > pad + n_real:  # ひな形は、窓が音の中に収まる打だけで作る
                     continue
                 seg = env[c - pre : c + post]
                 m = float(seg.max())
@@ -293,7 +303,7 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
                 lo_t, hi_t = pre - int(n_pre[j]), pre + int(n_post[j])
                 a, b = orig[j] - ml - int(n_pre[j]), orig[j] + ml + int(n_post[j])
                 if ml <= 0 or hi_t - lo_t < int(0.008 * rate) or a < 0 or b > env.size or peaks[j] < 0.01 * ref_level:
-                    continue  # 隣が近すぎる打、端の打、音の無い打は動かさない
+                    continue  # 隣が近すぎる打、音の無い打は動かさない（時刻が音の外にある打も）
                 t_j = tmpl[lo_t:hi_t]
                 if not np.any(t_j > 0):
                     continue
@@ -350,22 +360,30 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
             f = float(np.clip((level - tmpl[k - 1]) / (tmpl[k] - tmpl[k - 1]), 0.0, 1.0)) - 1.0
         shift = k + f - pre
         for j, i in enumerate(idx):
-            if aligned[j]:  # 合わせなかった打は元の時刻のまま
-                out[i] = Hit(float(max((cur[j] + frac[j] + shift) / rate, 0.0)), hits[i].cls, hits[i].velocity)
+            t = ((cur[j] - pad) + frac[j] + shift) / rate
+            # 合わせなかった打は元の時刻のまま。立ち上がりが音の頭より前に来る打（頭で切れている）も、合わせなかったものとする
+            if aligned[j] and t >= 0.0:
+                out[i] = Hit(float(t), hits[i].cls, hits[i].velocity)
                 corr_out[i] = float(corr[j])
     if stats is not None:
         stats["corr"] = corr_out
     return out
 
 
-def select_isolated_hits(hits: list[Hit], pre_sec: float = 0.1, post_sec: float = 0.15) -> list[tuple[Hit, float]]:
-    """重ならない打と、その打に使える長さ（次の打までの秒数）を返す。"""
+def select_isolated_hits(hits: list[Hit], pre_sec: float = 0.1, post_sec: float = 0.15, duration: float | None = None) -> list[tuple[Hit, float]]:
+    """重ならない打と、その打に使える長さ（次の打までの秒数）を返す。
+
+    `duration`（音の長さ、秒）を渡すと、音の終わりも「次の打」と同じに扱う: 終わりまで `post_sec` 未満の打は、選ばない
+    （その打の音は、途中で終わっている）。
+    """
     hs = sorted(hits, key=lambda h: h.time)
     out: list[tuple[Hit, float]] = []
     for i, h in enumerate(hs):
         prev_t = hs[i - 1].time if i > 0 else -np.inf
         next_t = hs[i + 1].time if i + 1 < len(hs) else np.inf
         if h.time - prev_t < pre_sec or next_t - h.time < post_sec:
+            continue
+        if duration is not None and duration - h.time < post_sec:
             continue
         out.append((h, float(next_t - h.time)))
     return out
@@ -383,13 +401,17 @@ def cut_segments(
 ) -> list[Segment]:
     x = np.asarray(x, dtype=np.float64).ravel()
     segs: list[Segment] = []
-    for h, avail in select_isolated_hits(hits, pre_sec, post_sec):
-        start = max(int(round((h.time - lead_sec) * sr)), 0)
+    # 音の終わりまで `post_sec` 未満の打は、切り出さない（途中で終わった音が、キットの音にならないように。2026-12-19）。
+    # それで 1 つも残らないとき（終わりの間際の打しか無い）だけ、その打も使う
+    isolated = select_isolated_hits(hits, pre_sec, post_sec, x.size / sr) or select_isolated_hits(hits, pre_sec, post_sec)
+    for h, avail in isolated:
+        start = int(round((h.time - lead_sec) * sr))  # 負なら、音の頭より前から（その分は無音）
         length = int(min(avail - lead_sec, max_len_sec) * sr)
         end = min(start + length, x.size)
         if end - start < int(0.01 * sr):
             continue
-        a = x[start:end].copy()
+        # 打点が頭から `lead_sec` 以内でも、立ち上がりが他の音と同じ位置（頭から `lead_sec`）に来るように、足りない分を無音で埋める
+        a = np.concatenate([np.zeros(max(-start, 0)), x[max(start, 0) : end]])
         n_in = max(int(0.001 * sr), 1)
         a[:n_in] *= np.linspace(0.0, 1.0, n_in)
         n_out = min(int(fade_out_sec * sr), a.size)
@@ -410,12 +432,32 @@ def cut_segments_from_parts(
 
     他の種類の打は別のステムにあるので、重なりの判定は同じ種類の打どうしだけで行う。
     混ざったドラムから切るより、切り出せる打がずっと多くなる。区間の上限は種類ごと（`MAX_LEN_SEC`）。
+    音の終わりの間際の打（終わりまで `post_sec` 未満）は、その種類に他の区間があれば、切り出さない（`cut_segments`）。
     """
     segs: list[Segment] = []
     for cls, (x, sr) in parts.items():
         own = [h for h in hits if to_coarse(h.cls) == cls]
         segs += cut_segments(x, sr, own, pre_sec=pre_sec, post_sec=post_sec, max_len_sec=max_len_for(cls, max_len_sec))
     return segs
+
+
+def aligned_segments(segments: list[Segment], hits: list[Hit], corr: list[float | None]) -> list[Segment]:
+    """切り出した区間から、位置を合わせられなかった打のものを外す（キットの音の候補にしない）。
+
+    `corr` は `refine_onsets` の `stats["corr"]`（`hits` と同じ順。合わせなかった打は None）。合わせなかった打（音の頭で切れている打、
+    立ち上がりの無い打）は、時刻が採譜の刻み（約 10 ms）のままで、切り出した音の頭から立ち上がりまでの長さが、他の音とそろって
+    いない。キットの音になると、その音を使う打が全部ずれ、立ち上がりの頭も欠ける（StemGMD の標本で、曲の終わりで切れたキックの
+    断片が、大きいキック 6〜7 打に使われていた。2026-12-19。終わりで切れた打は、`cut_segments` が切り出さない）。
+    その種類に、合わせた打の区間が 1 つも無いとき（打が 4 つ未満で、ひな形を作れない種類など）は、外さない（どの打も同じ条件）。
+    区間の時刻は、元の打点と同じ（`attach_confidence` と同じ引き方）。
+    """
+    is_aligned = {(to_coarse(h.cls), h.time): c is not None for h, c in zip(hits, corr)}
+    out: list[Segment] = []
+    for cls in dict.fromkeys(s.cls for s in segments):
+        own = [s for s in segments if s.cls == cls]
+        kept = [s for s in own if is_aligned.get((s.cls, s.time), True)]
+        out += kept or own
+    return out
 
 
 def self_render_from_parts(
@@ -770,6 +812,7 @@ def render_kit(
       種類の集合（例: {"hihat"}）ならその種類だけ、False なら止めない。
     - `align`: `hit_audio`（その打自身の区間）があれば、選んだ音の立ち上がりを相互相関で元に合わせて置く（±15 ms）。
       打点の推定は約 10 ms 刻みなので、そのままだと最大 1 フレームずれる。
+      置く位置が音の頭より前に出る打（頭から 2 ms 以内の打）は、はみ出す分を捨てて鳴らす。
     - `leave_one_out`: 選ぶときに、その打自身に由来する音を候補から外す（全部を代表にしたときの上限の測定用）。
     `hit_levels_db`／`hit_features`／`hit_audio` は `hits` と同じ順の並び。
     """
@@ -819,15 +862,19 @@ def render_kit(
         start = int(round(h.time * sr))
         if align and hit_audio is not None and hit_audio[i] is not None:
             start += _onset_lag(hit_audio[i], s, sr)
-        if start >= n or start < 0:
+        # 音の頭の間際の打: 置く位置が音の頭より前に出るなら、はみ出す分（切り出した音の頭の 2 ms など）を捨てて鳴らす
+        # （`render_midi` と同じ）。2026-12-19 まで、その打を丸ごと鳴らさなかった（頭の打の時刻を合わせ直すようにしたら、
+        # 頭から 2 ms 以内の打が方式 C でだけ消えて、キックの距離が 1 曲で 0.1 ほど大きく出た）
+        skip = max(-start, 0)
+        start = max(start, 0)
+        if start >= n or skip >= s.size:
             continue
-        length = min(s.size, n - start)
+        length = min(s.size - skip, n - start)
         if cls in choke_set and i in next_same:
             limit = int((next_same[i] - h.time) * sr) + fade
-            length = min(length, max(limit, fade))
-        seg = s[:length] * g
-        if length < s.size:
-            seg = seg.copy()
+            length = min(length, max(limit - skip, fade))
+        seg = s[skip : skip + length] * g
+        if skip + length < s.size:
             k = min(fade, seg.size)
             seg[-k:] *= np.linspace(1.0, 0.0, k)
         out[start : start + length] += seg

@@ -4,8 +4,11 @@ Phase 1 段階 1（2026-11-16 合格）で確かめた製品の経路を、1 つ
 
     ② 採譜          ONNX の採譜モデルで打点（時刻・種類）を出す。`hits` を渡せばそれを使う
     ③ パート分け    打点で縛った NMFD（`nmfd.py`）。タムの打が 4 つ以上あればタムのパートも作る
-    （打点の合わせ直し）各打の時刻を、そのパートの音の立ち上がりに合わせ直す（種類ごとの立ち上がりの形に、相互相関でそろえる）
-    ④ 一打の切り出し 同じ種類の前後に打の無い打を、次の同じ種類の打の手前まで切り出す
+    （打点の合わせ直し）各打の時刻を、そのパートの音の立ち上がりに合わせ直す（種類ごとの立ち上がりの形に、相互相関でそろえる。
+                     音の頭と終わりの間際の打は、音の外を無音として比べる）
+    ④ 一打の切り出し 同じ種類の前後に打の無い打を、次の同じ種類の打の手前まで切り出す。音の終わりの間際の打（終わりまで
+                     0.15 秒未満）と、位置を合わせられなかった打（音の頭で切れている打、立ち上がりの無い打）は、その種類に
+                     他の区間があれば、キットの音の候補にしない
     ⑤ キット         種類ごとに、音量の順に `kit_size` 個の区分に分け、各区分から普通の音（音色がその区分の中央に近く、
                      余韻が切れていない音）を 1 つずつ。分離の確からしさ（`nmfd.hit_confidence`）の低い打（他の音と重なった打）
                      からは取らない
@@ -25,8 +28,8 @@ from pathlib import Path
 import numpy as np
 
 from .extract import (
-    Kit, attach_confidence, build_kit_by_level, cut_segments_from_parts, hit_segments_from_parts, level_range_for, refine_onsets,
-    render_midi, save_kit, silent_hits, velocity_for_level,
+    Kit, aligned_segments, attach_confidence, build_kit_by_level, cut_segments_from_parts, hit_segments_from_parts, level_range_for,
+    refine_onsets, render_midi, save_kit, silent_hits, velocity_for_level,
 )
 from .labels import COARSE_CLASSES, Hit, save_hits_midi, to_coarse
 from .nmfd import config_for, hit_confidence, parts_for_hits, separate
@@ -71,8 +74,11 @@ def analyze(x: np.ndarray, sr: int, model: str | Path | None = None, hits: list[
     timings["パート分け"] = time.perf_counter() - t0
 
     t0 = time.perf_counter()
-    hits = refine_onsets(part_audio, [h for h in hits if h.cls in part_audio])
-    hits.sort(key=lambda h: h.time)
+    refine_stats: dict = {}
+    hits = refine_onsets(part_audio, [h for h in hits if h.cls in part_audio], stats=refine_stats)
+    order = sorted(range(len(hits)), key=lambda i: hits[i].time)  # 時刻の順（同じ時刻は元の順）
+    hits = [hits[i] for i in order]
+    corr = [refine_stats["corr"][i] for i in order]  # ひな形との相関。合わせられなかった打は None
 
     def own_levels(hs: list[Hit]) -> list[float | None]:
         return [20.0 * np.log10(np.max(np.abs(seg)) + 1e-9) if seg is not None else None for seg in hit_segments_from_parts(part_audio, hs)]
@@ -82,9 +88,10 @@ def analyze(x: np.ndarray, sr: int, model: str | Path | None = None, hits: list[
     n_dropped = int(sum(drop))
     if n_dropped:
         hits = [h for h, d in zip(hits, drop) if not d]
+        corr = [c for c, d in zip(corr, drop) if not d]
         levels = own_levels(hits)
     confidence = hit_confidence(stats, hits, sr) if hits else []
-    segs = cut_segments_from_parts(part_audio, hits)
+    segs = aligned_segments(cut_segments_from_parts(part_audio, hits), hits, corr)  # 位置を合わせられなかった打は、キットの音にしない
     attach_confidence(segs, hits, confidence)  # 他の音と重なった打は、代表音の候補から外れる
     kit = build_kit_by_level(segs, sr, n_per_class=kit_size)
     for c in kit.parts:

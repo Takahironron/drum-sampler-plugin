@@ -34,7 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drumeval import Hit, band_balance_db, load_hits, multi_resolution_stft_distance, part_stft_distance, transcription_scores  # noqa: E402
 from drumeval.baseline import onsets_from_part, transcribe  # noqa: E402
 from drumeval.extract import (  # noqa: E402
-    attach_confidence, build_kit, build_kit_by_features, build_kit_by_level, cut_segments, cut_segments_from_parts, estimate_velocities, head_embedding,
+    aligned_segments, attach_confidence, build_kit, build_kit_by_features, build_kit_by_level, cut_segments, cut_segments_from_parts, estimate_velocities,
+    head_embedding,
     hit_segments_from_parts,
     SAMPLE_LEAD_SEC, _onset_lag, level_for_velocity, level_range_for, refine_onsets, render_kit, render_midi, segment_features,
     self_render_from_parts, silent_hits, velocity_for_level,
@@ -295,7 +296,9 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
         ref_v.sort(key=lambda h: h.time)
     if part_audio and ref_v:
         # 打点を、各パートの音の立ち上がりに合わせ直す（採譜の時刻は約 10 ms 刻み。切り出す音の頭と MIDI の時刻がそろう）
-        ref_v = refine_onsets(part_audio, ref_v)
+        refine_stats: dict = {}
+        ref_v = refine_onsets(part_audio, ref_v, stats=refine_stats)
+        corr_v = refine_stats["corr"]  # ひな形との相関（`ref_v` と同じ順）。合わせられなかった打は None
         if parts_mode == "nmfd":
             # 製品の経路（`drumeval.analyzer` と同じ）: そのパートに音の無い打（採譜の誤検出）を、MIDI とキットから除く
             own0 = hit_segments_from_parts(part_audio, ref_v)
@@ -303,10 +306,12 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
             if any(drop):
                 row["dropped"] = _counts([h for h, d in zip(ref_v, drop) if d])
                 ref_v = [h for h, d in zip(ref_v, drop) if not d]
+                corr_v = [c for c, d in zip(corr_v, drop) if not d]
             if ref is not None:  # MIDI にする打点（合わせ直しと除外の後）の F 値
                 sc = transcription_scores(ref, ref_v)
                 row["f_midi"] = " ".join(f"{c[:2]}{sc[c].f_measure:.3f}" for c in M0_CLASSES)
-        segs_p = cut_segments_from_parts(part_audio, ref_v)
+        # 位置を合わせられなかった打（音の頭や終わりの間際）は、キットの音の候補にしない（`drumeval.analyzer` と同じ）
+        segs_p = aligned_segments(cut_segments_from_parts(part_audio, ref_v), ref_v, corr_v)
         if nmfd_stats:
             # 分離の確からしさ（0〜1）。他の音と重なった打（低い値）からは、方式 C の代表音を取らない（`drumeval.analyzer` と同じ）
             conf = hit_confidence(nmfd_stats, ref_v, sr)

@@ -149,3 +149,20 @@ def test_kit_samples_come_from_hits_that_do_not_overlap_other_drums(tmp_path):
     meta = save_analysis(a, tmp_path / "out")
     assert meta["confidence_median"]["kick"] > 0.95 and 0.0 < meta["confidence_median"]["hihat"] <= 1.0
     assert len(a.hits) == len(truth)  # 重なった打も、打点（MIDI）には残る
+
+
+def test_kit_samples_at_the_edges_of_the_stem():
+    """ステムの終わりで切れた打は、キットの音にしない。頭の間際の打（立ち上がりが音の中にある）は、位置を合わせて、キットの音にする。
+    どちらも、打点（MIDI）には残る。60 秒だけ解析するときは、終わりで切れる打が必ずある（2026-12-19: 曲の終わりで切れたキックの
+    断片が、キットの音になっていた）。"""
+    truth = _sparse_pattern(8)
+    dur = max(h.time for h in truth) + 1.2
+    edge = [Hit(0.004, "snare", 120), Hit(dur - 0.09, "kick", 127)]  # どちらも大きい打（選ばれれば、大きい打の全部に使われる）
+    x = render(truth + edge, sr=SR, duration=dur)
+    a = analyze(x, SR, hits=[Hit(h.time + 0.003, h.cls, None) for h in truth + edge])  # 採譜の時刻（3 ms ずれている）
+    assert a.n_dropped == 0 and len(a.hits) == len(truth) + 2
+    assert a.hits[0].cls == "snare" and abs(a.hits[0].time - 0.004) < 0.0015 and a.hits[-1].cls == "kick" and a.hits[-1].time > dur - 0.15
+    sources = {c: sorted(t for layer in layers for t in layer.source_times) for c, layers in a.kit.parts.items()}
+    assert sources["snare"][0] == a.hits[0].time and len(sources["snare"]) == 9  # 頭のスネアも含めた 9 打
+    assert sources["kick"][-1] < dur - 0.15 and len(sources["kick"]) == 16  # 終わりのキック以外の 16 打
+    assert multi_resolution_stft_distance(x, preview(a))["total"] < 0.4

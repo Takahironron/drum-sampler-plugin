@@ -438,3 +438,152 @@ def test_onset_lag_margin_keeps_the_midi_position_unless_another_is_clearly_bett
     late = pulse(0.010)  # 本当に 8 ms 遅い
     assert abs(_onset_lag(late, sample, sr, margin=1.25) / sr * 1000 - 8.0) < 0.5
     assert _onset_lag(sample, sample, sr, margin=1.25) == 0
+
+
+# ---------------------------------------------------------------------------
+# キットの音の候補にしない打（2026-12-19: StemGMD の標本の 1 曲で、曲の終わりで切れたキックの断片が、キットの音に選ばれて、
+# 大きいキックに使われていた。v6 の打点（入力の音量をそろえた場合）で 33 ms の断片が 7 打に、正解の打点で 41 ms の断片が 6 打に。
+# その打は、位置も合わせられていなかった）
+# ---------------------------------------------------------------------------
+
+def test_isolated_selection_treats_the_end_of_the_audio_like_a_next_hit():
+    hits = [Hit(0.5, "kick"), Hit(1.0, "kick"), Hit(1.9, "kick")]
+    assert [h.time for h, _ in select_isolated_hits(hits)] == [0.5, 1.0, 1.9]  # 音の長さを渡さなければ、これまでどおり
+    assert [h.time for h, _ in select_isolated_hits(hits, duration=2.0)] == [0.5, 1.0]  # 終わりまで 0.1 秒（0.15 秒未満）
+    assert [h.time for h, _ in select_isolated_hits(hits, duration=2.1)] == [0.5, 1.0, 1.9]  # 0.2 秒あれば選ぶ
+    assert select_isolated_hits(hits[-1:], duration=2.0) == []
+
+
+def test_cut_segments_skips_a_hit_cut_off_by_the_end_unless_it_is_the_only_one():
+    """音の終わりで切れた打は、切り出さない（キットの音にしない）。その種類にそれしか無いときだけ、使う。"""
+    from drumeval.extract import cut_segments_from_parts
+
+    sr = 22050
+    dur = 3.0
+    kicks = [Hit(0.5, "kick", 100), Hit(1.2, "kick", 90), Hit(dur - 0.04, "kick", 127)]  # 最後の打は、40 ms で音が終わる
+    crash = [Hit(dur - 0.1, "crash", 110)]  # シンバルは、終わりの間際の 1 打だけ
+    parts = {"kick": (render(kicks, sr=sr, duration=dur), sr), "cymbal": (render(crash, sr=sr, duration=dur), sr)}
+    assert parts["kick"][0].size == int(dur * sr)
+    segs = cut_segments_from_parts(parts, kicks + crash)
+    assert [s.time for s in segs if s.cls == "kick"] == [0.5, 1.2]
+    assert [s.time for s in segs if s.cls == "cymbal"] == [dur - 0.1]
+    # 1 本の音から切るときも同じ
+    assert [s.time for s in cut_segments(parts["kick"][0], sr, kicks)] == [0.5, 1.2]
+    only = cut_segments(parts["kick"][0], sr, kicks[-1:])
+    assert [s.time for s in only] == [dur - 0.04] and only[0].audio.size < int(0.05 * sr)
+
+
+def test_aligned_segments_keeps_only_hits_whose_position_was_matched():
+    """位置を合わせられなかった打（相関が None）の区間を外す。その種類に合わせた打の区間が無ければ、外さない。"""
+    from drumeval.extract import Segment, aligned_segments
+
+    def seg(cls: str, t: float) -> Segment:
+        return Segment(cls, t, np.ones(8), 0.0)
+
+    hits = [Hit(0.004, "snare"), Hit(0.5, "snare"), Hit(1.0, "snare"), Hit(0.3, "hihat_closed"), Hit(0.8, "hihat_open"),
+            Hit(0.2, "tom_mid"), Hit(1.4, "tom_mid")]
+    corr = [None, 0.9, 0.4, 0.8, None, None, None]  # 相関の低さは見ない（合わせたかどうかだけ）
+    segs = [seg("snare", 0.004), seg("snare", 0.5), seg("snare", 1.0), seg("hihat", 0.3), seg("hihat", 0.8),
+            seg("tom", 0.2), seg("tom", 1.4), seg("kick", 2.0)]
+    kept = aligned_segments(segs, hits, corr)
+    assert [(s.cls, s.time) for s in kept] == [
+        ("snare", 0.5), ("snare", 1.0),  # 頭のスネアを外す
+        ("hihat", 0.3),                  # 細かい種類（hihat_open）の打も、粗い種類の区間と突き合わせる
+        ("tom", 0.2), ("tom", 1.4),      # タムは、合わせた打が 1 つも無い → 全部残す
+        ("kick", 2.0),                   # 打点の並びに無い区間は、そのまま残す
+    ]
+    assert aligned_segments([], hits, corr) == [] and aligned_segments(segs, [], []) == segs
+
+
+def _edge_case(cut_head_sec: float, cut_end_sec: float | None = None):
+    """キックが 0.5 秒おきに 6 つ鳴る音を、`cut_head_sec` から（`cut_end_sec` まで）で切ったものと、採譜の時刻（3 ms ずれている）、
+    本当の立ち上がりの時刻。"""
+    sr = 44100
+    true = [0.50, 1.00, 1.50, 2.00, 2.50, 3.00]
+    full = _kick_part(sr, true, [1.0, 0.6, 0.9, 0.7, 0.8, 1.0])
+    a = int(round(cut_head_sec * sr))
+    x = full[a : None if cut_end_sec is None else int(round(cut_end_sec * sr))]
+    onsets = [t - a / sr for t in true]
+    return sr, x, [Hit(max(t, 0.0) + 0.003, "kick", None) for t in onsets], onsets
+
+
+def test_refine_onsets_aligns_hits_at_the_edges_as_if_silence_surrounds_the_audio():
+    """音の頭と終わりの間際の打も、音の外を無音として、ひな形に合わせる（他の打と、立ち上がりの同じ位置に時刻が来る）。
+    終わりの間際の打の音は切り出さないが、頭の間際の打の音は、キットの音の候補になる。"""
+    from drumeval.extract import aligned_segments, build_kit_by_level, cut_segments_from_parts, refine_onsets
+
+    sr, x, hits, onsets = _edge_case(0.49, 3.03)  # 最初の打は頭から 10 ms、最後の打は終わりの 30 ms 前
+    stats: dict = {}
+    out = refine_onsets({"kick": (x, sr)}, hits, stats=stats)
+    assert all(c is not None and c > 0.9 for c in stats["corr"])
+    bias = [o.time - t for o, t in zip(out, onsets)]  # 打点と、本当の立ち上がりとの差（種類の中で一定）
+    assert max(bias) - min(bias) < 0.0002
+
+    cut = cut_segments_from_parts({"kick": (x, sr)}, out)
+    assert [s.time for s in cut] == [h.time for h in out[:-1]]  # 終わりで切れた打は、切り出さない
+    segs = aligned_segments(cut, out, stats["corr"])
+    kit = build_kit_by_level(segs, sr)
+    assert sorted(kit.parts["kick"][0].source_times) == [h.time for h in out[:-1]]  # 頭の打の音も使う
+
+
+def test_a_hit_at_the_very_start_gets_silence_before_it_so_its_attack_lines_up():
+    """音が打の立ち上がりから始まるとき（ループを小節の頭で切ったもの）: 打点は頭から 2 ms 以内に来る。切り出した音は、足りない分を
+    無音で埋めて、立ち上がりが他の音と同じ位置に来る（フェードインが立ち上がりに掛からない）。"""
+    from drumeval.extract import SAMPLE_LEAD_SEC, cut_segments_from_parts, refine_onsets
+
+    sr, x, hits, onsets = _edge_case(0.5)
+    stats: dict = {}
+    out = refine_onsets({"kick": (x, sr)}, hits, stats=stats)
+    assert stats["corr"][0] is not None and 0.0 <= out[0].time < SAMPLE_LEAD_SEC
+    bias = [o.time - t for o, t in zip(out, onsets)]
+    assert max(bias) - min(bias) < 0.0002
+
+    cut = cut_segments_from_parts({"kick": (x, sr)}, out)
+    head, same_level = cut[0].audio, cut[-1].audio  # 最初と最後の打は、同じ大きさ
+    filled = -int(round((out[0].time - SAMPLE_LEAD_SEC) * sr))
+    assert filled > 0 and np.all(head[:filled] == 0.0) and np.any(head[filled : filled + 20] != 0.0)
+    assert abs(head.size - cut[1].audio.size) < int(0.001 * sr)  # 長さは、無音で埋めた分も入れて、他の音と同じ数え方（次の打まで）
+    n = int(0.05 * sr)
+    lag = int(np.argmax(np.correlate(head[:n], same_level[:n], "full"))) - (n - 1)
+    assert abs(lag) <= 1  # 立ち上がりの位置が、他の音と同じ（サンプル単位）
+
+
+def test_a_hit_cut_off_by_the_start_of_the_audio_is_not_aligned_and_not_a_kit_sample():
+    """音が打の途中から始まるとき（立ち上がりの 3 ms 後から）: 合わせると、打点が音の頭より前に来る。その打は合わせない
+    （時刻はそのまま、相関は None）。その打の音は、キットの音の候補にしない。"""
+    from drumeval.extract import aligned_segments, build_kit_by_level, cut_segments_from_parts, refine_onsets
+
+    sr, x, hits, _ = _edge_case(0.503)
+    stats: dict = {}
+    out = refine_onsets({"kick": (x, sr)}, hits, stats=stats)
+    assert stats["corr"][0] is None and all(c is not None for c in stats["corr"][1:])
+    assert out[0].time == hits[0].time  # 合わせなかった打は、動かさない
+    assert all(abs(o.time - h.time) > 0.001 for o, h in zip(out[1:], hits[1:]))  # 合わせた打は、立ち上がりへ動く
+
+    cut = cut_segments_from_parts({"kick": (x, sr)}, out)
+    assert [s.time for s in cut] == [h.time for h in out]
+    segs = aligned_segments(cut, out, stats["corr"])
+    assert [s.time for s in segs] == [h.time for h in out[1:]]
+    kit = build_kit_by_level(segs, sr)
+    assert sorted(kit.parts["kick"][0].source_times) == [h.time for h in out[1:]]
+
+
+def test_render_kit_plays_a_hit_whose_sample_would_start_before_the_audio():
+    """方式 C の鳴らし方（`render_kit` の `align`）: 音の頭から 2 ms 以内の打は、切り出した音の頭（立ち上がりの前の 2 ms）が、音の頭より
+    前に出る。はみ出す分を捨てて鳴らす（2026-12-19 まで、その打を丸ごと鳴らさなかった。評価の道具だけの話で、プラグインの鳴らし方
+    ＝ `render_midi` は、前からこの形）。"""
+    from drumeval.extract import SAMPLE_LEAD_SEC, cut_segments_from_parts, hit_segments_from_parts, refine_onsets
+
+    sr, x, hits, _ = _edge_case(0.5)
+    out = refine_onsets({"kick": (x, sr)}, hits)
+    assert out[0].time < SAMPLE_LEAD_SEC
+    kit = build_kit(cut_segments_from_parts({"kick": (x, sr)}, out), sr)
+    own = hit_segments_from_parts({"kick": (x, sr)}, out)
+    levels = [20.0 * np.log10(np.max(np.abs(a)) + 1e-9) for a in own]
+    y = render_kit(out, kit, duration=x.size / sr, hit_levels_db=levels, gain_match=True, hit_audio=own, align=True)
+    n = int(0.05 * sr)
+    head, ref = np.sqrt(np.mean(y[:n] ** 2)), np.sqrt(np.mean(x[:n] ** 2))
+    assert 0.7 * ref < head < 1.3 * ref  # 頭の打が鳴っている（鳴らさなければ 0）
+    # 位置も合っている: 元の音と重ねると、頭の 50 ms がほぼ打ち消し合う相手は、同じ形の音だけ
+    lag = int(np.argmax(np.correlate(np.abs(y[:n]), np.abs(x[:n]), "full"))) - (n - 1)
+    assert abs(lag) <= int(0.001 * sr)

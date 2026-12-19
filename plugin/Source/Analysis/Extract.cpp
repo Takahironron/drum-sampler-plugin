@@ -184,14 +184,16 @@ namespace drum::analysis
             return out;
         }
 
-        /** 立ち上がりのひな形: 各位置の前 `pre`〜後 `post` を、その中の最大で割り、打をまたいで中央値を取って、最小を引く。4 つ未満なら空。 */
-        std::vector<double> onsetTemplate (const std::vector<double>& env, const std::vector<Index>& positions, Index pre, Index post)
+        /** 立ち上がりのひな形: 各位置の前 `pre`〜後 `post` を、その中の最大で割り、打をまたいで中央値を取って、最小を引く。4 つ未満なら空。
+            使うのは、窓が音の中（`realBegin`〜`realEnd`。包絡の前後に足した無音を除いた範囲）に収まる位置だけ。 */
+        std::vector<double> onsetTemplate (const std::vector<double>& env, const std::vector<Index>& positions, Index pre, Index post,
+                                           Index realBegin, Index realEnd)
         {
             std::vector<const double*> starts;
             std::vector<double> maxima;
             for (Index c : positions)
             {
-                if (c - pre < 0 || c + post > static_cast<Index> (env.size()))
+                if (c - pre < realBegin || c + post > realEnd)
                     continue;
                 const double* seg = env.data() + (c - pre);
                 const double m = *std::max_element (seg, seg + (pre + post));
@@ -216,17 +218,25 @@ namespace drum::analysis
             return tmpl;
         }
 
-        /** 1 種類の打を、立ち上がりの形のひな形に合わせる（`extract.refine_onsets` の本体）。`times` を書き換える。 */
-        void refineClass (const std::vector<double>& x, int sr, std::vector<double>& times)
+        /** 1 種類の打を、立ち上がりの形のひな形に合わせる（`extract.refine_onsets` の本体）。`times` を書き換える。
+            音の外は無音として比べるので、音の頭と終わりの間際の打も合わせる。
+            返り値は、合わせた打の印（`times` と同じ順。Python の `stats["corr"]` が None でない打）。ひな形を作れずに
+            途中で終わったときは、どの打も合わせていない（空）。 */
+        std::vector<char> refineClass (const std::vector<double>& x, int sr, std::vector<double>& times)
         {
             constexpr double searchSec = 0.02, postSec = 0.02, rise = 0.1, stay = 0.2;
             constexpr int iterations = 3;
             const size_t count = times.size();
             double rate = 0.0;
-            const auto envMark = onsetEnvelope (x, sr, rate); // 立ち上がりの位置は、いつも包絡そのもので決める
+            const auto envReal = onsetEnvelope (x, sr, rate);
+            const Index pre = static_cast<Index> (0.03 * rate), post = static_cast<Index> (postSec * rate), span = static_cast<Index> (searchSec * rate);
+            // 音の外は無音として扱う: 包絡の前後に 0 を足して、頭と終わりの間際の打も、ひな形と比べられるようにする。
+            // ここから先の位置は、足した `pad` 点だけ後ろへずれている
+            const Index pad = pre + span, realSize = static_cast<Index> (envReal.size());
+            std::vector<double> envMark (static_cast<size_t> (realSize + 2 * pad), 0.0); // 立ち上がりの位置は、いつも包絡そのもので決める
+            std::copy (envReal.begin(), envReal.end(), envMark.begin() + pad);
             const auto env = riseStrength (envMark, rate); // 比べるのは、立ち上がりの強さ
             const Index envSize = static_cast<Index> (env.size());
-            const Index pre = static_cast<Index> (0.03 * rate), post = static_cast<Index> (postSec * rate), span = static_cast<Index> (searchSec * rate);
             std::vector<double> cum2 (env.size() + 1, 0.0);
             for (size_t i = 0; i < env.size(); ++i)
                 cum2[i + 1] = cum2[i] + env[i] * env[i];
@@ -251,14 +261,14 @@ namespace drum::analysis
                 maxLag[j] = static_cast<Index> (std::min (static_cast<double> (span), std::floor (0.45 * std::min (gapPrev[j], gapNext[j]) * rate)));
                 nPre[j] = static_cast<Index> (std::min (std::max (std::floor (gapPrev[j] * rate) - static_cast<double> (margin), 0.0), static_cast<double> (pre)));
                 nPost[j] = static_cast<Index> (std::min (std::max (std::floor (gapNext[j] * rate) - static_cast<double> (margin), 0.0), static_cast<double> (post)));
-                orig[j] = cur[j] = static_cast<Index> (roundHalfEven (times[j] * rate));
+                orig[j] = cur[j] = static_cast<Index> (roundHalfEven (times[j] * rate)) + pad;
                 const Index lo = std::max (orig[j] - pre, Index (0)), hi = std::min (std::max (orig[j] + post, Index (1)), envSize);
                 peaks[j] = lo < hi ? *std::max_element (env.begin() + lo, env.begin() + hi) : 0.0;
             }
             auto sortedPeaks = peaks;
             const double refLevel = medianOf (sortedPeaks);
 
-            auto tmpl = onsetTemplate (env, orig, pre, post);
+            auto tmpl = onsetTemplate (env, orig, pre, post, pad, pad + realSize);
             std::vector<double> v, raw;
             for (int it = 0; it < iterations && ! tmpl.empty(); ++it)
             {
@@ -268,7 +278,7 @@ namespace drum::analysis
                     const Index loT = pre - nPre[j], hiT = pre + nPost[j];
                     const Index a = orig[j] - ml - nPre[j], b = orig[j] + ml + nPost[j];
                     if (ml <= 0 || hiT - loT < static_cast<Index> (0.008 * rate) || a < 0 || b > envSize || peaks[j] < 0.01 * refLevel)
-                        continue; // 隣が近すぎる打、端の打、音の無い打は動かさない
+                        continue; // 隣が近すぎる打、音の無い打は動かさない（時刻が音の外にある打も）
                     const double* t = tmpl.data() + loT;
                     const Index len = hiT - loT;
                     double normSq = 0.0;
@@ -313,11 +323,11 @@ namespace drum::analysis
                     if (aligned[j])
                         positions.push_back (cur[j]);
                 if (positions.size() < 4)
-                    return;
-                tmpl = onsetTemplate (env, positions, pre, post);
+                    return {};
+                tmpl = onsetTemplate (env, positions, pre, post, pad, pad + realSize);
             }
             if (tmpl.empty())
-                return;
+                return {};
 
             // 包絡のひな形の立ち上がりの位置を打点にする: 打点の近くの山の手前で、谷から山までの rise の高さを上向きに超える位置。
             // 低い音は包絡が周期ごとに落ち込むので、「3 ms 以上続けて下回った後」の超え方だけを立ち上がりとみなす
@@ -325,9 +335,9 @@ namespace drum::analysis
             for (size_t j = 0; j < count; ++j)
                 if (aligned[j])
                     positions.push_back (cur[j]);
-            tmpl = onsetTemplate (envMark, positions, pre, post);
+            tmpl = onsetTemplate (envMark, positions, pre, post, pad, pad + realSize);
             if (tmpl.empty())
-                return;
+                return {};
             const Index tmplSize = static_cast<Index> (tmpl.size());
             const Index loP = std::max (pre - span, Index (1)), hiP = std::min (pre + span + static_cast<Index> (0.015 * rate), tmplSize);
             const Index kPeak = std::max_element (tmpl.begin() + loP, tmpl.begin() + hiP) - tmpl.begin();
@@ -360,8 +370,16 @@ namespace drum::analysis
                 f = std::min (std::max ((level - tmpl[static_cast<size_t> (k - 1)]) / (tmpl[static_cast<size_t> (k)] - tmpl[static_cast<size_t> (k - 1)]), 0.0), 1.0) - 1.0;
             const double shift = static_cast<double> (k) + f - static_cast<double> (pre);
             for (size_t j = 0; j < count; ++j)
-                if (aligned[j]) // 合わせなかった打は元の時刻のまま
-                    times[j] = std::max ((static_cast<double> (cur[j]) + frac[j] + shift) / rate, 0.0);
+            {
+                if (! aligned[j]) // 合わせなかった打は元の時刻のまま
+                    continue;
+                const double t = (static_cast<double> (cur[j] - pad) + frac[j] + shift) / rate;
+                if (t >= 0.0)
+                    times[j] = t;
+                else
+                    aligned[j] = 0; // 立ち上がりが音の頭より前に来る打（頭で切れている）も、合わせなかったものとする
+            }
+            return aligned;
         }
 
         /** `extract.tail_level_db`: 切り出した音の終わり（フェードの前の 20 ms）の大きさ ÷ ピーク（dB）。 */
@@ -404,9 +422,11 @@ namespace drum::analysis
         }
     }
 
-    std::vector<Hit> refineOnsets (const std::vector<PartAudio>& parts, int sampleRate, const std::vector<Hit>& hits)
+    std::vector<Hit> refineOnsets (const std::vector<PartAudio>& parts, int sampleRate, const std::vector<Hit>& hits, std::vector<bool>* aligned)
     {
         auto out = hits;
+        if (aligned != nullptr)
+            aligned->assign (hits.size(), false);
         const auto byClass = indicesByClass (hits);
         for (int cls = 0; cls < numCoarseClasses; ++cls)
         {
@@ -424,9 +444,13 @@ namespace drum::analysis
             std::vector<double> times;
             for (int i : idx)
                 times.push_back (hits[static_cast<size_t> (i)].time);
-            refineClass (*x, sampleRate, times);
+            const auto alignedInClass = refineClass (*x, sampleRate, times);
             for (size_t j = 0; j < idx.size(); ++j)
+            {
                 out[static_cast<size_t> (idx[j])].time = times[j];
+                if (aligned != nullptr && j < alignedInClass.size())
+                    (*aligned)[static_cast<size_t> (idx[j])] = alignedInClass[j] != 0;
+            }
         }
         return out;
     }
@@ -498,14 +522,26 @@ namespace drum::analysis
                     own.push_back (h.time);
             std::stable_sort (own.begin(), own.end());
             const double maxLen = maxSegmentSeconds (part.cls);
-            for (size_t i = 0; i < own.size(); ++i)
+            const double duration = static_cast<double> (x.size()) / sampleRate;
+            // 前 0.1 秒以内と後 0.15 秒以内に同じ種類の打が無いものだけ（`select_isolated_hits`）。音の終わりも「次の打」と同じに扱い、
+            // 終わりまで 0.15 秒未満の打は選ばない（途中で終わった音を、キットの音にしない）。それで 1 つも残らないときだけ、その打も使う
+            const auto isolated = [&] (size_t i, bool untilEnd)
             {
-                // 前 0.1 秒以内と後 0.15 秒以内に同じ種類の打が無いものだけ（`select_isolated_hits`）
                 const double prevT = i > 0 ? own[i - 1] : -infinity, nextT = i + 1 < own.size() ? own[i + 1] : infinity;
                 if (own[i] - prevT < preSec || nextT - own[i] < postSec)
+                    return false;
+                return ! (untilEnd && duration - own[i] < postSec);
+            };
+            bool untilEnd = false;
+            for (size_t i = 0; i < own.size() && ! untilEnd; ++i)
+                untilEnd = isolated (i, true);
+            for (size_t i = 0; i < own.size(); ++i)
+            {
+                if (! isolated (i, untilEnd))
                     continue;
+                const double nextT = i + 1 < own.size() ? own[i + 1] : infinity;
                 const double available = nextT - own[i];
-                const Index start = std::max (static_cast<Index> (roundHalfEven ((own[i] - sampleLeadSec) * sampleRate)), Index (0));
+                const Index start = static_cast<Index> (roundHalfEven ((own[i] - sampleLeadSec) * sampleRate)); // 負なら、音の頭より前から（その分は無音）
                 const Index length = static_cast<Index> (std::min (available - sampleLeadSec, maxLen) * sampleRate);
                 const Index end = std::min (start + length, static_cast<Index> (x.size()));
                 if (end - start < static_cast<Index> (0.01 * sampleRate))
@@ -513,7 +549,9 @@ namespace drum::analysis
                 Segment seg;
                 seg.cls = part.cls;
                 seg.time = own[i];
-                seg.audio.assign (x.begin() + start, x.begin() + end);
+                // 打点が頭から `sampleLeadSec` 以内でも、立ち上がりが他の音と同じ位置に来るように、足りない分を無音で埋める
+                seg.audio.assign (static_cast<size_t> (std::max (-start, Index (0))), 0.0);
+                seg.audio.insert (seg.audio.end(), x.begin() + std::max (start, Index (0)), x.begin() + end);
                 const int nIn = std::max (static_cast<int> (0.001 * static_cast<double> (sr)), 1);
                 const auto fadeIn = linspace (0.0, 1.0, nIn);
                 for (int n = 0; n < nIn; ++n)
@@ -529,6 +567,27 @@ namespace drum::analysis
                 segments.push_back (std::move (seg));
             }
         }
+        return segments;
+    }
+
+    std::vector<Segment> alignedSegments (std::vector<Segment> segments, const std::vector<Hit>& hits, const std::vector<bool>& aligned)
+    {
+        std::map<std::pair<int, double>, bool> alignedByHit; // 同じ種類・同じ時刻の打は、後のものが残る（Python の辞書と同じ）
+        for (size_t i = 0; i < hits.size() && i < aligned.size(); ++i)
+            alignedByHit[{ hits[i].cls, hits[i].time }] = aligned[i];
+        const auto isAligned = [&] (const Segment& seg)
+        {
+            const auto found = alignedByHit.find ({ seg.cls, seg.time });
+            return found == alignedByHit.end() || found->second;
+        };
+        std::array<bool, numCoarseClasses> anyAligned {};
+        for (const auto& seg : segments)
+            if (isAligned (seg))
+                anyAligned[static_cast<size_t> (seg.cls)] = true;
+        // 合わせた打の区間が 1 つも無い種類（打が 4 つ未満など）は、外さない
+        segments.erase (std::remove_if (segments.begin(), segments.end(),
+                                        [&] (const Segment& seg) { return anyAligned[static_cast<size_t> (seg.cls)] && ! isAligned (seg); }),
+                        segments.end());
         return segments;
     }
 

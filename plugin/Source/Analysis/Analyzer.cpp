@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <numeric>
 
 namespace drum::analysis
 {
@@ -15,6 +16,23 @@ namespace drum::analysis
         void sortByTime (std::vector<Hit>& hits)
         {
             std::stable_sort (hits.begin(), hits.end(), [] (const Hit& a, const Hit& b) { return a.time < b.time; });
+        }
+
+        /** 打を時刻の順に並べ（同じ時刻は元の順）、打ごとの印 `flags` も同じ順に並べ替える。 */
+        void sortByTime (std::vector<Hit>& hits, std::vector<bool>& flags)
+        {
+            std::vector<size_t> order (hits.size());
+            std::iota (order.begin(), order.end(), size_t (0));
+            std::stable_sort (order.begin(), order.end(), [&] (size_t a, size_t b) { return hits[a].time < hits[b].time; });
+            std::vector<Hit> sortedHits;
+            std::vector<bool> sortedFlags;
+            for (size_t i : order)
+            {
+                sortedHits.push_back (hits[i]);
+                sortedFlags.push_back (i < flags.size() && flags[i]);
+            }
+            hits = std::move (sortedHits);
+            flags = std::move (sortedFlags);
         }
     }
 
@@ -66,8 +84,9 @@ namespace drum::analysis
         for (const auto& h : hits)
             if (std::find (partClasses.begin(), partClasses.end(), h.cls) != partClasses.end())
                 withPart.push_back (h);
-        hits = refineOnsets (parts, sampleRate, withPart);
-        sortByTime (hits);
+        std::vector<bool> aligned; // 種類の立ち上がりの形に合わせられた打の印（`hits` と同じ順）
+        hits = refineOnsets (parts, sampleRate, withPart, &aligned);
+        sortByTime (hits, aligned);
         if (! stillWanted (0.3))
             return out;
 
@@ -78,16 +97,21 @@ namespace drum::analysis
         if (out.numDropped > 0)
         {
             std::vector<Hit> kept;
+            std::vector<bool> keptAligned;
             for (size_t i = 0; i < hits.size(); ++i)
                 if (! drop[i])
+                {
                     kept.push_back (hits[i]);
+                    keptAligned.push_back (aligned[i]);
+                }
             hits = std::move (kept);
+            aligned = std::move (keptAligned);
             levels = ownLevels (parts, sampleRate, hits);
         }
 
-        // ④ 一打の切り出しと ⑤ キット（他の音と重なった打は、代表音の候補から外れる）
+        // ④ 一打の切り出しと ⑤ キット（他の音と重なった打は、代表音の候補から外れる。位置を合わせられなかった打も、キットの音にしない）
         out.confidence = hitConfidence (out.separation.stats, hits, sampleRate);
-        const auto segments = cutSegments (parts, sampleRate, hits, out.confidence);
+        const auto segments = alignedSegments (cutSegments (parts, sampleRate, hits, out.confidence), hits, aligned);
         if (! stillWanted (0.5))
             return out;
         out.kit = buildKitByLevel (segments, sampleRate, options.kitSize);

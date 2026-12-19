@@ -35,7 +35,7 @@ pip install -r analysis/requirements-ml.txt
 | `analyze_stem.py` | **解析の参照実装**（計画書のモジュール `Analyzer`）。ドラムのステム 1 本から、キット（`kit.json` と WAV）と打点の MIDI（`hits.mid`）を作る。採譜 → パート分け（NMFD）→ 打点の合わせ直し → 切り出し → 代表音 → 強さ。`--preview` で、そのキットを MIDI だけで鳴らした音（プラグインで鳴る音の予想）も書く | `python analysis/analyze_stem.py ドラム.wav 出力フォルダ --model analysis/models/crnn_egmd_v5.onnx --preview` |
 | `engine_parity.py` | プラグインのエンジンとミキサー（C++ の `SampleEngine` と `Mixer`）が、Python の参照実装（鳴らし方 `render_midi` と、種類ごとのチャンネル `mixer.render_mix`）と同じ音を出すかを、1 サンプル単位で確かめる（CI の build と engine-parity で毎回。Windows と Linux）。鳴らし方だけと、ミキサーの設定 3 通り（a: EQ の全部の帯・コンプ・音量・定位、b: 既定値と違う項目だけを書いた `mix.json`、c: ソロとミュート・端までの定位・極端な値） | `python analysis/engine_parity.py run キット 作業フォルダ --tool build/KitRenderTest_artefacts/Release/KitRenderTest`（`make` → `KitRenderTest … --events … [--mix …]` → `check` を続けて行う。別々にも呼べる） |
 | `transcribe_parity.py` | プラグイン側の採譜（C++: 間引き → 対数メル → ONNX Runtime → 打点を拾う）が Python の参照実装（`transcribe_onnx`）と同じ結果を出すかを確かめる（CI の transcribe-parity。6 通りのサンプリング周波数で、対数メルと確率の差 0） | `python analysis/transcribe_parity.py run 作業フォルダ --tool build/TranscribeTest_artefacts/Release/TranscribeTest` |
-| `analyze_parity.py` | プラグイン側の解析（C++: パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）が Python の参照実装（`analyzer.analyze`）と同じ結果を出すかを確かめる（CI の analyze-parity。合成音 3 本。`--stems-dir data/egmd_stems` で実録音でも比べる。打の数・種類・強さは同じ、時刻と波形の差は 1e-14 以下、キットは同じ音、書き出した 24 bit の WAV も同じ値、`hits.mid` は同じバイト列、`analysis.json` も同じ） | `cmake -S plugin/Source/Analysis -B build-analysis && cmake --build build-analysis` → `python analysis/analyze_parity.py run 作業フォルダ --tool build-analysis/AnalyzeTest` |
+| `analyze_parity.py` | プラグイン側の解析（C++: パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）が Python の参照実装（`analyzer.analyze`）と同じ結果を出すかを確かめる（CI の analyze-parity。合成音 4 本。4 本目は、音の頭と終わりの間際に打を並べたもので、端の打の時刻と、キットの音に選ばれないことも確かめる。`--stems-dir data/egmd_stems` で実録音でも比べる。打の数・種類・強さは同じ、時刻と波形の差は 1e-14 以下、キットは同じ音、書き出した 24 bit の WAV も同じ値、`hits.mid` は同じバイト列、`analysis.json` も同じ） | `cmake -S plugin/Source/Analysis -B build-analysis && cmake --build build-analysis` → `python analysis/analyze_parity.py run 作業フォルダ --tool build-analysis/AnalyzeTest` |
 | `pipeline_parity.py` | プラグインの「ステムを解析」が通る経路の全体（C++ の `analyzeStem`: 音声ファイルを読む → 採譜 → パート分け → 切り出し → キット → 書き出し）が、Python の `analyze_stem.py` と同じ手順（`analyze` → `save_analysis`）と同じフォルダを作るかを確かめる（CI の transcribe-parity。合成音の 5 本: 16／24／32 bit の整数と 32 bit 浮動小数点の WAV、FLAC、ステレオ、日本語の入ったパス。`--stems-dir data/egmd_stems` で実録音でも比べる）。`time` は、3 分の合成のステムの解析の所要時間を測る（`--limit 60` で、1 分を超えたら終了コード 1。Phase 1 段階 2 の判定。結果の行に、コアの数と CPU の名前も出す。CI の計算機は、回によって速さが違う） | `python analysis/pipeline_parity.py run 作業フォルダ --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem`、`python analysis/pipeline_parity.py time 作業フォルダ --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem --limit 60` |
 | `check_regression.py` | **解析の回帰テスト**。`run_eval.py --json` の要約を、基準（`regression_baseline.json`）と比べる。クラウドでも取れる CC BY の標本（StemGMD 12 曲、E-GMD 14 本）で、MIDI だけの距離・種類ごとの距離・位置がずれる打の割合などが基準より悪くなっていないかを見る（CI の analysis-regression）。良くなったら `--update` で基準を更新する | `python analysis/check_regression.py data/results/regression_stemgmd.json stemgmd` |
 | `egmd_offsets.py` | E-GMD の正解（MIDI）と音の時刻のずれを、ファイルごとに測って `label_offsets.csv` に書く（配布物の全部 45,537 本で、18% が 10 ms 以上、3% が 50 ms 以上ずれている。test 分割は 31% と 9%）。学習と採点はこの一覧があれば自動で使う。最後の要約に、正解の時刻が確かでないので学習と採点に使わない本数が出る。`--stems` で `run_eval.py` の形のフォルダに `label_offset.txt` を書く | `python analysis/egmd_offsets.py D:\data\e-gmd-v1.0.0`、`python analysis/egmd_offsets.py --stems data/egmd_stems` |
@@ -59,7 +59,7 @@ pip install -r analysis/requirements-ml.txt
 
 ## 切り出しとキット（`drumeval/extract.py`）
 
-- 前 0.1 秒・後 0.15 秒に他の打が無い打だけを切り出し、次の打の直前まで取る。上限は、混ざったドラムからは 1.5 秒、パート別の切り出しでは種類ごと（`MAX_LEN_SEC`: キック・スネア・ハイハット 1.5 秒、タム 2 秒、シンバル 4 秒。シンバルを 1.5 秒で切ると余韻のぶん高域が減る）。
+- 前 0.1 秒・後 0.15 秒に他の打が無い打だけを切り出し、次の打の直前まで取る。音の終わりも「次の打」と同じに扱う（終わりまで 0.15 秒未満の打は、その種類に他に切り出せる打があれば、切り出さない。2026-12-19。下の「音の頭と終わりの打」）。上限は、混ざったドラムからは 1.5 秒、パート別の切り出しでは種類ごと（`MAX_LEN_SEC`: キック・スネア・ハイハット 1.5 秒、タム 2 秒、シンバル 4 秒。シンバルを 1.5 秒で切ると余韻のぶん高域が減る）。
 - 種類ごとにピークの大きさで層（既定 3）に分け、層の中の複数の打をラウンドロビン（既定 3）にする。打が少ない種類は層を減らす（方式 A）。
 - `build_kit_by_features`: 特徴（ピーク dB、減衰時間、スペクトル重心）の k-means で種類ごとに代表音を残し、`render_kit(..., hit_features=, hit_levels_db=, gain_match=True, choke=True)` で各打に最も近い音を選び、音量を合わせ、同じ種類の次の打で止める（方式 C）。合成音では A 0.75 → C 0.44（自己再現 0.10）。
 - 打点に強さが無ければ、打点直後 20 ms のピークを種類ごとの分布で 1〜127 に割り当てる（計画書 3.2）。
@@ -72,17 +72,26 @@ pip install -r analysis/requirements-ml.txt
 
 1. 採譜（ONNX のモデル。`hits=` で打点を渡せばそれを使う）→ 2. NMFD でパート分け → 3. **打点の合わせ直し**（`refine_onsets`。下）→ 4. **音の無い打を除く**（`silent_hits`: その種類の大きい打より 40 dB 以上小さい打。採譜の誤検出のうち、そのパートに音が無い時刻のもの）→ 5. 切り出し → 6. **キット**（`build_kit_by_level`。下）→ 7. 強さ。
 
-**打点の合わせ直し**（`refine_onsets`）: 種類ごとに立ち上がりの形のひな形（各打の立ち上がりの強さの中央値）を作り、各打をひな形との相互相関が最大になる位置へ動かす（元の時刻から ±20 ms、隣の同じ種類の打との間隔の 0.45 倍まで）。同じ種類の打は立ち上がりの同じ位置に時刻がそろうので、どの音をどの打の時刻に置いても位置が合う。2026-11-17 に作り直した: それまでの「1 打ごとに立ち上がりを探す」方法は、正解の打点でもキックの 10% を 5 ms 以上ずらしていた（区分 A の a07 で「MIDI だけだとキックが悪い」。方式 C は打ごとに相互相関で置き直すので隠れていた）。正解の時刻との差のばらつきが 5 ms を超える打は、StemGMD でキック 11% → 1%、スネア 7% → 2%、ハイハット 9% → 5%。E-GMD でキック 4% → 1%、スネア 9% → 8%、ハイハット 15% → 8%（正解の打点から始めたとき）。
+**打点の合わせ直し**（`refine_onsets`）: 種類ごとに立ち上がりの形のひな形（各打の立ち上がりの強さの中央値）を作り、各打をひな形との相互相関が最大になる位置へ動かす（元の時刻から ±20 ms、隣の同じ種類の打との間隔の 0.45 倍まで）。同じ種類の打は立ち上がりの同じ位置に時刻がそろうので、どの音をどの打の時刻に置いても位置が合う。2026-11-17 に作り直した: それまでの「1 打ごとに立ち上がりを探す」方法は、正解の打点でもキックの 10% を 5 ms 以上ずらしていた（区分 A の a07 で「MIDI だけだとキックが悪い」。方式 C は打ごとに相互相関で置き直すので隠れていた）。正解の時刻との差のばらつきが 5 ms を超える打は、StemGMD でキック 11% → 1%、スネア 7% → 2%、ハイハット 9% → 5%。E-GMD でキック 4% → 1%、スネア 9% → 8%、ハイハット 15% → 8%（正解の打点から始めたとき）。音の頭と終わりの間際の打（比べる区間が音の外に出る打。頭から 50 ms 以内と、終わりの 40 ms 以内）は、音の外を無音として比べる（2026-12-19。それまでは動かさず、採譜の刻み = 約 10 ms のままだった）。合わせた打点が音の頭より前に来る打（音が、その打の途中から始まっている）は、合わせない。
 
 **キット**（`build_kit_by_level`。製品のキット）: 種類ごとに、音量の順に 24 個の区分（同じ数ずつ）に分け、各区分から「普通の音」（音色がその区分の中央に最も近く、余韻の途中で切れていない音）を 1 つずつ選ぶ。**分離の確からしさ**の低い打からは取らない。MIDI では音量だけで音を選ぶので、音色のばらつきを覆う選び方（`build_kit_by_features`。特徴の k-means の代表。方式 C 用）だと、他の音が混ざった打や余韻の切れた打が、音量の近い普通の打に当たる。MIDI だけの距離は、StemGMD 1.04／1.54 → 1.02／1.50、E-GMD 0.92／1.18 → 0.84／1.13（正解の打点／取りこぼしあり）。
 
 **分離の確からしさ**（`nmfd.hit_confidence`、0〜1）: 打点から 60 ms の間の、Wiener マスクの値の平均（そのパートの取り分で重み付け）。1 に近いほど、その時刻のその帯域はそのパートの音だけ。小さいほど他の音と重なっていて、取り出した音には他の音が混ざる。StemGMD の本当のパート別録音で、打ごとの SN 比との順位相関は 0.78（キック）〜0.92（ハイハット）。スネアと同時に鳴ったハイハットは SN 比の中央値が +2.4 dB しかなく（単独なら +9.4 dB）、そのまま代表音にすると、キットのハイハットの 31〜33% が「ほぼ別の太鼓の音」になる。0.8（とその種類の中央値の小さい方）未満の打を候補から外すと 1〜3% に減る（`extract.confident_segments`）。重なった打も、打点（MIDI）と強さには残る。計画書の「信頼度表示」（Phase 2）の材料にもなる（`kit.json` の各音の `confidence`、`analysis.json` の `confidence_median`）。
 
+**音の頭と終わりの打**（2026-12-19。キットの音の候補にしない打も、打点（MIDI）と強さには残る）:
+
+- **音の終わりで切れた打は、キットの音の候補にしない**: 音の終わりを「次の打」と同じに扱い、終わりまで 0.15 秒未満の打は切り出さない（`select_isolated_hits` の `duration`）。その種類に、それしか切り出せる打が無いときだけ、使う。
+- **位置を合わせられなかった打も、候補にしない**（`aligned_segments`。`refine_onsets` の `stats["corr"]` が None の打）: 音の頭で切れている打と、立ち上がりの無い打（立ち上がりの強さが、その種類の中央値の 1% 未満）。時刻が採譜の刻みのままなので、切り出した音の頭から立ち上がりまでの長さが、他の音とそろわない。その種類に、合わせた打の音が 1 つも無いとき（打が 4 つ未満の種類など）は、外さない。
+- **頭の打は、無音を足して切り出す**: 打点が音の頭から 2 ms 以内の打（ループを小節の頭で切ったもの）は、切り出すときに、足りない分を無音で埋める（立ち上がりが、他の音と同じ「頭から 2 ms」に来る。それまでは、頭の 1 ms のフェードインが立ち上がりに掛かっていた）。
+- きっかけ: StemGMD の標本の 1 曲で、曲の終わりで切れたキックの断片（41 ms）がキットの音に選ばれ、大きいキック 6 打に使われていた（その曲のキックの距離 0.354 → 0.198）。60 秒だけ解析するときは、終わりで切れる打が必ずある。正解の打点での MIDI だけの距離は、StemGMD の 12 曲で 1.007 → 0.988（キック 0.279 → 0.254）、E-GMD の 14 本で 0.848 → 0.845（キック 0.254 → 0.244）。記録は `docs/phase0/結果/2026-12-19_採譜v6_生音の標本と入力の音量.md` の 7。
+- 見分けられないもの: 音が打の途中から始まるステムで、切れ方が深いとき（立ち上がりの鋭い音、または数 ms 以上切れた低い音）は、立ち上がりの欠けた音が候補に入ることがある。
+- 評価の道具の方式 C（`render_kit` の `align`）も、頭から 2 ms 以内の打を鳴らす（置く位置が音の頭より前に出る分を捨てる。`render_midi` と同じ）。2026-12-19 まで、その打を丸ごと飛ばしていた（頭の打の時刻を合わせ直すようにしたら、方式 C のキックの距離だけが、1 曲で 0.1 ほど大きく出て、気付いた）。
+
 **キットと MIDI の約束**（プラグインの `SampleEngine` と同じ。変えるときは両方を変える）:
 
 - **強さ ↔ 音量**: MIDI の強さ 1〜127 は、種類ごとの打のピークの範囲（`kit.json` の `level_range_db`: [下限, 上限]）に dB で線形に対応する（`velocity_for_level`／`level_for_velocity`）。上限はその曲のその種類の最も大きい打、下限は「上限 − 30 dB」と最も小さい打の小さい方（`level_range_for`）。
 - **音の選び方**: その種類の代表音のうち、ピークが目標に最も近い音。残りの差は音量で合わせる（持ち上げるのは +12 dB まで。下げる側は制限しない）。同じ強さなら同じ音（ラウンドロビンはしない。±0.5 dB の幅で回しても距離が 0.12〜0.17 増える）。
-- **位置**: 各音は立ち上がりの 2 ms 前から始まる（`lead_sec`）。`render_midi` は打点の 2 ms 前から置く。プラグインは打点から鳴らし始め、2 ms を遅れとしてホストに伝える（ホストが補正して、立ち上がりが打点に重なる）。
+- **位置**: 各音は立ち上がりの 2 ms 前から始まる（`lead_sec`。打点が音の頭から 2 ms 以内の打は、足りない分を無音で埋めてある）。`render_midi` は打点の 2 ms 前から置く。プラグインは打点から鳴らし始め、2 ms を遅れとしてホストに伝える（ホストが補正して、立ち上がりが打点に重なる）。
 - **チョーク**: シンバル以外は、同じ種類の次の打の立ち上がりから 5 ms で前の音を止める。
 - `render_midi(hits, kit)` が、この約束で MIDI だけからキットを鳴らす参照実装。`render_kit(..., hit_features=…)`（方式 C）は打ごとに元の音の特徴で音を選ぶので、MIDI に無い情報を使っている。**プラグインで実際に鳴るのは `render_midi` の音。**
 - C++ のエンジンと `render_midi` は 1 サンプル単位で一致する（差の最大 5e-7。`engine_parity.py`）。

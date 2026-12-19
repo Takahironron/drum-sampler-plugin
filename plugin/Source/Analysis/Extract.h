@@ -73,8 +73,12 @@ namespace drum::analysis
         std::vector<KitPart> parts; // 音のある種類だけ。kick、snare、hihat、tom、cymbal の順
     };
 
-    /** `extract.refine_onsets`（既定の設定）。返り値は `hits` と同じ順で、時刻だけを直したもの。 */
-    std::vector<Hit> refineOnsets (const std::vector<PartAudio>& parts, int sampleRate, const std::vector<Hit>& hits);
+    /** `extract.refine_onsets`（既定の設定）。返り値は `hits` と同じ順で、時刻だけを直したもの。
+        音の頭と終わりの間際の打は、音の外を無音として、種類の立ち上がりの形に合わせる。
+        `aligned` を渡すと、合わせられた打の印を入れる（`hits` と同じ順。Python の `stats["corr"]` が None でない打）。
+        合わせなかった打（合わせると打点が音の頭より前に来る打、立ち上がりの無い打、打が 4 つ未満の種類の打）は false。 */
+    std::vector<Hit> refineOnsets (const std::vector<PartAudio>& parts, int sampleRate, const std::vector<Hit>& hits,
+                                   std::vector<bool>* aligned = nullptr);
 
     /** `analyzer.analyze` の `own_levels`: 各打の自分の区間のピーク（dB）。区間が短すぎる打、パートの無い種類は値なし。 */
     std::vector<std::optional<double>> ownLevels (const std::vector<PartAudio>& parts, int sampleRate, const std::vector<Hit>& hits);
@@ -82,9 +86,15 @@ namespace drum::analysis
     /** `extract.silent_hits`。 */
     std::vector<bool> silentHits (const std::vector<Hit>& hits, const std::vector<std::optional<double>>& levelsDb, double floorDb = -40.0);
 
-    /** `extract.cut_segments_from_parts`。`confidence`（`hits` と同じ順）があれば、区間に付ける（`attach_confidence`）。 */
+    /** `extract.cut_segments_from_parts`。`confidence`（`hits` と同じ順）があれば、区間に付ける（`attach_confidence`）。
+        音の終わりの間際の打（終わりまで 0.15 秒未満）は、その種類に他の区間があれば、切り出さない。
+        打点が音の頭から 2 ms 以内の打は、足りない分を無音で埋める（立ち上がりが、他の音と同じ位置に来る）。 */
     std::vector<Segment> cutSegments (const std::vector<PartAudio>& parts, int sampleRate, const std::vector<Hit>& hits,
                                       const std::vector<std::optional<double>>& confidence);
+
+    /** `extract.aligned_segments`: 位置を合わせられなかった打（`refineOnsets` の `aligned` が false）の区間を外す（キットの音の候補に
+        しない）。その種類に、合わせた打の区間が 1 つも無いときは、外さない。`aligned` は `hits` と同じ順。 */
+    std::vector<Segment> alignedSegments (std::vector<Segment> segments, const std::vector<Hit>& hits, const std::vector<bool>& aligned);
 
     /** `extract.segment_features`。 */
     Features segmentFeatures (const std::vector<double>& audio, int sampleRate);

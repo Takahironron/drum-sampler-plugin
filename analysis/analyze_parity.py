@@ -12,7 +12,8 @@
     python analyze_parity.py check 作業フォルダ        # 比べる（違えば終了コード 1）
     python analyze_parity.py run   作業フォルダ --tool <AnalyzeTest の実行ファイル>     # 上の 3 つを続けて行う
 
-- 検査用のステムは合成音の 3 本: 44.1 kHz（タムのパートあり）、48 kHz（タムの打が 4 つ未満 = タムのパート無し）、22.05 kHz（窓 1024）。
+- 検査用のステムは合成音の 4 本: 44.1 kHz（タムのパートあり）、48 kHz（タムの打が 4 つ未満 = タムのパート無し）、22.05 kHz（窓 1024）、
+  音の端に打のあるもの（`EDGE_HITS`。音の外を無音として位置を合わせる所と、キットの音の候補の決まりを通す）。
   打点は、正解に時刻の揺れ・取りこぼし・誤検出を足したもの（採譜の結果に似せる）。32 bit float の WAV と CSV なので、
   Python と C++ は同じ値を読む。
 - `--stems-dir data/egmd_stems`（`drums.wav` と `hits.mid` のあるフォルダの集まり）を付けると、本物の録音でも比べる
@@ -49,7 +50,16 @@ STATS_TOLERANCE = 1e-8  # kept／claimed の差の上限（その曲の最大値
 TIME_TOLERANCE = 1e-9  # 打点の時刻の差の上限（秒）
 VALUE_TOLERANCE = 1e-8  # ピーク（dB）、分離の確からしさ、特徴、強さの範囲の差の上限
 MIDI_OFFSETS = {"fewtoms_48000": 1.25}  # hits.mid の時刻に足す秒数（解析した区間がファイルの途中から始まるとき）。書いていないステムは 0
-SYNTH_STEMS = (("toms_44100", 20.0), ("fewtoms_48000", 12.0), ("small_22050", 9.0))  # (名前_サンプリング周波数, 秒)
+SYNTH_STEMS = (("toms_44100", 20.0), ("fewtoms_48000", 12.0), ("small_22050", 9.0), ("ends_44100", 8.0))  # (名前_サンプリング周波数, 秒)
+# 「ends」のステムの、音の端の打（秒。負の値は、終わりからの秒数）:
+#   頭のキック = 音の外を無音として位置を合わせ、切り出しの頭を無音で埋めて、キットの音にする打（合わせた時刻が、頭から 2 ms 以内に
+#     来る位置に置く。このステムのキックは、パート分けの前ぶれの分、立ち上がりの約 3 ms 前が打点になる）
+#   頭のスネア = 合わせると打点が音の頭より前に来る（同じく、前ぶれの分）ので、合わせない打。キットの音にしない
+#   終わりの間際のハイハット（終わりまで 30 ms）= 位置は合わせるが、切り出さない打
+#   終わりの間際のキック（終わりまで 90 ms）= 切り出さない打
+#   終わりの間際にしか無いシンバル = それでも使う打
+EDGE_HITS = ((0.0035, "kick"), (0.004, "snare"), (-0.03, "hihat_closed"), (-0.09, "kick"), (-0.12, "crash"))
+EDGE_HIT_SHIFT = 0.003  # 端の打の、採譜の時刻のずれ（採譜の刻みのぶん）
 
 
 def make_stem(name: str, seconds: float, seed: int) -> tuple[np.ndarray, int, list[Hit]]:
@@ -68,6 +78,9 @@ def make_stem(name: str, seconds: float, seed: int) -> tuple[np.ndarray, int, li
         truth = [h for h in truth if to_coarse(h.cls) != "tom"] + toms[:2]
     elif sum(1 for h in truth if to_coarse(h.cls) == "tom") < 6:  # タムのパートができるだけの打を足す
         truth += [Hit(float(rng.uniform(0.5, seconds - 1.0)), "tom_mid", int(rng.integers(60, 128))) for _ in range(6)]
+    if kind == "ends":  # 音の端の打だけを端に置く（他の打は端から離す。シンバルは、終わりの間際の 1 打だけにする）
+        truth = [h for h in truth if 0.3 < h.time < seconds - 0.5 and to_coarse(h.cls) != "cymbal"]
+        truth += [Hit(t if t >= 0 else seconds + t, cls, 110) for t, cls in EDGE_HITS]
     truth.sort(key=lambda h: h.time)
     x = render(truth, sr=sr, duration=seconds, variation=0.6, seed=seed + 1)
     x = x + 1e-4 * rng.standard_normal(x.size)  # 録音と同じく、薄い雑音を足す
@@ -77,6 +90,9 @@ def make_stem(name: str, seconds: float, seed: int) -> tuple[np.ndarray, int, li
     hits = [Hit(float(h.time + rng.uniform(-0.006, 0.006)), to_coarse(h.cls), None) for h in truth if rng.random() >= 0.05]
     for _ in range(max(len(truth) * 3 // 100, 1)):
         hits.append(Hit(float(rng.uniform(0.0, seconds - 0.2)), str(rng.choice(["kick", "snare", "hihat", "cymbal"])), None))
+    if kind == "ends":  # 端の打は、取りこぼしにも誤検出にも任せず、決まった時刻で入れる（採譜の刻みのぶん、少しずらす）
+        hits = [h for h in hits if 0.2 < h.time < seconds - 0.4 and h.cls != "cymbal"]
+        hits += [Hit((t if t >= 0 else seconds + t) + EDGE_HIT_SHIFT, to_coarse(cls), None) for t, cls in EDGE_HITS]
     hits = [h for h in hits if 0.0 <= h.time < x.size / sr]
     hits.sort(key=lambda h: h.time)
     return x, sr, hits
@@ -119,7 +135,34 @@ def python_reference(work: Path, name: str) -> dict:
             "kit_lengths": {c: [int(s.size) for layer in layers for s in layer.samples] for c, layers in a.kit.parts.items()},
             "timings_sec": a.timings}
     (work / f"python_{name}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    if name.startswith("ends_"):
+        check_edge_hits(name, a)
     return meta
+
+
+def check_edge_hits(name: str, a) -> None:
+    """「ends」のステムが、端の打の決まりを全部通っていることを確かめる（通っていなければ、検査用のステムの作りが悪い）。"""
+    sources = {c: [(t, s) for layer in layers for t, s in zip(layer.source_times, layer.samples)] for c, layers in a.kit.parts.items()}
+    times = {c: sorted(t for t, _ in v) for c, v in sources.items()}
+    at_head = {c: [h.time for h in a.hits if h.cls == c and h.time < 0.05] for c in ("kick", "snare")}
+    at_end = {c: [h.time for h in a.hits if h.cls == c and h.time > a.duration - 0.15] for c in ("kick", "hihat")}
+    problems = []
+    head_kick = [s for t, s in sources.get("kick", []) if t < 0.05]
+    if not (len(at_head["kick"]) == 1 and at_head["kick"][0] < 0.002 and len(head_kick) == 1):
+        problems.append(f"頭のキックが、位置を合わせてキットの音になっていない: 打 {at_head['kick']}、キットの音 {times.get('kick', [])[:2]}")
+    elif not (np.all(head_kick[0][:20] == 0.0) and np.any(head_kick[0][:200] != 0.0)):
+        problems.append("頭のキックの音の頭が、無音で埋まっていない")
+    if not (len(times.get("snare", [])) >= 4 and times["snare"][0] > 0.05 and at_head["snare"] == [0.004 + EDGE_HIT_SHIFT]):
+        problems.append(f"頭のスネア（合わせない打）が、動いているか、キットの音になっている: 打 {at_head['snare']}、キットの音 {times.get('snare', [])[:2]}")
+    if not (len(at_end["hihat"]) == 1 and abs(at_end["hihat"][0] - (a.duration - 0.03)) < 0.01 and at_end["hihat"][0] not in times.get("hihat", [])
+            and len(times.get("hihat", [])) >= 2 and times["hihat"][-1] < a.duration - 0.15):
+        problems.append(f"終わりの間際のハイハットが、合わせ直されていないか、キットの音になっている: 打 {at_end['hihat']}、キットの音 {times.get('hihat', [])[-2:]}")
+    if not (len(at_end["kick"]) == 1 and len(times.get("kick", [])) >= 2 and times["kick"][-1] < a.duration - 0.15):
+        problems.append(f"終わりの間際のキックが、キットの音になっている: 打 {at_end['kick']}、キットの音 {times.get('kick', [])[-2:]}")
+    if not (len(times.get("cymbal", [])) == 1 and times["cymbal"][0] > a.duration - 0.15):
+        problems.append(f"終わりの間際にしか無いシンバルが、キットの音になっていない: {times.get('cymbal')}")
+    if problems:
+        raise SystemExit(f"{name}: " + "／".join(problems))
 
 
 def cmd_make(work: Path, seed: int, stems_dir: Path | None, max_stems: int, stem_seconds: float) -> int:
