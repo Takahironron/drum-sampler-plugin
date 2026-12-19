@@ -98,6 +98,7 @@
 - **著作権（R3）**: 市販曲から切り出した音や、市販曲のステムをリポジトリにコミットしない。評価用ステムはリポジトリの外（例: `data/`、`.gitignore` 済み）に置く。
 - **OSS**: STK（MIT 形式）、Mutable Instruments のファームウェア（MIT）、ONNX Runtime（MIT）、Demucs（MIT）は組み込める。RipplerX・Kit・nlm などの GPL 系はコードをコピーせず、読んで仕組みを学んで自分で書き直す。
 - **学習データ・モデル**: 製品に入れる採譜・パート分けモデルは、CC BY 4.0 のデータ（E-GMD、Groove MIDI Dataset、StemGMD）と自社の合成データから自分で学習する。ADTOF、LarsNet の学習済みモデル、Demucs の重み、madmom の同梱モデルは非商用なので評価・比較にだけ使う（`docs/phase0/ライセンス一覧.md`）。
+- **学習したモデルは、このリポジトリにコミットしない**（このリポジトリは公開。`analysis/models/.gitignore`。例外は、合成データで学習した小さい `crnn_synth_v0`）。製品に入れる採譜モデル（v6 から）の置き場は、非公開のリポジトリ `Takahironron/drum-sampler-models`（2026-12-19、Takahiro）。置くのは、学習した PC から `python analysis\put_model.py crnn_egmd_v6`（`.onnx`・`.json`・`.best.pt`・`.log.txt` を写して push する。しきい値を選び直したら、もう一度）。クラウドで使うときは、置き場のリポジトリをセッションにつないで、クローンの中のファイルを `--model` で直接指す（`analysis/models/` に写さない。`git add -f` もしない）。評価用に限るモデル（v1〜v5、`crnn_ft_*`）は、置き場にも置かない。
 - **増強に混ぜる音（にじみ）も権利の明確な音だけ**: 製品用のモデル（v6 から）は `analysis/make_bleed_set.py` の合成音を使う。CD 曲のステムを増強や微調整に使ったモデル（v1〜v5、`crnn_ft_*`）は評価用に限る。
 - **特許（R9）**: 録音から材質を推定する米国特許（UNC、US 9,401,684 B2）がある。Phase 2 で推定を入れる前に請求項と権利の状態を確認する。
 - **実時間処理**: オーディオスレッドでメモリの確保、ロック、ファイル入出力、推論をしない。
@@ -132,6 +133,7 @@
 | 評価用ステム一覧（Phase 0） | `docs/phase0/評価用ステム一覧.md` |
 | 手元（Windows）で評価を走らせる手順（7〜9 は、プラグインを DAW で確かめる手順。9 が M1 の判定） | `docs/phase0/手元での評価の手順.md` |
 | E-GMD で採譜モデルを学習する手順 | `docs/phase0/E-GMD学習の手順.md` |
+| 学習した採譜モデルの置き場（非公開のリポジトリ）と、そこに置く道具 | `Takahironron/drum-sampler-models`（中の `README.md` に、モデルの一覧と使い方）、`analysis/put_model.py` |
 | 評価の結果の記録 | `docs/phase0/結果/`（手元の出力は `data/results/`、コミットしない） |
 | 採点スクリプト（F 値、STFT 距離） | `analysis/`（`analysis/README.md`） |
 | クラウドでも使える実データの評価セット（CC BY 4.0。`data/` に取ってくる。コミットしない） | `analysis/fetch_egmd_sample.py`（E-GMD の 14 本。正解 MIDI、タム・シンバル・電子系のキット）、`analysis/fetch_stemgmd_sample.py`（StemGMD の 12 曲。パート別の単独録音 = 分離の本当の正解）。取った後 `python analysis/run_eval.py data/stemgmd_stems --parts nmfd-oracle`。E-GMD の標本は、正解と音の時刻のずれを `label_offset.txt` に書いてある（`run_eval.py` が直して使う） |
@@ -154,6 +156,7 @@
 
 ## 関連リポジトリ
 
+- `Takahironron/drum-sampler-models`（非公開）: 製品に入れる採譜モデルの置き場（v6 から）。コードと記録は、このリポジトリに置く。
 - `Takahironron/music-genre-verification` の `research/drum-physical-modeling/`: ドラム物理モデリング研究。
   - `D1_products.md`: 製品・実装、OSS のライセンス、製品のパラメータ比較
   - `D2_methods.md`: 手法・文献、部位ごとのモデル化、JUCE で実時間に実装する選択肢
