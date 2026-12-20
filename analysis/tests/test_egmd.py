@@ -152,6 +152,16 @@ def test_train_egmd_and_eval(tmp_path):
     from drumeval.infer import load_meta
 
     assert load_meta(out)[2] == meta["thresholds"]  # 採譜（Python。C++ も同じ項目を読む）は、書いた値を使う
+    assert meta["thresholds_chosen_on"]["input_level"] == "none"  # 選んだときの入力の音量（このモデルの json には input_level が無い）
+    # モデルの json に input_level があれば、採点も、しきい値を選ぶのも、その音量にそろえて行う（プラグインと同じ条件）
+    meta["input_level"] = {"stat": "peak", "dbfs": -15.0}
+    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    r = subprocess.run([sys.executable, str(ev), str(out), str(root), "--split", "validation", "--seconds", "5", "--write-thresholds"], capture_output=True, text=True)
+    assert r.returncode == 0 and "入力の音量を peak:-15 にそろえた（モデルの json）" in r.stdout, r.stdout + r.stderr
+    meta = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["thresholds_chosen_on"]["input_level"] == "peak:-15" and meta["input_level"] == {"stat": "peak", "dbfs": -15.0}
+    r = subprocess.run([sys.executable, str(ev), str(out), str(root), "--split", "validation", "--seconds", "5", "--input-level", "none"], capture_output=True, text=True)
+    assert r.returncode == 0 and "入力の音量はそろえない（--input-level none。モデルの json は peak:-15）" in r.stdout, r.stdout + r.stderr
 
 
 def test_tracks_with_uncertain_label_times_are_not_used(tmp_path):

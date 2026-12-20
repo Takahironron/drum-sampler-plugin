@@ -18,6 +18,8 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。変え�
   22.05 kHz（間引かない）、96 kHz（147/640）、32 kHz（441/640）、16 kHz（441/320 = 補間）。長さは 1 本ずつ変える。
   32 bit float の WAV なので、Python と C++ は同じ標本を読む。
 - 比べるもの: 対数メル（フレーム数と値）、モデルの出力の確率、打点（数・種類・時刻）。
+- 入力の音量をそろえる経路（モデルの json の `input_level`。2026-12-20）も比べる: 同じモデルの写しの json に `input_level` を足して
+  （作業フォルダの `input_level/`）、音の大きいステム、小さいステム、そのままのステムの 3 本で、上と同じものと、掛けた倍率を比べる。
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit  # noqa: E402
 from drumeval.features import log_mel, pick_hits  # noqa: E402
-from drumeval.infer import import_onnxruntime, load_meta, resample_to  # noqa: E402
+from drumeval.infer import import_onnxruntime, input_gain, load_meta, model_input_level, resample_to  # noqa: E402
 from drumeval.synth import random_pattern, render  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -43,6 +45,12 @@ FEATURE_TOLERANCE = 1e-4  # 対数メル（log(1 + 1000·x)）の差の上限。
 PROBABILITY_TOLERANCE = 1e-3  # 確率の差の上限。同じ版の ONNX Runtime でも、スレッドの数や CPU の命令で丸めが変わる
 TIME_TOLERANCE = 1e-6  # 打点の時刻の差の上限（秒）
 STEMS = ("mono_44100", "stereo_48000", "mono_22050", "mono_96000", "mono_32000", "mono_16000")
+# 入力の音量をそろえる経路の検査に使うステム: (名前, 元にする形, 音量の倍率)。元の最大値は 0.5（−6 dBFS）なので、
+# 大きい音（−0.4 dBFS）、小さい音（−40 dBFS）、そのまま、の 3 本になる
+LEVEL_STEMS = (("loud_44100", "mono_44100", 1.9), ("quiet_48000", "stereo_48000", 0.02), ("same_22050", "mono_22050", 1.0))
+LEVEL_DIR = "input_level"  # 作業フォルダの中の、この検査の置き場
+LEVEL_DBFS = -15.0  # モデルの写しの json に書く値
+GAIN_TOLERANCE = 1e-12  # 掛けた倍率の差（相対）の上限
 
 
 def make_stem(name: str, seconds: float, seed: int) -> tuple[np.ndarray, int]:
@@ -70,27 +78,61 @@ def python_reference(wav: Path, model: Path) -> dict:
     ort = import_onnxruntime()
 
     cfg, classes, thr = load_meta(model)
+    level = model_input_level(model)  # モデルの json に input_level があれば、間引いた後の音の音量をそろえる
     x, sr = load_mono(str(wav), None)
     if sr != cfg.sr:
         x = resample_to(x, sr, cfg.sr)
+    gain = 1.0
+    if level is not None:
+        gain = input_gain(x, cfg.hop, level)
+        x = np.asarray(x, dtype=np.float64) * gain
     feat = log_mel(x, cfg)
     sess = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
     prob = sess.run(None, {sess.get_inputs()[0].name: feat[None]})[0][0]
     hits = pick_hits(prob, cfg, classes, thr)
-    return {"features": feat, "probs": prob, "times": np.array([h.time for h in hits]), "classes": [h.cls for h in hits]}
+    return {"features": feat, "probs": prob, "times": np.array([h.time for h in hits]), "classes": [h.cls for h in hits],
+            "gain": gain, "levelled": level is not None}
+
+
+def _write_reference(wav: Path, x: np.ndarray, sr: int, model: Path) -> dict:
+    import soundfile as sf
+
+    sf.write(wav, x.astype(np.float32), sr, subtype="FLOAT")
+    ref = python_reference(wav, model)
+    np.savez(wav.with_name(f"python_{wav.stem}.npz"), features=ref["features"], probs=ref["probs"], times=ref["times"], classes=np.array(ref["classes"]),
+             gain=np.float64(ref["gain"]), levelled=np.bool_(ref["levelled"]))
+    print(f"書き出した: {wav}（{x.shape[0] / sr:.1f} 秒、{sr} Hz、{x.shape[1]} ch）、Python: フレーム {ref['features'].shape[0]}、打 {len(ref['classes'])}"
+          + (f"、音量をそろえる倍率 {ref['gain']:.4f}" if ref["levelled"] else ""))
+    return ref
+
+
+def level_model(work: Path, model: Path) -> Path:
+    """モデルの写し（json に `input_level` を足したもの）を、作業フォルダの `input_level/` に置いて、そのパスを返す。"""
+    import shutil
+
+    out = work / LEVEL_DIR / f"{model.stem}_level.onnx"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(model, out)
+    meta = json.loads(model.with_suffix(".json").read_text(encoding="utf-8"))
+    meta["input_level"] = {"stat": "peak", "dbfs": LEVEL_DBFS}
+    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
 
 
 def cmd_make(work: Path, model: Path, seconds: float, seed: int) -> int:
-    import soundfile as sf
-
     work.mkdir(parents=True, exist_ok=True)
     for i, name in enumerate(STEMS):
         x, sr = make_stem(name, seconds if i < 3 else seconds / 3.0, seed + 10 * i + 3)
-        wav = work / f"{name}.wav"
-        sf.write(wav, x.astype(np.float32), sr, subtype="FLOAT")
-        ref = python_reference(wav, model)
-        np.savez(work / f"python_{name}.npz", features=ref["features"], probs=ref["probs"], times=ref["times"], classes=np.array(ref["classes"]))
-        print(f"書き出した: {wav}（{x.shape[0] / sr:.1f} 秒、{sr} Hz、{x.shape[1]} ch）、Python: フレーム {ref['features'].shape[0]}、打 {len(ref['classes'])}")
+        _write_reference(work / f"{name}.wav", x, sr, model)
+    # 入力の音量をそろえる経路: json に input_level を足したモデルの写しで、音量の違うステムを採譜する
+    levelled = level_model(work, model)
+    for i, (name, base, scale) in enumerate(LEVEL_STEMS):
+        x, sr = make_stem(base, seconds / 3.0, seed + 10 * i + 71)
+        ref = _write_reference(work / LEVEL_DIR / f"{name}.wav", scale * x, sr, levelled)
+        plain = python_reference(work / LEVEL_DIR / f"{name}.wav", model)
+        if not ref["levelled"] or (scale != 1.0 and float(np.max(np.abs(ref["features"] - plain["features"]))) < 0.1):
+            print(f"{name}: 音量をそろえても、対数メルが変わっていない（検査になっていない）")
+            return 1
     return 0
 
 
@@ -126,8 +168,18 @@ def compare(work: Path, name: str) -> tuple[bool, str]:
         d_time = float(np.max(np.abs(times - ref["times"]))) if times.size else 0.0
         if d_time > TIME_TOLERANCE:
             problems.append(f"打点の時刻の差 {d_time:.2e} 秒")
+    # 入力の音量をそろえたか（モデルの json の input_level）と、掛けた倍率
+    levelled, gain = bool(ref["levelled"]), float(ref["gain"])
+    gain_text = ""
+    if bool(info.get("level_input", False)) != levelled:
+        problems.append(f"入力の音量をそろえたかが違う（C++ {info.get('level_input')}、Python {levelled}）")
+    elif levelled:
+        cpp_gain = float(info["input_gain"])
+        gain_text = f"、音量をそろえる倍率 {gain:.4f}"
+        if abs(cpp_gain - gain) > GAIN_TOLERANCE * gain:
+            problems.append(f"音量をそろえる倍率が違う（C++ {cpp_gain!r}、Python {gain!r}）")
     ms = info.get("milliseconds", {})
-    line = (f"{name}: {info['seconds']:.1f} 秒、フレーム {info['frames']}、打 {len(classes)}、対数メルの差の最大 {d_feat:.2e}、確率の差の最大 {d_prob:.2e}、"
+    line = (f"{name}: {info['seconds']:.1f} 秒、フレーム {info['frames']}、打 {len(classes)}{gain_text}、対数メルの差の最大 {d_feat:.2e}、確率の差の最大 {d_prob:.2e}、"
             f"打点の時刻の差の最大 {d_time:.1e} 秒  C++ の所要: 間引き {ms.get('resample', 0):.0f} ms、対数メル {ms.get('features', 0):.0f} ms、"
             f"推論 {ms.get('inference', 0):.0f} ms")
     return not problems, line + ("" if not problems else "  ← " + "、".join(problems))
@@ -137,6 +189,11 @@ def cmd_check(work: Path) -> int:
     ok = True
     for name in STEMS:
         good, line = compare(work, name)
+        print(line)
+        ok &= good
+    print("入力の音量をそろえる経路（モデルの json の input_level）:")
+    for name, _, _ in LEVEL_STEMS:
+        good, line = compare(work / LEVEL_DIR, name)
         print(line)
         ok &= good
     print("一致" if ok else "不一致")
@@ -154,11 +211,30 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
     if cmd_make(work, model, seconds, seed) != 0:
         return 1
     extra = ["--preload-library", preload] if preload else []
-    for name in STEMS:
-        r = subprocess.run([str(tool), str(model), str(work / f"{name}.wav"), str(work / f"cpp_{name}"), *extra])
+    levelled = work / LEVEL_DIR / f"{model.stem}_level.onnx"  # cmd_make が置いた、json に input_level のあるモデルの写し
+    runs = [(model, work, name) for name in STEMS] + [(levelled, work / LEVEL_DIR, name) for name, _, _ in LEVEL_STEMS]
+    for m, folder, name in runs:
+        r = subprocess.run([str(tool), str(m), str(folder / f"{name}.wav"), str(folder / f"cpp_{name}"), *extra])
         if r.returncode != 0:
             print(f"{tool.name} が失敗した（{name}、終了コード {r.returncode}）")
             return 1
+    # json の input_level が、C++ の知らない書き方のとき: Python も C++ も、黙って無視せずに止まる（片方だけが別の音量で採譜しない）
+    bad = work / LEVEL_DIR / f"{model.stem}_bad_level.onnx"
+    bad.write_bytes(levelled.read_bytes())
+    meta = json.loads(levelled.with_suffix(".json").read_text(encoding="utf-8"))
+    meta["input_level"] = {"stat": "p95", "dbfs": -30.0}
+    bad.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    name = LEVEL_STEMS[0][0]
+    r = subprocess.run([str(tool), str(bad), str(work / LEVEL_DIR / f"{name}.wav"), str(work / LEVEL_DIR / "cpp_bad_level"), *extra], capture_output=True)
+    try:
+        model_input_level(bad)
+        python_stops = False
+    except ValueError:
+        python_stops = True
+    if r.returncode == 0 or not python_stops:
+        print(f"json の input_level の書き方が違うのに、止まらない（C++ の終了コード {r.returncode}、Python は{'止まる' if python_stops else '止まらない'}）")
+        return 1
+    print("json の input_level の書き方が違うとき: Python も C++ も止まる")
     return cmd_check(work)
 
 

@@ -1,6 +1,7 @@
 // 採譜モデルの入力（対数メル）と、出力の確率から打点を拾う処理。Python の参照実装と同じ結果を出す。
 //
 //   間引き        analysis/drumeval/infer.py の resample_to（scipy.signal.resample_poly、窓は kaiser 5.0）
+//   入力の音量    analysis/drumeval/infer.py の input_gain（間引いた後の音の最大値を、モデルの json の値にそろえる倍率）
 //   対数メル      analysis/drumeval/features.py の log_mel（scipy.signal.stft: 周期的な Hann 窓、両端に n_fft/2 の 0、
 //                 1/窓の和 の倍率 → パワー → 三角のメルフィルタ → log(1 + 1000·x)）
 //   打点を拾う    analysis/drumeval/features.py の pick_hits（しきい値 ＋ 前後 gap フレームの最大 ＋ 最小間隔）
@@ -48,6 +49,10 @@ namespace drum::analysis
 
     /** `sampleRate` の音を `targetRate` に直す（同じなら そのまま返す）。 */
     std::vector<double> resampleTo (const std::vector<double>& x, int sampleRate, int targetRate);
+
+    /** 入力の音量をそろえる倍率: `x` の最大値（絶対値）を `targetDbfs` にする。音が無い（最大値が 1e-6 ＝ −120 dBFS 以下）ときは 1。
+        Python の `input_gain`（物差しは peak）と同じ式（目標の振幅 ÷ いまの最大値）。 */
+    double inputGain (const std::vector<double>& x, double targetDbfs);
 
     /** [numMels × (fftSize/2 + 1)] の三角のメルフィルタ（行優先）。 */
     std::vector<double> melFilterbank (const FeatureConfig& config);

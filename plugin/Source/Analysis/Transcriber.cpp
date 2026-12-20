@@ -74,7 +74,13 @@ namespace drum::analysis
     Transcription Transcriber::transcribe (const std::vector<double>& mono, int sampleRate) const
     {
         Transcription out;
-        const auto x = resampleTo (mono, sampleRate, info_.features.sampleRate);
+        auto x = resampleTo (mono, sampleRate, info_.features.sampleRate);
+        if (info_.levelInput)
+        {
+            const double gain = inputGain (x, info_.inputLevelDbfs);
+            for (auto& v : x)
+                v *= gain;
+        }
         const auto features = logMel (x, info_.features);
         out.probabilities = run (features, out.numFrames);
         out.hits = pickHits (out.probabilities.data(), out.numFrames, static_cast<int> (info_.classes.size()), info_.features, info_.thresholds);

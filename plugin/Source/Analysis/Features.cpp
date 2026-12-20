@@ -157,6 +157,14 @@ namespace drum::analysis
         return resamplePoly (x, targetRate / g, sampleRate / g);
     }
 
+    double inputGain (const std::vector<double>& x, double targetDbfs)
+    {
+        double peak = 0.0;
+        for (const double v : x)
+            peak = std::max (peak, std::abs (v));
+        return peak > 1.0e-6 ? std::pow (10.0, targetDbfs / 20.0) / peak : 1.0;
+    }
+
     std::vector<double> melFilterbank (const FeatureConfig& config)
     {
         const int numBins = config.fftSize / 2 + 1;

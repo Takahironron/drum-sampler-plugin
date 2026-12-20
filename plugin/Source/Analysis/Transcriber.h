@@ -18,6 +18,10 @@ namespace drum::analysis
         FeatureConfig features;
         std::vector<std::string> classes; // 出力の列の順（例: kick, snare, hihat, tom, cymbal）
         std::vector<float> thresholds;    // 種類ごとのしきい値（classes と同じ順）
+        // 入力の音量（json の "input_level": {"stat": "peak", "dbfs": -15.0}）。あれば、間引いた後の音の最大値を
+        // inputLevelDbfs にそろえてから対数メルを作る（モデルは、音量をそろえずに対数メルを見るので、学習した音量から外れると答えが変わる）
+        bool levelInput = false;
+        double inputLevelDbfs = 0.0;
     };
 
     struct Transcription
@@ -43,7 +47,7 @@ namespace drum::analysis
         /** 対数メル（[frames × mels]）→ 確率（[frames × classes]）。 */
         std::vector<float> run (const LogMel& features, int& numFramesOut) const;
 
-        /** `sampleRate` のモノラルの音 → 打点。間引き、対数メル、推論、打点を拾う、を順に行う。 */
+        /** `sampleRate` のモノラルの音 → 打点。間引き、入力の音量をそろえる（`info().levelInput` のとき）、対数メル、推論、打点を拾う、を順に行う。 */
         Transcription transcribe (const std::vector<double>& mono, int sampleRate) const;
 
     private:

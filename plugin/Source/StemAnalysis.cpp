@@ -76,6 +76,24 @@ namespace drum
             }
             info.thresholds.push_back (t);
         }
+        // 入力の音量: "input_level": {"stat": "peak", "dbfs": -15.0}（Python の drumeval.infer.model_input_level と同じ読み方）。
+        // 無ければ、そろえない。知らない物差しや形は、黙って無視しない（Python と違う音量で採譜することになる）
+        info.levelInput = false;
+        info.inputLevelDbfs = 0.0;
+        const auto level = root["input_level"];
+        if (! level.isVoid())
+        {
+            const auto dbfs = level.isObject() ? level["dbfs"] : juce::var();
+            const bool isNumber = dbfs.isInt() || dbfs.isInt64() || dbfs.isDouble();
+            if (! level.isObject() || level["stat"].toString() != "peak" || ! isNumber || ! std::isfinite (static_cast<double> (dbfs)))
+            {
+                error = utf8 ("採譜モデルの json の input_level を読めない（{\"stat\": \"peak\", \"dbfs\": 数} の形。新しいモデルなら、プラグインも新しい版にする）: ")
+                        + jsonFile.getFullPathName();
+                return false;
+            }
+            info.levelInput = true;
+            info.inputLevelDbfs = static_cast<double> (dbfs);
+        }
         return true;
     }
 

@@ -11,9 +11,10 @@
 //   features.f32   対数メル（float32、行優先の [フレーム × メル]）
 //   probs.f32      モデルの出力の確率（float32、行優先の [フレーム × 種類]）
 //   hits.csv       打点（time_sec,class,probability）
-//   info.json      フレーム数、メルの数、種類、音の長さ、各段の所要時間（ミリ秒）
+//   info.json      フレーム数、メルの数、種類、音の長さ、入力の音量をそろえたか（level_input）と掛けた倍率（input_gain）、各段の所要時間（ミリ秒）
 //
-// モデルの設定（対数メルの設定、種類、しきい値）は、.onnx と同じ名前の .json から読む（Python の drumeval.infer.load_meta と同じ）。
+// モデルの設定（対数メルの設定、種類、しきい値、入力の音量）は、.onnx と同じ名前の .json から読む（Python の drumeval.infer の
+// load_meta、model_input_level と同じ）。
 // Python の参照実装（analysis/drumeval/infer.py の transcribe_onnx）と突き合わせるためのもの（analysis/transcribe_parity.py）。
 #include <juce_audio_utils/juce_audio_utils.h>
 
@@ -127,7 +128,14 @@ int main (int argc, char** argv)
 
         // transcribe() と同じ手順を、所要時間を測りながら 1 段ずつ行う
         auto t = juce::Time::getHighResolutionTicks();
-        const auto resampled = resampleTo (mono, sampleRate, info.features.sampleRate);
+        auto resampled = resampleTo (mono, sampleRate, info.features.sampleRate);
+        double inputGainUsed = 1.0; // モデルの json に input_level があれば、音量をそろえる
+        if (info.levelInput)
+        {
+            inputGainUsed = inputGain (resampled, info.inputLevelDbfs);
+            for (auto& v : resampled)
+                v *= inputGainUsed;
+        }
         const double resampleMs = millisecondsSince (t);
         t = juce::Time::getHighResolutionTicks();
         const auto features = logMel (resampled, info.features);
@@ -159,6 +167,8 @@ int main (int argc, char** argv)
             classes.add (juce::String (c));
         obj->setProperty ("classes", classes);
         obj->setProperty ("hits", static_cast<int> (hits.size()));
+        obj->setProperty ("level_input", info.levelInput);
+        obj->setProperty ("input_gain", juce::String (inputGainUsed, 17)); // 桁を落とさないように、文字で書く
         auto* ms = new juce::DynamicObject();
         ms->setProperty ("load_model", loadMs);
         ms->setProperty ("resample", resampleMs);

@@ -15,9 +15,11 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
     python pipeline_parity.py run   作業フォルダ --tool <AnalyzeStem の実行ファイル>     # 上の 3 つを続けて行う
     python pipeline_parity.py time  作業フォルダ --tool <AnalyzeStem の実行ファイル> [--seconds 180] [--limit 60]     # 所要時間を測る
 
-- 検査用のステムは合成音の 5 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
+- 検査用のステムは合成音の 6 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
   32 kHz モノラルの 32 bit の整数（ここまで WAV）、44.1 kHz ステレオの 16 bit の FLAC。
   整数の形式も、Python（libsndfile）と C++（JUCE で整数のまま読んで 2^31 で割る）は同じ値を読む。
+  6 本目は、小さい音（−32 dBFS）のステムで、json に `input_level` を足したモデルの写しで解析する（採譜の前に入力の音量をそろえる経路。
+  2026-12-20。キットの音は、元の音量のまま切り出される）。
 - ステムと結果は、名前に日本語の入ったフォルダに置く（Windows で、日本語のパスをそのまま扱えることも確かめる）。
 - `--stems-dir data/egmd_stems`（`drums.wav` のあるフォルダの集まり）を付けると、本物の録音でも比べる
   （`--max-stems` 本、頭から `--stem-seconds` 秒）。
@@ -40,13 +42,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from analyze_parity import compare_kit_folders, compare_result_files  # noqa: E402
 from drumeval.analyzer import analyze, save_analysis  # noqa: E402
+from drumeval.infer import transcribe_onnx  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
-from transcribe_parity import DEFAULT_MODEL, make_stem  # noqa: E402
+from transcribe_parity import DEFAULT_MODEL, level_model, make_stem  # noqa: E402
 
 SUBFOLDER = "日本語のフォルダ"  # ステムと結果を置く所（日本語のパスを通す）
 # (種類_周波数, 形式, 秒, ファイルの種類)。32 bit の整数は、単精度を経由する読み方だと下の桁が落ちる形式
 SYNTH_STEMS = (("mono_44100", "PCM_16", 16.0, "wav"), ("stereo_48000", "PCM_24", 12.0, "wav"), ("mono_22050", "FLOAT", 10.0, "wav"),
                ("mono_32000", "PCM_32", 8.0, "wav"), ("stereo_44100", "PCM_16", 8.0, "flac"))
+# 入力の音量をそろえる経路のステム: (名前, 元にする形, 形式, 秒, ファイルの種類, 音量の倍率)。モデルは、json に input_level を足した写し
+LEVEL_STEM = ("quiet_mono_44100", "mono_44100", "PCM_24", 8.0, "wav", 0.05)
 
 
 def python_reference(wav: Path, model: Path, out_dir: Path) -> dict:
@@ -68,6 +73,16 @@ def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_ste
         x, sr = make_stem(name, seconds, seed + 10 * i + 5)
         sf.write(folder / f"{name}.{ext}", x, sr, subtype=subtype)
         stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1])})
+    # 小さい音のステムを、json に input_level のあるモデルの写しで解析する（音量をそろえないと、採譜の答えが変わるステム）
+    name, base, subtype, seconds, ext, scale = LEVEL_STEM
+    x, sr = make_stem(base, seconds, seed + 95)
+    sf.write(folder / f"{name}.{ext}", scale * x, sr, subtype=subtype)
+    levelled = level_model(work, model)
+    quiet, _ = load_mono(str(folder / f"{name}.{ext}"), None)
+    if [(h.cls, h.time) for h in transcribe_onnx(quiet, sr, levelled)] == [(h.cls, h.time) for h in transcribe_onnx(quiet, sr, model)]:
+        print(f"{name}: 音量をそろえても、採譜の打点が変わらない（検査になっていない）")
+        return 1
+    stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1]), "model": str(levelled)})
     if stems_dir is not None:  # 本物の録音（評価用のステムのフォルダ）。頭から切って、元と同じ形式で書く
         for d in sorted(p for p in stems_dir.iterdir() if (p / "drums.wav").exists())[:max_stems]:
             subtype = sf.info(str(d / "drums.wav")).subtype
@@ -77,7 +92,7 @@ def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_ste
             sf.write(folder / f"{d.name}.wav", x, sr, subtype=subtype)
             stems.append({"name": d.name, "file": f"{d.name}.wav", "subtype": subtype, "channels": int(x.shape[1])})
     for stem in stems:
-        info = python_reference(folder / stem["file"], model, folder / f"python_{stem['name']}")
+        info = python_reference(folder / stem["file"], Path(stem.get("model") or model), folder / f"python_{stem['name']}")
         stem.update(info)
         print(f"書き出した: {stem['file']}（{info['seconds']:.1f} 秒、{info['sr']} Hz、{stem['channels']} ch、{stem['subtype']}）、"
               f"Python: 打 {info['hits']}、キットの音 {info['kit']}、所要 {info['elapsed']:.1f} 秒")
@@ -88,7 +103,8 @@ def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_ste
 def compare(work: Path, stem: dict) -> tuple[bool, str]:
     name = stem["name"]
     py_dir, cpp_dir = work / SUBFOLDER / f"python_{name}", work / SUBFOLDER / f"cpp_{name}"
-    lines = [f"{stem['file']}: {stem['seconds']:.1f} 秒、{stem['sr']} Hz、{stem['channels']} ch、{stem['subtype']}"]
+    lines = [f"{stem['file']}: {stem['seconds']:.1f} 秒、{stem['sr']} Hz、{stem['channels']} ch、{stem['subtype']}"
+             + ("、入力の音量をそろえるモデル（json の input_level）" if stem.get("model") else "")]
     problems: list[str] = []
     for found, line in (compare_kit_folders(py_dir, cpp_dir), compare_result_files(py_dir, cpp_dir)):
         problems += found
@@ -123,7 +139,7 @@ def cmd_run(work: Path, model: Path, tool: Path, seed: int, stems_dir: Path | No
     folder = work / SUBFOLDER
     for stem in json.loads((work / "pipeline_stems.json").read_text(encoding="utf-8"))["stems"]:
         name = stem["name"]
-        cmd = [str(tool), str(folder / stem["file"]), str(folder / f"cpp_{name}"), "--model", str(model)]
+        cmd = [str(tool), str(folder / stem["file"]), str(folder / f"cpp_{name}"), "--model", str(stem.get("model") or model)]
         if threads > 0:
             cmd += ["--threads", str(threads)]
         r = subprocess.run(cmd)

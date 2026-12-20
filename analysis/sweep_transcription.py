@@ -19,7 +19,8 @@
    p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。
 3. しきい値ごとの F（`--sweep-at` の条件ごと。既定は、そのまま・`peak:-15`・`p95:-30`）。
 
-音量をそろえる採譜は試し（プラグインには、まだ無い）。効くと分かったら、モデルの `.json` に書く形で、Python と C++ の両方に入れる。
+入力の音量をそろえる処理は、モデルの `.json` の `input_level`（最大値をそろえる。`drumeval.infer`）で、プラグインにも入っている
+（2026-12-20）。この道具は、条件を自分で並べて比べるので、json の値には従わない（json の値は、結果の頭に書く）。
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import transcription_scores  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
-from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, parse_input_level, resample_to  # noqa: E402
+from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
 from drumeval.stems import read_stem_songs  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
@@ -165,7 +166,10 @@ def main(argv: list[str] | None = None) -> int:
 
     n_true = sum(1 for s in songs if s.truth == "hits")
     lines = [f"# 採譜だけを、入力の音量としきい値を変えて測った結果（{date.today().isoformat()}）", ""]
-    lines += [f"- モデル: `{Path(args.model).stem}`、しきい値 " + "／".join(f"{c} {thr_of(c):g}" for c in classes),
+    model_level = model_input_level(args.model)
+    lines += [f"- モデル: `{Path(args.model).stem}`、しきい値 " + "／".join(f"{c} {thr_of(c):g}" for c in classes)
+              + (f"、入力の音量（モデルの json。プラグインが使う条件）は `{model_level}`" if model_level
+                 else "、入力の音量は、そろえない（モデルの json に input_level が無い。プラグインが使う条件は「そのまま」）"),
               f"- 標本: `{stems_dir}` の {len(songs)} 曲（正解のある曲 {n_true}、疑似正解の曲 {len(songs) - n_true}）。1 曲 最大 {args.max_seconds:g} 秒",
               "- F は、打をまとめた値（かっこは、適合率／再現率）。M0-1 は、キック・スネア・ハイハットの F の平均。疑似正解の曲では、パート別ステムのある種類だけを数える",
               "- 音量は、モデルが見る音（モノラル、" + f"{cfg.sr:,} Hz）で測る。p95 は、約 10 ms ごとの RMS の、上から 5% の値",

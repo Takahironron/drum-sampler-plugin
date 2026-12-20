@@ -26,8 +26,8 @@
 | `Source/StemAnalysis.h/.cpp` | ステム 1 本 → 結果のフォルダ（`kit.json` と WAV、`hits.mid`、`analysis.json`）を 1 回の呼び出しで通す関数 `analyzeStem`: 音声ファイルを読む（JUCE）→ 採譜 → 解析 → 書き出し。**Python の `analyze_stem.py`（`analyze` → `save_analysis`）と同じフォルダを作る**（`analysis/pipeline_parity.py`）。WAV と FLAC は、整数のまま読んで 2^(bit 数 − 1) で割るので、Python（libsndfile）と同じ値になる（JUCE の単精度での読み方は、32 bit の整数で下の桁が落ちる）。10 分より長いファイルは断る（パート分けのメモリが長さに比例する。3 分で 0.55 GB）。例外は投げず、失敗の理由を文で返す |
 | `Source/AnalysisJob.h/.cpp` | `analyzeStem` を裏のスレッドで動かす（プロセッサーが 1 つ持つ）。進み具合は atomic で渡し、画面はタイマーで読む。終わりは、メッセージスレッドで知らせる。中止のときと、プラグインを閉じるときは、止める合図を出して止まるのを待つ（スレッドを強制終了しない）。パート分けの間は 1 回の更新ごと（3 分の曲で 0.4 秒ほど）に合図を見る。採譜の間（1〜2 秒）は見ない |
 | `Source/Text.h` | `drum::utf8()`。**日本語の文字列を JUCE に渡すときは、これを通す**（`juce::String ("日本語")` や `"日本語" + juce::String` は、バイト列を ASCII として読むので文字化けする。MSVC には `/utf-8` を付けてある） |
-| `Source/Analysis/Features.h/.cpp` | 解析の入口（計画書のモジュール `Analyzer` の最初の部分）。間引き、対数メル、確率から打点を拾う処理。**Python の参照実装（`analysis/drumeval/features.py`、`infer.py`）と同じ結果を出す**（`scipy.signal.resample_poly` と `stft` の決まりをそのまま移した）。JUCE に依らない |
-| `Source/Analysis/Transcriber.h/.cpp` | 採譜（ステム → 打点）。ONNX のモデルを ONNX Runtime（MIT）で動かす。裏のスレッドで呼ぶ（音を鳴らすスレッドでは呼ばない）。先に `loadOnnxRuntime` を呼んでおく。ONNX Runtime の利用状況の送信（テレメトリ）は、API でも切る |
+| `Source/Analysis/Features.h/.cpp` | 解析の入口（計画書のモジュール `Analyzer` の最初の部分）。間引き、入力の音量をそろえる倍率（`inputGain`。使うのは、モデルの `.json` に `input_level` があるときだけ）、対数メル、確率から打点を拾う処理。**Python の参照実装（`analysis/drumeval/features.py`、`infer.py`）と同じ結果を出す**（`scipy.signal.resample_poly` と `stft` の決まりをそのまま移した）。JUCE に依らない |
+| `Source/Analysis/Transcriber.h/.cpp` | 採譜（ステム → 打点）。ONNX のモデルを ONNX Runtime（MIT）で動かす。モデルの設定（`ModelInfo`）に入力の音量の目標があれば（`.json` の `input_level`。下の「採譜モデルの `.json`」）、間引いた後の音の最大値をその値にそろえてから、対数メルを作る（Python の `transcribe_onnx` と同じ。無ければ、音量に手を付けない）。裏のスレッドで呼ぶ（音を鳴らすスレッドでは呼ばない）。先に `loadOnnxRuntime` を呼んでおく。ONNX Runtime の利用状況の送信（テレメトリ）は、API でも切る |
 | `Source/Analysis/OnnxRuntimeLoader.h/.cpp` | ONNX Runtime の共有ライブラリを、**リンクせずに、実行時に絶対パスで読み込む**（`loadOnnxRuntime`。既定は、実行ファイルやプラグインの本体の隣。ビルドがそこに写す）。プラグインは DAW のプロセスの中で動くので、リンクしておくと、Windows に元から入っている古い `onnxruntime.dll`（System32）や、他のプラグインが読み込んだ別の版を掴む。絶対パスなら、別の版が既に読み込まれていても、隣のファイルを使う（CI の transcribe-parity で、別の ONNX Runtime を先に読み込んだ状態でも同じ結果になることを確かめている）。ライブラリが無くても、プラグインそのものは読み込める。読み込む前に、利用状況の送信を切る環境変数を置く。JUCE に依らない |
 | `Source/Analysis/Nmfd.h/.cpp`（と `Fft.*`、`NumpyRandom.*`、`Parallel.h`、`Types.*`） | パート分け（計画書の解析 ③。打点で縛った NMFD）。**Python の参照実装（`analysis/drumeval/nmfd.py` の `separate`）と同じ結果を出す**（倍精度。`scipy.signal.stft`／`istft` の決まりと、`numpy.random.default_rng` の乱数の列をそのまま移した。差は丸めの分だけ）。重い行列の積はスレッドに分けるが、足す順を固定してあるので、スレッドの数に依らず同じ結果になる。進み具合を受け取る関数が false を返すと途中で止まる。JUCE にも ONNX Runtime にも依らない（`Source/Analysis/CMakeLists.txt` だけでビルドできる） |
 | `Source/Analysis/Extract.h/.cpp` | 打点の合わせ直し（種類ごとの立ち上がりの形に、相互相関でそろえる。音の頭と終わりの間際の打は、音の外を無音として比べる）、音の無い打の除外、一打の切り出し（音の終わりで切れた打は切り出さない）、キットの音の候補の絞り込み（位置を合わせられなかった打を外す ＝ `alignedSegments`）、キット作り（音量の順の区分から普通の音を 1 つずつ）、強さ ↔ 音量。**Python の参照実装（`analysis/drumeval/extract.py` のうち、製品の経路が使う部分）と同じ結果を出す**（`numpy` の足し方・中央値・百分位・`fft.rfft` の決まりをそのまま移した）。JUCE に依らない |
@@ -36,7 +36,7 @@
 | `Source/Analysis/MidiFile.h/.cpp`、`AnalysisFile.h/.cpp`（と `JsonText.h`） | 打点の MIDI（`hits.mid`。120 BPM。Python の `write_midi` と同じバイト列）と `analysis.json` を書く。`saveAnalysis` が、結果のフォルダの全体を書く（Python の `save_analysis` と同じ）。JUCE に依らない |
 | `Tools/AnalyzeStem.cpp` | DAW 無しで、プラグインの「ステムを解析」と同じ処理（`analyzeStem`）を通す確認用のコンソールプログラム（ステム → 結果のフォルダ。各段の所要時間も出す）。**Python の `analyze_stem.py` と同じ手順の結果と突き合わせる**（`analysis/pipeline_parity.py`。16／24／32 bit の整数と 32 bit 浮動小数点の WAV、FLAC、ステレオ、日本語の入ったパス、E-GMD の実録音で、キットに選ぶ音は同じ、書き出した 24 bit の WAV は全サンプルが同じ値、`hits.mid` は同じバイト列、`analysis.json` も同じ。Windows（MSVC）と Linux の CI） |
 | `Tools/PluginJobTest.cpp` | プラグインのプロセッサーを画面なしで動かす確認用のコンソールプログラム（DAW の代わり）。音を鳴らす処理（`processBlock`）を別のスレッドで回したまま解析 → キットの差し替え（打点と元のステムも、キットと一緒に切り替わる。`source.json` を書く）、途中で中止、解析の途中でプロセッサーを壊す（プラグインを閉じる場面）、失敗の知らせ。`--snapshots <フォルダ>` を付けると、画面の各場面を PNG に書く（Linux は `xvfb-run -a` を前に付ける）。`--check-settings` を付けると、採譜モデルの場所を設定ファイルに覚える所も確かめる（その機械の設定ファイルを書き換えて、終わったら元に戻す）。Windows と Linux の CI（`transcribe-parity.yml`。Linux は、メモリ検査とスレッドの検査を付けたビルドでも。`build.yml`） |
-| `Tools/TranscribeTest.cpp` | DAW 無しで採譜を通す確認用のコンソールプログラム（WAV → 対数メル → 推論 → 打点）。途中の値も書き出し、**Python の `transcribe_onnx` と突き合わせる**（`analysis/transcribe_parity.py`。6 通りのサンプリング周波数で、対数メルと確率の差 0、打点も同じ。Windows（MSVC）と Linux の CI で確認、2026-11-17）。`--preload-library <ファイル>` で、別の ONNX Runtime を先に読み込んだ場面を作れる |
+| `Tools/TranscribeTest.cpp` | DAW 無しで採譜を通す確認用のコンソールプログラム（WAV → 対数メル → 推論 → 打点）。途中の値も書き出し、**Python の `transcribe_onnx` と突き合わせる**（`analysis/transcribe_parity.py`。6 通りのサンプリング周波数で、対数メルと確率の差 0、打点も同じ。Windows（MSVC）と Linux の CI で確認、2026-11-17。2026-12-20 から、入力の音量をそろえる経路も: `.json` に `input_level` を足したモデルの写しで、大きい音・小さい音・そのままの 3 本を採譜して、掛けた倍率も比べる。`input_level` が知らない書き方のときに、Python も C++ も止まることも確かめる）。`--preload-library <ファイル>` で、別の ONNX Runtime を先に読み込んだ場面を作れる |
 | `Tools/AnalyzeTest.cpp`（と `WavFile.h`） | DAW 無しで解析（パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）を通す確認用のコンソールプログラム（WAV と打点の CSV → キットのフォルダ、合わせ直した打点、パート別の波形）。JUCE を使わない。**Python の `analyze` と突き合わせる**（`analysis/analyze_parity.py`。合成音 4 本（4 本目は、音の頭と終わりの間際に打を並べたもの。2026-12-19）と、実録音（E-GMD の 14 本、StemGMD の 12 曲）で、打の数・種類・強さは同じ、時刻の差は 1e-14 秒以下、キットは同じ音を選び、波形の差は 1e-14 以下、書き出した 24 bit の WAV は全サンプルが同じ値。Windows（MSVC）と Linux の CI） |
 | `Tools/PluginMixTest.cpp` | プラグインのプロセッサーを DAW 無しで動かして、ミキサーと出力まわりを確かめる確認用のコンソールプログラム（DAW の代わり）。パラメータ（数、ID、範囲、既定値）、出力の組み合わせ（メインはモノラルかステレオ、個別の出力は無効・モノラル・ステレオ）、個別出力（入にした種類だけがその出力に出て、メインから抜ける。出力が無効ならメインに出る）、音量・定位・ミュート・ソロ・全体の音量、EQ とコンプ（`Mixer` を直に通した音と同じ）、鳴っている途中の変更で音が段にならないこと、状態の保存と復元、`mix.json`、準備したより大きいブロック、SysEx、48 kHz、**キットの差し替えと、鳴っている音**（pluginval の「Automation」と同じ手順 ＝ 準備し直して 1 ブロックだけ処理、を 60 通り。続けて差し替えても、鳴っている音のキットは音が消えるまで残り、消えた後に解放される）、**音を鳴らす処理の中でメモリの確保も解放もしないこと**（glibc の Linux だけ。`malloc` の仲間と `free` の呼び出しを数える）、処理の重さ。13 節、72 項目。メモリ検査やスレッドの検査を付けたビルド（`-DDRUM_SANITIZE=ON`、`-DDRUM_SANITIZE=thread`。下の「検査を付けたビルド」）でも通す。`--snapshots <フォルダ>` を付けると、画面も作って（「③ ミックス」のタブを開いて）、ミキサーの操作（「キットに保存」「キットから読む」、`kit.json` を落とす）を確かめ、各場面を PNG に書く（6 項目増える。Linux は `xvfb-run -a` を前に付ける）。Windows と Linux の CI（どちらも画面つき。Windows は PNG を成果物 `DrumSamplerPlugin-windows-screens` に残す。Linux は、メモリ検査とスレッドの検査を付けたビルドでも） |
 | `Tools/PluginPreviewTest.cpp` | プレビュー、打点の手直し、MIDI の書き出しを、DAW 無しで確かめる確認用のコンソールプログラム。打点の MIDI ファイルと状態の文字列、手直しと履歴、**B の音が、同じ打点を MIDI で送った音と同じ**（差 0。ブロックの大きさ 64〜4096、48 kHz、ホストの MIDI と重なったとき）、**A の音が、ステムのサンプルそのもの**（差 0）、A/B の入れ替え（10 ms の坂）、位置を飛ばす・終わり・止める（A のときに、裏のキットの音が漏れない）、再生の途中の手直し、状態の保存と復元（段階 3 までの形、別のスレッドから渡された状態）、キットとステムの出し入れ、MIDI の書き出し（120 で書くと `hits.mid` と同じバイト列。ホストのテンポでの位置）、試し打ち、音を鳴らす処理を別のスレッドで回したまま操作を重ねる、**音を鳴らす処理の中でメモリの確保も解放もしないこと**。15 節、118 項目。`--snapshots <フォルダ>` を付けると、画面も作って、マウスとキーの操作（タブ、打を押す・なぞる・足す・消す、詳細欄、履歴、拡大、再生、A/B、「MIDI を保存…」、パッド）を通し、各場面を PNG に書く（32 項目増えて 150。Linux は `xvfb-run -a` を前に付ける）。Windows と Linux の CI（どちらも画面つき。Linux は、メモリ検査とスレッドの検査を付けたビルドでも） |
@@ -68,7 +68,7 @@ cmake --build build --config Release --target TranscribeTest
 build\TranscribeTest_artefacts\Release\TranscribeTest.exe analysis\models\crnn_egmd_v5.onnx data\stems\a07\drum.wav out_a07
 ```
 
-`out_a07\hits.csv` に打点（時刻・種類・確率）、`info.json` に各段の所要時間が出る。モデルの設定は `.onnx` と同じ名前の `.json` から読む。
+`out_a07\hits.csv` に打点（時刻・種類・確率）、`info.json` に各段の所要時間が出る（入力の音量をそろえたか ＝ `level_input` と、掛けた倍率 ＝ `input_gain` も）。モデルの設定は `.onnx` と同じ名前の `.json` から読む（下の「採譜モデルの `.json`」）。
 3 分のステム（44.1 kHz）で、間引き 0.09 秒、対数メル 0.88 秒、推論 0.12 秒（合成音で学習した小さいモデル。クラウドの Linux、4 コア）。CI の Windows では 30 秒のステムで 0.013 秒、0.036 秒、0.017 秒。
 
 ### 解析の全体の確認用のプログラム（プラグインの「ステムを解析」と同じ処理）
@@ -152,7 +152,7 @@ DAW が読み込む形の本体を、本物の pluginval（Linux 版。https://g
 ## ステムを解析して鳴らす（プラグインの中で）
 
 1. プラグイン（VST3 か Standalone）を立ち上げる。開いたときは「① 解析」のタブ。
-2. **採譜モデルを選ぶ**（最初の 1 回だけ）。右上の「選ぶ…」で `.onnx` を選ぶか、`.onnx` を画面に落とす。同じ名前の `.json`（対数メルの設定、種類、しきい値）が隣に要る。
+2. **採譜モデルを選ぶ**（最初の 1 回だけ）。右上の「選ぶ…」で `.onnx` を選ぶか、`.onnx` を画面に落とす。同じ名前の `.json`（対数メルの設定、種類、しきい値。あれば、入力の音量の目標 ＝ `input_level`）が隣に要る。
    場所は利用者ごとの設定ファイルに覚えるので、次からは選ばなくてよい（Windows は `%APPDATA%\DrumSamplerPlugin\DrumSamplerPlugin.settings`）。
    モデルは、まだプラグインに同梱していない。いま手元で使うのは `analysis\models\crnn_egmd_v5.onnx`（評価用。CD 曲のステムを増強に使ったので、製品には入れない）。
    製品には v6 以降を同梱して、この手順を無くす。
@@ -168,12 +168,27 @@ DAW が読み込む形の本体を、本物の pluginval（Linux 版。https://g
   キットのフォルダが見つからないとき（動かした、別の PC で開いた）は、仮の音で鳴らし、画面に元の場所を出す（場所は覚えたまま。フォルダを戻して開き直せば読める）。
 - 解析が終わっても、ミックスは前のまま（新しいキットのフォルダには `mix.json` が無い）。
 - 「中止」を押すと、3 分の曲で 0.4 秒ほどで止まる（キット・打点・元のステムは前のまま。結果のフォルダはできない）。解析の途中でプラグインを閉じても、同じように止まってから閉じる。
-- 失敗したとき（採譜モデルの `.json` が無い、音声ファイルを読めない、打点が 1 つも見つからない、10 分より長い、など）は、画面に理由が出る。
+- 失敗したとき（採譜モデルの `.json` が無い、`.json` の `input_level` が読めない書き方、音声ファイルを読めない、打点が 1 つも見つからない、10 分より長い、など）は、画面に理由が出る。
 - 所要時間（3 分のステム、44.1 kHz。合成音で学習した 3 種類の小さいモデル）: クラウドの Linux（4 コア）で 16〜20 秒（読み込み 0.1、採譜 1.3、パート分け 14〜17、
   切り出しとキット 0.9、書き出し 0.0）。1 スレッドだと 55 秒。最大メモリ 0.55 GB。CI の計算機（GitHub、4 コア）では、**Windows（MSVC）で 15〜31 秒**（4 回: 14.6、24.2、15.7、31.0。回によって計算機の速さが違う）、Linux で 13〜16 秒
   （2026-12-06。CI で毎回測り、1 分を超えたら落とす）。
   5 種類のモデル（v5）ではパートが増えるぶん、パート分けが長くなる（解析だけの計測で、5 パートのとき 19 秒）。Takahiro の PC と v5 での時間は、まだ測っていない
   （上の `AnalyzeStem.exe` か、プラグインの画面の「所要」で分かる）。
+
+### 採譜モデルの `.json`
+
+`.onnx` と同じ名前の `.json` に、モデルの設定がある（学習の道具が書く。`analysis/train_transcriber.py`、`analysis/eval_egmd.py --write-thresholds`）。プラグイン（`StemAnalysis.cpp` の `readModelInfo`）が読むのは、次の項目:
+
+| 項目 | 中身 |
+|---|---|
+| `features` | 対数メルの設定（`sr`、`n_fft`、`hop`、`n_mels`、`f_min`、`f_max`） |
+| `classes` | 種類の名前の並び（モデルの出力の順） |
+| `thresholds` | 種類ごとのしきい値（無ければ `threshold` の 1 つの値、それも無ければ 0.5） |
+| `input_level` | 採譜の前に、入力の音量をそろえる目標。`{"stat": "peak", "dbfs": -15.0}` の形（間引いた後の音の、最大値を −15 dBFS にする）。無ければ、音量に手を付けない |
+
+- `input_level` は 2026-12-20 に足した項目（採譜モデルは、入力の音量で答えが変わる。`docs/phase0/結果/2026-12-19_採譜v6_生音の標本と入力の音量.md`）。音量をそろえるのは採譜の入力だけで、パート分け・切り出し・キットの音は、元のステムの音量のまま。
+- 物差しは `peak`（最大値）だけ。ほかの値や、形が違うときは、黙って無視せずに、解析を止めて理由を出す（Python の `drumeval.infer.model_input_level` も同じ。片方だけが別の音量で採譜しないように）。音が無い（最大値が −120 dBFS 以下）ときは、何も掛けない。
+- **いまの v6 の `.json` には、この項目は無い**（入れるかは、区分 A の聞き比べの後で決める。入れるときは、しきい値を、音量をそろえた状態で、検証の分割で選び直す。`docs/phase0/結果/2026-12-20_採譜v6_区分Aでの結果と頭の打の正解.md` の 5）。
 
 ## 聞き比べて、打点を直して、MIDI で DAW に渡す（Phase 1 の段階 4）
 

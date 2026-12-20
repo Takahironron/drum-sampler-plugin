@@ -1,4 +1,5 @@
-"""入力の音量をそろえてから採譜する試し（`--input-level`）と、採譜だけを音量・しきい値ごとに測る道具のテスト。"""
+"""採譜の前に入力の音量をそろえる処理（モデルの json の `input_level`、評価の道具の `--input-level`）と、
+採譜だけを音量・しきい値ごとに測る道具のテスト。"""
 
 import math
 import subprocess
@@ -11,7 +12,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from drumeval import save_hits_csv  # noqa: E402
-from drumeval.infer import input_gain, level_db, parse_input_level, transcribe_onnx  # noqa: E402
+from drumeval.infer import (  # noqa: E402
+    format_input_level, input_gain, level_db, model_input_level, parse_input_level, resolve_input_level, resolve_thresholds, transcribe_onnx,
+)
 from drumeval.synth import render  # noqa: E402
 from tests.test_extract import _sparse_pattern  # noqa: E402
 
@@ -73,6 +76,73 @@ def test_transcription_does_not_depend_on_input_volume_when_levelled():
     a = transcribe_onnx(x44, 44100, MODEL, input_level="p95:-30")
     b = transcribe_onnx(0.1 * x44, 44100, MODEL, input_level="p95:-30")
     assert a and [(h.cls, round(h.time, 6)) for h in a] == [(h.cls, round(h.time, 6)) for h in b]
+
+
+def _model_with(tmp_path: Path, name: str = "levelled", **fields) -> Path:
+    """同梱の合成音のモデルの写しを作り、json に項目を足す（値が None の項目は消す）。"""
+    import json
+    import shutil
+
+    out = tmp_path / f"{name}.onnx"
+    shutil.copyfile(MODEL, out)
+    meta = json.loads(MODEL.with_suffix(".json").read_text(encoding="utf-8"))
+    for k, v in fields.items():
+        if v is None:
+            meta.pop(k, None)
+        else:
+            meta[k] = v
+    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
+
+
+def test_model_json_can_ask_for_levelled_input(tmp_path):
+    """モデルの json に input_level があれば、何も指定しなくても、音量をそろえてから採譜する（プラグインの C++ も同じ項目を読む）。"""
+    pytest.importorskip("onnxruntime")
+    sr = 22050
+    x = render(_sparse_pattern(4), sr=sr)
+    levelled = _model_with(tmp_path, input_level={"stat": "peak", "dbfs": -15.0})
+    assert model_input_level(MODEL) is None and model_input_level(levelled) == "peak:-15"
+    assert resolve_input_level(MODEL) is None and resolve_input_level(levelled) == "peak:-15"
+    assert resolve_input_level(levelled, "none") is None and resolve_input_level(MODEL, "p95:-30") == "p95:-30"
+
+    def key(hits):
+        return [(h.cls, round(h.time, 6)) for h in hits]
+
+    want = key(transcribe_onnx(x, sr, MODEL, input_level="peak:-15"))
+    assert want and key(transcribe_onnx(x, sr, levelled)) == want
+    assert key(transcribe_onnx(0.02 * x, sr, levelled)) == want  # 34 dB 小さく渡しても、同じ打点
+    assert key(transcribe_onnx(0.02 * x, sr, levelled, input_level="none")) == key(transcribe_onnx(0.02 * x, sr, MODEL))  # 比べるために、そろえない
+    assert key(transcribe_onnx(0.02 * x, sr, MODEL)) != want
+    # json に書ける物差しは peak だけ（C++ にあるもの）。ほかの値や形は、黙って無視しない
+    for i, bad in enumerate(({"stat": "p95", "dbfs": -30.0}, {"stat": "peak"}, {"stat": "peak", "dbfs": "-15"}, {"stat": "peak", "dbfs": True},
+                             "peak:-15", [-15.0])):
+        with pytest.raises(ValueError):
+            model_input_level(_model_with(tmp_path, f"bad{i}", input_level=bad))
+    # 書き方の往復
+    for stat, dbfs in (("peak", -15.0), ("peak", -14.5), ("p95", -30.25), ("peak", -15.123456789012)):
+        assert parse_input_level(format_input_level(stat, dbfs)) == (stat, dbfs)
+    assert format_input_level("peak", -15.0) == "peak:-15"
+
+
+def test_thresholds_can_be_overridden_per_class(tmp_path):
+    """しきい値は、モデルの json の値が既定。種類ごとの辞書を渡すと、その種類だけを替える。"""
+    pytest.importorskip("onnxruntime")
+    per_class = _model_with(tmp_path, "per_class", thresholds={"kick": 0.6, "snare": 0.7, "hihat": 0.8})
+    assert resolve_thresholds(per_class) == {"kick": 0.6, "snare": 0.7, "hihat": 0.8}
+    assert resolve_thresholds(per_class, 0.4) == 0.4
+    assert resolve_thresholds(per_class, {"hihat": 0.3}) == {"kick": 0.6, "snare": 0.7, "hihat": 0.3}
+    single = _model_with(tmp_path, "single", thresholds=None, threshold=0.45)
+    assert resolve_thresholds(single) == 0.45
+    assert resolve_thresholds(single, {"snare": 0.9}) == {"kick": 0.45, "snare": 0.9, "hihat": 0.45}
+    with pytest.raises(ValueError):
+        resolve_thresholds(per_class, {"tom": 0.5})  # モデルに無い種類
+    # 採譜に効く: ハイハットのしきい値だけを 1 にすると（確率は 1 を超えない）、ハイハットの打だけが消える
+    sr = 22050
+    x = render(_sparse_pattern(4), sr=sr)
+    base = transcribe_onnx(x, sr, per_class)
+    high = transcribe_onnx(x, sr, per_class, {"hihat": 1.0})
+    assert [h for h in base if h.cls == "hihat"] and not [h for h in high if h.cls == "hihat"]
+    assert [(h.cls, h.time) for h in high] == [(h.cls, h.time) for h in base if h.cls != "hihat"]
 
 
 def _stems(tmp_path: Path) -> Path:
@@ -144,8 +214,38 @@ def test_run_eval_takes_input_level(tmp_path):
         assert r.returncode == 2 and ("--input-level" in r.stderr or "入力の音量" in r.stderr), r.stderr
 
 
+def test_run_eval_follows_the_model_json_and_takes_per_class_thresholds(tmp_path):
+    """既定は、モデルの json の通り（input_level があれば、そろえる）。`--input-level none` と `--thresholds` で、条件を替えて比べられる。"""
+    pytest.importorskip("onnxruntime")
+    stems = _stems(tmp_path)
+    script = TOOLS / "run_eval.py"
+    levelled = _model_with(tmp_path, input_level={"stat": "peak", "dbfs": -15.0})
+
+    def run(*extra: str) -> tuple[str, list[str]]:
+        out = tmp_path / "r.md"
+        r = subprocess.run([sys.executable, str(script), str(stems), "--model", str(levelled), "--only", "s01,s02", "--out", str(out), *extra],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        md = out.read_text(encoding="utf-8")
+        heads = [c.strip() for c in md.splitlines()[2].split("|")[1:-1]]
+        rows = [[c.strip() for c in line.split("|")[1:-1]] for line in md.splitlines() if line.startswith("| s0")]
+        return md, [row[heads.index("推定の打（種類別）")] for row in rows]
+
+    md, counts = run()
+    assert md.count("levelled、入力 peak:-15") == 2 and counts[0] == counts[1] and counts[0]  # 20 dB 小さい曲でも、同じ数の打
+    md, plain = run("--input-level", "none")
+    assert md.count("levelled、入力はそろえない") == 2
+    assert plain[0] != plain[1]  # そろえないと、小さい曲では打の数が変わる
+    md, high = run("--thresholds", "hihat=0.9999")
+    assert md.count("levelled@hihat=0.9999、入力 peak:-15") == 2
+    assert high[0] == high[1] and high[0] != counts[0]  # ハイハットの打が減る
+    for bad in (["--thresholds", "hihat"], ["--thresholds", "hihat=1.5"], ["--thresholds", "hihat=0.5", "--threshold", "0.5"], ["--thresholds", "tom=0.5"]):
+        r = subprocess.run([sys.executable, str(script), str(stems), "--model", str(levelled), "--only", "s01", *bad], capture_output=True, text=True)
+        assert r.returncode != 0 and ("--thresholds" in r.stderr or "しきい値" in r.stderr), r.stderr
+
+
 def test_eval_egmd_does_not_write_thresholds_with_input_level(tmp_path, capsys):
-    """しきい値をモデルの設定に書くのは、プラグインと同じ条件（音量をそろえない）で選んだときだけ。"""
+    """しきい値をモデルの設定に書くのは、プラグインと同じ条件（入力の音量は、モデルの json の通り）で選んだときだけ。"""
     import eval_egmd
 
     args = ["model.onnx", str(tmp_path), "--split", "validation", "--write-thresholds", "--input-level", "peak:-15"]

@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import transcribe_parity  # noqa: E402
 
 
-def _write_like_cpp(work: Path, name: str, feature_shift: float = 0.0, prob_shift: float = 0.0, drop_hit: bool = False, time_shift: float = 0.0) -> None:
+def _write_like_cpp(work: Path, name: str, feature_shift: float = 0.0, prob_shift: float = 0.0, drop_hit: bool = False, time_shift: float = 0.0,
+                    gain_scale: float = 1.0, level_input: bool | None = None) -> None:
     ref = np.load(work / f"python_{name}.npz")
     out = work / f"cpp_{name}"
     out.mkdir(exist_ok=True)
@@ -29,7 +30,9 @@ def _write_like_cpp(work: Path, name: str, feature_shift: float = 0.0, prob_shif
     if drop_hit:
         rows = rows[:-1]
     (out / "hits.csv").write_text("time_sec,class,probability\n" + "".join(f"{t:.9f},{c},0.9\n" for t, c in rows), encoding="utf-8")
-    (out / "info.json").write_text(json.dumps({"seconds": 1.0, "frames": int(feat.shape[0]), "mels": int(feat.shape[1]), "milliseconds": {}}), encoding="utf-8")
+    info = {"seconds": 1.0, "frames": int(feat.shape[0]), "mels": int(feat.shape[1]), "milliseconds": {},
+            "level_input": bool(ref["levelled"]) if level_input is None else level_input, "input_gain": f"{float(ref['gain']) * gain_scale:.17f}"}
+    (out / "info.json").write_text(json.dumps(info), encoding="utf-8")
 
 
 def test_make_and_check(tmp_path, capsys):
@@ -40,10 +43,23 @@ def test_make_and_check(tmp_path, capsys):
     ref = np.load(work / "python_stereo_48000.npz")
     assert ref["features"].shape[1] == 64 and ref["probs"].shape[0] == ref["features"].shape[0] and len(ref["classes"]) > 5
 
-    def check(**changes) -> int:
+    # 入力の音量をそろえる経路: json に input_level を足したモデルの写しと、音量の違う 3 本のステム
+    level_dir = work / transcribe_parity.LEVEL_DIR
+    level_names = [name for name, _, _ in transcribe_parity.LEVEL_STEMS]
+    assert {f"{n}.wav" for n in level_names} <= {p.name for p in level_dir.iterdir()}
+    meta = json.loads((level_dir / "crnn_synth_v0_level.json").read_text(encoding="utf-8"))
+    assert meta["input_level"] == {"stat": "peak", "dbfs": transcribe_parity.LEVEL_DBFS}
+    gains = {n: float(np.load(level_dir / f"python_{n}.npz")["gain"]) for n in level_names}
+    assert gains["loud_44100"] < 0.25 and gains["quiet_48000"] > 10.0  # 大きい音は下げ、小さい音は上げる
+    assert not bool(ref["levelled"]) and float(ref["gain"]) == 1.0  # 元のモデル（json に input_level が無い）は、そろえない
+
+    def check(level_changes: dict | None = None, **changes) -> int:
         for name in transcribe_parity.STEMS:
             _write_like_cpp(work, name)
+        for name in level_names:
+            _write_like_cpp(level_dir, name)
         _write_like_cpp(work, "mono_96000", **changes)
+        _write_like_cpp(level_dir, "quiet_48000", **(level_changes or {}))
         code = transcribe_parity.main(["check", str(work)])
         capsys.readouterr()
         return code
@@ -54,6 +70,10 @@ def test_make_and_check(tmp_path, capsys):
     assert check(prob_shift=1e-2) == 1  # 確率が違う
     assert check(drop_hit=True) == 1  # 打が 1 つ足りない
     assert check(time_shift=0.01) == 1  # 打点が 1 フレームずれている
+    assert check(level_changes={"gain_scale": 1.0 + 1e-9}) == 1  # 音量をそろえる倍率が違う
+    assert check(level_changes={"level_input": False}) == 1  # C++ が、音量をそろえていない
+    assert check(level_changes={"feature_shift": 1e-2}) == 1
+    assert check(level_input=True) == 1  # json に input_level が無いのに、C++ がそろえた
     # C++ の出力が無い
     for p in (work / "cpp_mono_16000").iterdir():
         p.unlink()
