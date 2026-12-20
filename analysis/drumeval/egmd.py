@@ -175,7 +175,11 @@ def read_index(root: str | Path, use_offsets: bool = True) -> list[Track]:
 
 
 def track_hits(tr: Track) -> list[Hit]:
-    """トラックの正解の打点（MIDI。`EGMD_NOTE_MAP` で読む）。`Track.offset` があれば、その分だけ時刻を直す（音に合う時刻になる）。"""
+    """トラックの正解の打点（MIDI。`EGMD_NOTE_MAP` で読む）。`Track.offset` があれば、その分だけ時刻を直す（音に合う時刻になる）。
+
+    ファイルの最初の打は、MIDI の時刻のまま鳴っているので、動かさない。そこから 100 ms までの打には、ずれの一部だけを足す
+    （`align.shifted_time`。2026-12-20 から）。
+    """
     hits = load_hits_midi(tr.midi, note_map=EGMD_NOTE_MAP)
     if tr.offset:
         from .align import shift_hits

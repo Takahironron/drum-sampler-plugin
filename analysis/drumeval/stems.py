@@ -103,6 +103,7 @@ def read_label_offset(song_dir: Path) -> float:
     """曲フォルダの `label_offset.txt`（秒）。正解の打点（hits.csv／hits.mid）に足すと音に合う。無ければ 0。
 
     E-GMD の配布物は、正解の MIDI と音がファイルごとにずれていることがある。`egmd_offsets.py --stems` が測って書く。
+    足すのは `truth_hits_in_window`（音の頭の打には、全部は足さない。`align.shifted_time`）。
     """
     p = song_dir / "label_offset.txt"
     if p.exists():
@@ -117,15 +118,21 @@ START_TOLERANCE_SEC = 0.005  # 区間の頭よりこれだけ手前までの打�
 
 
 def truth_hits_in_window(hits: list[Hit], start: float, duration: float, offset: float = 0.0) -> list[Hit]:
-    """正解の打点を、評価の区間（ファイルの `start` 秒から `duration` 秒）の相対時刻に直す。`offset`（`label_offset.txt`）を足す。
+    """正解の打点を、評価の区間（ファイルの `start` 秒から `duration` 秒）の相対時刻に直す。`offset`（`label_offset.txt`）で時刻を直す。
 
+    `offset` は、ファイルの頭からの時刻に、E-GMD の頭の決まりで足す（`align.shifted_time`: ファイルの最初の打は動かさない。
+    最初の打から 100 ms より後の打には全部を足し、その間の打には、最初の打からの時間に比例して足す）。`hits` は、ファイルの
+    全部の打（最初の打を、この中から探す）。`offset` が 0 なら、何も変わらない。
     区間の頭のごく手前（`START_TOLERANCE_SEC` まで）の打は、時刻を 0 にして残す。ずれの測定には 1 ms ほどの誤差があり、
-    そのままだと曲の頭ちょうどの打（時刻 0.000）が −0.1 ms になって正解から落ちる（その打の音は区間に入っているのに、
+    区間を途中から始めるとき、頭ちょうどの打が −0.1 ms になって正解から落ちる（その打の音は区間に入っているのに、
     切り出しにも採点にも使われなくなる）。
     """
+    from .align import shifted_time
+
+    first = min((h.time for h in hits), default=0.0)
     out: list[Hit] = []
     for h in hits:
-        t = h.time + offset - start
+        t = (shifted_time(h.time, offset, first) if offset else h.time) - start
         if -START_TOLERANCE_SEC <= t < duration:
             out.append(Hit(max(t, 0.0), h.cls, h.velocity))
     return out

@@ -1,8 +1,9 @@
-"""正解の打点（MIDI）と音の時刻のずれを測る。
+"""正解の打点（MIDI）と音の時刻のずれを測って、直す。
 
 E-GMD の配布物では、正解の MIDI と音がファイルごとに一定量ずれているものがある（2026-11-16 に標本で確認。−73〜+62 ms）。
 ずれたままだと、採譜モデルは数フレームずれたラベルで学習し、採点は正しい検出を誤りと数え（許容 ±50 ms）、
 パート分け（NMFD）は打点の窓が音に合わない。ファイルごとに 1 つの値を測って、打点の時刻に足す。
+ただし、音の頭の打（ファイルの最初の打と、そこから 100 ms までの打）は、ずれの全部は当てはまらない（`shifted_time`。2026-12-20）。
 """
 
 from __future__ import annotations
@@ -69,6 +70,34 @@ def label_offset(x: np.ndarray, sr: int, hits: list[Hit], max_lag_sec: float = 0
     return float((lags[i] + frac) / rate), sharpness
 
 
-def shift_hits(hits: list[Hit], offset_sec: float) -> list[Hit]:
-    """打点の時刻に `offset_sec` を足す（0 未満になる打は 0 に寄せる）。"""
-    return [Hit(max(h.time + offset_sec, 0.0), h.cls, h.velocity) for h in hits]
+EGMD_HEAD_RAMP_SEC = 0.100  # E-GMD の音の頭: 最初の打からこの長さの間で、ずれが 0 から全部まで付く（`shifted_time`）
+
+
+def shifted_time(t: float, offset_sec: float, first_sec: float, ramp_sec: float = EGMD_HEAD_RAMP_SEC) -> float:
+    """MIDI の時刻 `t`（ファイルの頭からの秒）の打が、音の中で鳴っている時刻（E-GMD の頭の決まり。2026-12-20）。
+
+    E-GMD の音は、ファイルの最初の打（`first_sec`）が MIDI の時刻のまま鳴っていて、最初の打から約 100 ms より後の打は、
+    ファイルのずれ `offset_sec` の通りに動いている。その間の打は、ずれの一部だけ動いている（頭の 100 ms が、ずれの分だけ
+    縮むか伸びるかした形）。ここでは、最初の打からの時間に比例して、ずれを 0 から全部まで足す（直線）。
+    ずれが −100 ms より大きく負でも、最初の打より前には動かさない。打の順は変わらない。
+    音で読んだ 75 打（最初の打ではない、頭から 150 ms までの打）との差は、平均 3 ms、最大 15 ms（全部に足すと、平均 10 ms、
+    最大 78 ms。最初の打は、全部に足すと、ずれの分だけ間違う）。なぜこうなっているかは、分かっていない。
+    `docs/phase0/結果/2026-12-20_採譜v6_区分Aでの結果と頭の打の正解.md` の 4。
+    `ramp_sec=0` を渡すと、決まりを使わず、ただ足す（0 未満になる打は 0 に寄せる。2026-12-19 までの読み方）。
+    """
+    if ramp_sec <= 0.0:
+        return max(t + offset_sec, 0.0)
+    if t <= first_sec:
+        return t
+    return max(t + offset_sec * min(1.0, (t - first_sec) / ramp_sec), first_sec)
+
+
+def shift_hits(hits: list[Hit], offset_sec: float, ramp_sec: float = EGMD_HEAD_RAMP_SEC) -> list[Hit]:
+    """打点の時刻を、ファイルのずれ `offset_sec` で直す（音に合う時刻にする）。音の頭の打は `shifted_time` の決まりで扱う。
+
+    `hits` は、ファイルの全部の打（最初の打を、この中から探す）。
+    """
+    if not hits:
+        return []
+    first = min(h.time for h in hits)
+    return [Hit(shifted_time(h.time, offset_sec, first, ramp_sec), h.cls, h.velocity) for h in hits]

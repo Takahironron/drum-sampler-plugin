@@ -49,27 +49,27 @@
       "n_songs": 14,
       "metrics": {
         "stft_midi": {
-          "value": 0.8446,
+          "value": 0.8304,
           "tolerance": 0.03
         },
         "stft_self": {
-          "value": 0.1215,
+          "value": 0.0901,
           "tolerance": 0.015
         },
         "stft_parts_sum": {
-          "value": 0.0762,
+          "value": 0.0451,
           "tolerance": 0.015
         },
         "part_dist_midi_kick": {
-          "value": 0.2443,
+          "value": 0.2426,
           "tolerance": 0.03
         },
         "part_dist_midi_snare": {
-          "value": 0.3183,
+          "value": 0.3152,
           "tolerance": 0.03
         },
         "part_dist_midi_hihat": {
-          "value": 1.1708,
+          "value": 1.1521,
           "tolerance": 0.05
         },
         "midi_offsets_kick": {
@@ -77,11 +77,11 @@
           "tolerance": 0.02
         },
         "midi_offsets_snare": {
-          "value": 0.0491,
+          "value": 0.0468,
           "tolerance": 0.02
         },
         "midi_offsets_hihat": {
-          "value": 0.1129,
+          "value": 0.1117,
           "tolerance": 0.04
         }
       }

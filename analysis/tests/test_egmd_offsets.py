@@ -123,6 +123,29 @@ def test_a_hit_at_the_very_start_survives_a_tiny_negative_offset():
     assert [(round(h.time, 3), h.cls) for h in got] == [(0.0, "snare"), (0.1, "kick")]
 
 
+def test_label_offset_grows_over_the_head_of_the_file():
+    """E-GMD の音は、ファイルの最初の打が MIDI の時刻のまま鳴っている。ずれ（label_offset.txt）は、最初の打から 100 ms かけて付く。"""
+    from drumeval.stems import truth_hits_in_window
+
+    hits = [Hit(0.0, "kick", 100), Hit(0.045, "snare", 127), Hit(0.09, "snare", 60), Hit(0.5, "hihat", 80)]
+    # 音が 60 ms 遅い: 最初の打はそのまま。45 ms の打は 45%、90 ms の打は 90%、100 ms より後の打は全部
+    got = truth_hits_in_window(hits, start=0.0, duration=1.0, offset=0.060)
+    assert [(round(h.time, 4), h.cls) for h in got] == [(0.0, "kick"), (0.072, "snare"), (0.144, "snare"), (0.56, "hihat")]
+    # 音が 70 ms 早い
+    got = truth_hits_in_window(hits, start=0.0, duration=1.0, offset=-0.070)
+    assert [(round(h.time, 4), h.cls) for h in got] == [(0.0, "kick"), (0.0135, "snare"), (0.027, "snare"), (0.43, "hihat")]
+    # 決まりは、ファイルの頭からの時刻に当てる（区間を途中から始めても、同じ打が同じだけ動く）
+    got = truth_hits_in_window(hits, start=0.010, duration=1.0, offset=-0.070)
+    assert [(round(h.time, 4), h.cls) for h in got] == [(0.0035, "snare"), (0.017, "snare"), (0.42, "hihat")]
+    # 最初の打が頭から離れているファイルは、最初の打から数える
+    late = [Hit(0.068, "hihat", 90), Hit(0.076, "kick", 100), Hit(0.4, "snare", 100)]
+    got = truth_hits_in_window(late, start=0.0, duration=1.0, offset=-0.016)
+    assert [(round(h.time, 4), h.cls) for h in got] == [(0.068, "hihat"), (0.0747, "kick"), (0.384, "snare")]
+    # ずれが 0 なら、何も変わらない
+    got = truth_hits_in_window(hits, start=0.0, duration=1.0)
+    assert [(h.time, h.cls) for h in got] == [(h.time, h.cls) for h in hits]
+
+
 def test_summary_reports_direction_tail_and_where_offsets_come_from():
     """要約: ずれの向き、探す範囲の端に当たったもの、ずれが演奏（元の MIDI）で決まるのかキットで決まるのか。"""
     rng = np.random.default_rng(0)

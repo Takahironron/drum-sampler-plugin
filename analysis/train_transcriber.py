@@ -39,6 +39,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit, transcription_scores  # noqa: E402
+from drumeval.align import EGMD_HEAD_RAMP_SEC  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, FeatureConfig, frame_targets, log_mel, pick_hits  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
 from drumeval.synth import render  # noqa: E402
@@ -373,6 +374,8 @@ def train_egmd(args) -> int:
                          "bleed_files": len(bleed), "bleed_dir": str(args.bleed_dir or ""),  # にじみに使った音の出どころ（製品に入れるモデルは権利の明確な音だけ。R3）
                          "label_offsets_corrected": n_shifted,  # 正解の時刻のずれを直したトラックの数（0 なら直していない。v5 までは 0）
                          "label_offsets_excluded": len(excluded),  # 正解の時刻が確かでないので使わなかった、train と検証の分割のトラックの数
+                         # 音の頭の打の正解の読み方: 最初の打からこの長さの間で、ずれが 0 から全部まで付く（`align.shifted_time`。v6 までは、全部の打に足した ＝ この項目が無い）
+                         "label_head_ramp_ms": round(EGMD_HEAD_RAMP_SEC * 1000.0, 3),
                          "egmd_note_map": "54=hihat, 56=cymbal",  # E-GMD のタンバリン（54）とカウベル（56）も正解に数えた（v5 までは数えていない）
                          "val_m0_1": best_m0, "val_scores": {str(k): v for k, v in scores.items()}, "seed": args.seed})
             model.to(device)

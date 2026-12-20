@@ -195,6 +195,7 @@ def test_tracks_with_uncertain_label_times_are_not_used(tmp_path):
     assert "正解の時刻が確かでないので使わない: train と検証の分割の 1 本（山がはっきりしない 1）" in r.stdout and "E-GMD: 学習 2 本" in r.stdout, r.stdout
     meta = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
     assert meta["label_offsets_excluded"] == 1 and meta["egmd_note_map"] == "54=hihat, 56=cymbal"
+    assert meta["label_head_ramp_ms"] == 100.0  # 音の頭の打の読み方（2026-12-20 から。v6 までの json には無い）
 
     r = subprocess.run([sys.executable, str(tools / "eval_egmd.py"), str(out), str(root), "--split", "train", "--seconds", "5"], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
