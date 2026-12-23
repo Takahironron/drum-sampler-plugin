@@ -17,7 +17,7 @@
     python frontier/exp20_stereo.py --limit 25
     python frontier/exp20_stereo.py --limit 16 --src sisec/IRM1 --quick --out exp20_irm   # 理想のマスクで分離したドラム（にじみがある）
     python frontier/exp20_stereo.py --limit 25 --table --out exp20_table                 # 強さの段ごとの表（実験 22）と重ねる
-    python frontier/exp20_stereo.py --limit 25 --table --size 48 --out exp20_table48     # 表を持たせる形だけ、キットの音を種類ごとに 48 に
+    python frontier/exp20_stereo.py --limit 25 --table --size 48 --out exp20_table48     # 「強さと表」の形だけを、種類ごとに 48 音で
 """
 import argparse
 import json
@@ -60,10 +60,10 @@ def one(job):
 
     put("元をモノラルに", m, m)
     if table:
-        hs, kit, _ = fit(m, sr, b, steps=())
+        hs, kit, _ = fit(m, sr, b, steps=()) if not size else (None, None, None)
         k0 = ordered(build(parts, stats, raw, sr, kit_size=size).kit if size else b.kit)
         R = fit_spread(m, sr, k0, items_of(b.hits, k0))
-        for form in ("今の強さ", "強さの直し", "強さと表", *(() if size else ("強さと表と音",))):
+        for form in (("強さと表",) if size else ("今の強さ", "強さの直し", "強さと表", "強さと表と音")):
             if form == "強さと表と音":
                 improve_sounds(R, b.segments, polish=False)  # 別の打の音との入れ替えまで（磨きは、左右に掛ける形を作っていない）
             if form in ("今の強さ", "強さの直し"):
@@ -106,7 +106,7 @@ if __name__ == "__main__":
     ap.add_argument("--src", default="ref", help="Bake-off のデータの中のフォルダ")
     ap.add_argument("--quick", action="store_true", help="ノートを増やす形は測らない")
     ap.add_argument("--table", action="store_true", help="強さの段ごとの表と重ねる（定位は測らない）")
-    ap.add_argument("--size", type=int, default=0, help="表を持たせる形の、種類ごとの音の数（いまは 24）")
+    ap.add_argument("--size", type=int, default=0, help="種類ごとの音の数を替えて、「強さと表」の形だけを測る")
     ap.add_argument("--out", default="exp20_stereo")
     a = ap.parse_args()
     F = sorted(str(p) for p in (ROOT / a.src).glob("*.wav"))
@@ -115,8 +115,8 @@ if __name__ == "__main__":
     (WORK / "results" / f"{a.out}.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
     print(f"{len(res)} 曲。左右の差の大きさ（中央に対して）: 中央値 {np.median([r[3] for r in res]):.1f} dB。1 曲 {np.mean([r[4] for r in res]):.0f} 秒\n")
     v = lambda k, q: np.array([r[1][k][q] for r in res])  # noqa: E731
-    now = "今の強さ・真ん中"
-    print("| | 耳（左右） | 聞こえ | 抜け | 余分 | STFT（左右） | いまより良い曲（耳／STFT） |\n|---|---|---|---|---|---|---|")
+    now = "強さと表・真ん中" if a.size else "今の強さ・真ん中"
+    print(f"| | 耳（左右） | 聞こえ | 抜け | 余分 | STFT（左右） | 「{now}」より良い曲（耳／STFT） |\n|---|---|---|---|---|---|---|")
     for k in res[0][1]:
         print(f"| {k} | " + " | ".join(f"{v(k, q).mean():.3f}" for q in ("ear", "loudness", "missing", "extra", "stft"))
               + f" | {(v(k, 'ear') < v(now, 'ear')).sum()}／{(v(k, 'stft') < v(now, 'stft')).sum()} |")

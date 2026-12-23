@@ -3,7 +3,7 @@
 
     python frontier/exp17_cpp.py [stemgmd,egmdci] [曲の数]     30 秒ほどの標本で、Python と C++ の答えと時間を比べる
     python frontier/exp17_cpp.py --long 180                    3 分の音（標本をつないだもの）で、C++ の時間だけを測る
-    どちらも、--whole を付けると、元の音・キット・打だけを渡して、全部を C++ で計算する（下）。さらに --table で、強さの段ごとの表（`spread.py`）も
+    どちらも、--whole を付けると、元の音・キット・打だけを渡して、全部を C++ で計算する（下）。さらに --table で、強さの段ごとの表（`spread.py`）も。--size 48 で、キットの音の数を替える
 
 C++ は 2 つ（g++ か clang++ でその場でビルドする）:
 - `cpp/refit_bench.cpp`: Python が帯域のパワーの型までを作って渡す。C++ の時間は「1 打ずつ試す」部分だけ
@@ -142,6 +142,7 @@ def main() -> int:
     ap.add_argument("--long", type=float, default=0.0)
     ap.add_argument("--whole", action="store_true")
     ap.add_argument("--table", action="store_true", help="--whole で、強さの段ごとの表も作る")
+    ap.add_argument("--size", type=int, default=24, help="キットの音の数（種類ごと）")
     a = ap.parse_args()
     tools = {k: build_tool(k, "refit_whole" if a.whole else "refit_bench") for k in FLAGS}
     songs = [s for c in a.sets.split(",") for s in list_song_dirs((c,))[: a.limit]]
@@ -155,7 +156,7 @@ def main() -> int:
                 n += s.x.size
         x = np.concatenate(parts)[: int(a.long * sr)]
         t0 = time.perf_counter()
-        now = analyze(x, sr, hits=transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]))
+        now = analyze(x, sr, hits=transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]), kit_size=a.size)
         t1 = time.perf_counter()
         if a.whole:
             print(f"{x.size / sr:.0f} 秒の音、{len(now.hits)} 打。いまの解析（Python）{t1 - t0:.0f} 秒")
@@ -172,7 +173,7 @@ def main() -> int:
     for c, d in songs:
         s = load_song(c, d)
         if a.whole:
-            now = base_analysis(s, "v6")
+            now = base_analysis(s, "v6") if a.size == 24 else analyze(s.x, s.sr, hits=transcribe_onnx(s.x, s.sr, os.environ["FRONTIER_MODEL"]), kit_size=a.size)
             mine, rng, t0, t1, tab = by_python(s.x, s.sr, now, a.table)
             line = f"{s.id[:24]:24s} {mine.size:4d} 打  Python 型 {t0:.1f} ＋ 直す {t1:.1f} 秒"
             for k, tool in tools.items():

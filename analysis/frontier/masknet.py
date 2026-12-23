@@ -140,7 +140,7 @@ def train(fold: int, minutes: float, use_nmfd: bool = True, seed: int = 0, frame
             net.load_state_dict(ema)
             e, base = evaluate(net, val)
             net.load_state_dict(now)
-            hist.append((step, e))
+            hist.append((step, float(e)))
             print(f"  {step:5d} 回 {time.time() - t0:5.0f} 秒  検証の誤差 {e:.4f}（NMFD のまま {base:.4f}、{100 * (1 - e / base):.1f}% 減）", flush=True)
     net.load_state_dict(ema)
     path = WORK / "masknet" / f"{name or 'net'}_fold{fold}.pt"
