@@ -1,0 +1,160 @@
+"""`analysis/frontier/`（フロンティア研究の実験のコード）の、数字の元になる道具の確かめ。torch は使わない。
+
+研究の結論は、この道具の数字の上に立っている。道具が、作った通りの物を測っていることだけを確かめる（製品の解析は、ここのコードを使わない）。
+"""
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from drumeval import Hit  # noqa: E402
+from drumeval.analyzer import analyze, preview  # noqa: E402
+from drumeval.extract import Kit, Layer, Segment, level_for_velocity, level_range_for, render_midi  # noqa: E402
+from drumeval.nmfd import NMFDConfig, _stft  # noqa: E402
+from drumeval.synth import render  # noqa: E402
+from frontier.earrender import EarRenderer, Item  # noqa: E402
+from frontier.exp3_graft import graft  # noqa: E402
+from frontier.exp6_refit import refit_levels  # noqa: E402
+from frontier.kits import build, masks_to_parts  # noqa: E402
+from frontier.percept import compare  # noqa: E402
+from frontier.polish import polish  # noqa: E402
+
+SR = 22050
+
+
+def _tone(freq: float, decay: float, sec: float, amp: float = 0.5, seed: int = 0) -> np.ndarray:
+    t = np.arange(int(sec * SR)) / SR
+    rng = np.random.default_rng(seed)
+    a = amp * np.exp(-t / decay) * (np.sin(2 * np.pi * freq * t) + 0.3 * rng.standard_normal(t.size))
+    a[: int(0.001 * SR)] *= np.linspace(0, 1, int(0.001 * SR))
+    return np.concatenate([np.zeros(int(0.002 * SR)), a])
+
+
+def _kit(parts: dict[str, list[np.ndarray]]) -> Kit:
+    out, ranges = {}, {}
+    for c, smp in parts.items():
+        pk = [20 * np.log10(np.max(np.abs(s))) for s in smp]
+        out[c] = [Layer(1, 127, list(smp), [0.0] * len(smp), pk, [np.zeros(1)] * len(smp), [None] * len(smp))]
+        ranges[c] = level_range_for(pk)
+    return Kit(SR, out, {}, ranges)
+
+
+@pytest.fixture(scope="module")
+def song():
+    """キックとスネアを、重ならない位置で交互に 12 打。"""
+    kit = _kit({"kick": [_tone(60, 0.08, 0.35)], "snare": [_tone(200, 0.05, 0.3, seed=1)]})
+    hits = [Hit(0.2 + 0.4 * i, "kick" if i % 2 == 0 else "snare", 127 if i % 3 else 90) for i in range(12)]
+    return kit, hits, render_midi(hits, kit, duration=5.2)
+
+
+def test_loudness_distance_tells_missing_from_extra(song):
+    kit, hits, x = song
+    same = compare(x, x, SR)
+    assert same["loudness"] < 1e-9
+    fewer = compare(x, render_midi(hits[:3] + hits[4:], kit, duration=5.2), SR)
+    more = compare(x, render_midi(hits + [Hit(0.4, "snare", 127)], kit, duration=5.2), SR)
+    assert fewer["missing"] > 5 * fewer["extra"] and fewer["less"] > 5 * fewer["more"]
+    assert more["extra"] > 5 * more["missing"] and more["more"] > 5 * more["less"]
+    # 全体の音量の違いは、数えない
+    assert compare(x, 0.5 * x, SR)["loudness"] < 1e-3
+
+
+def _items(hits, kit):
+    return [Item(h.cls, h.time, level_for_velocity(h.velocity, kit.level_range[h.cls])) for h in hits]
+
+
+def test_ear_renderer_follows_the_waveform_and_keeps_its_table_consistent(song):
+    kit, hits, x = song
+    R = EarRenderer(x, kit, SR)
+    R.load(_items(hits, kit))
+    assert R.distance() < 0.02  # 元の音と同じ鳴らし方なら、波形なしの計算でも、差はほとんど無い
+    snare = R.items["snare"][2]
+    before = R.distance()
+    on, level, gain = R.try_options(snare, [(True, snare.level), (False, snare.level), (True, snare.level - 9.0)])
+    assert on and gain == 0.0 and R.distance() == pytest.approx(before)
+    # 消す・足すを直接に行った表と、最初から作り直した表が同じ
+    for i in R.items["kick"][:2]:
+        R.try_options(i, [(True, i.level - 6.0)])
+    E = R.E.copy()
+    R.load([i for v in list(R.items.values()) for i in v])
+    assert np.max(np.abs(E - R.E)) < 1e-9 * R.E.max()
+
+
+def test_refit_finds_the_levels_that_made_the_sound(song):
+    """強さを 6 dB ずつ間違えて始めても、聞こえの差を減らすだけで、元の強さの 1 dB 以内に戻る。"""
+    kit, hits, x = song
+    R = EarRenderer(x, kit, SR)
+    items = _items(hits, kit)
+    truth = {(i.cls, i.time): i.level for i in items}
+    for k, i in enumerate(items):
+        i.level += 6.0 if k % 2 else -6.0
+    R.load(items)
+    far = R.distance()
+    refit_levels(R)
+    assert R.distance() < 0.2 * far
+    assert max(abs(i.level - truth[i.cls, i.time]) for v in R.items.values() for i in v) <= 1.0
+    # MIDI の強さに直しても、同じ音になる
+    hs, k2 = R.result()
+    assert compare(x, render_midi(hs, k2, duration=5.2), SR)["loudness"] < 0.02
+
+
+def test_polish_moves_a_wrong_sample_toward_the_recording(song):
+    """キットの音の高い所だけを 6 dB 下げておくと、磨き直しは、その分を戻す方へ動かす。"""
+    kit, hits, x = song
+    dull = {}
+    for c, layers in kit.parts.items():
+        Z = np.fft.rfft(layers[0].samples[0])
+        f = np.fft.rfftfreq(layers[0].samples[0].size, 1 / SR)
+        dull[c] = [np.fft.irfft(Z * np.where(f > 1500, 0.5, 1.0), layers[0].samples[0].size)]
+    k0 = _kit(dull)
+    R = EarRenderer(x, k0, SR)
+    R.load(_items(hits, k0))
+    k1, gains = polish(R)
+    d0, d1 = (compare(x, render_midi(hits, k, duration=5.2), SR)["loudness"] for k in (k0, k1))
+    assert d1 < 0.7 * d0 and len(gains) == 2
+
+
+def test_graft_borrows_a_longer_tail_but_not_one_with_another_hit():
+    full = [_tone(200, 0.12, 1.2, amp=0.5, seed=s) for s in range(4)]
+    cut = full[0][: int(0.12 * SR)].copy()
+    cut[-int(0.01 * SR) :] *= np.linspace(1, 0, int(0.01 * SR))
+    seg = lambda a, t: Segment("snare", t, a, 20 * np.log10(np.max(np.abs(a))))  # noqa: E731
+    kit = _kit({"snare": [cut]})
+    k1, info = graft(kit, [seg(cut, 0.0)] + [seg(a, 1.0 + i) for i, a in enumerate(full[1:])], SR, np.random.default_rng(0))
+    got = k1.parts["snare"][0].samples[0]
+    assert info["grafted"] == 1 and got.size > 3 * cut.size
+    e = lambda a, t0, t1: 10 * np.log10(np.mean(a[int(t0 * SR) : int(t1 * SR)] ** 2) + 1e-14)  # noqa: E731
+    for t0, t1 in ((0.13, 0.2), (0.2, 0.3), (0.3, 0.4)):
+        assert abs(e(got, t0, t1) - e(full[0], t0, t1)) < 3.0  # 切れていなければ鳴っていたはずの音量
+    # 余韻の途中に、別の打が入っている音からは、継がない
+    dirty = [a + np.concatenate([np.zeros(int(0.3 * SR)), a])[: a.size] for a in full[1:]]
+    k2, info = graft(kit, [seg(cut, 0.0)] + [seg(a, 1.0 + i) for i, a in enumerate(dirty)], SR, np.random.default_rng(0))
+    assert info["grafted"] == 0 and info["none"] == 1 and k2.parts["snare"][0].samples[0].size == cut.size
+
+
+def test_shared_residual_loses_nothing():
+    rng = np.random.default_rng(0)
+    x = rng.standard_normal(SR)
+    cfg = NMFDConfig()
+    X = _stft(x, cfg)[2]
+    M = rng.random((3, *X.shape))
+    M /= M.sum(axis=0)
+    for share in (0.0, 0.5, 1.0):
+        parts, stats = masks_to_parts(X, M, ["kick", "snare", "residual"], cfg, x.size, share)
+        assert np.max(np.abs(sum(parts.values()) - x)[2048:-2048]) < 1e-9
+        assert np.sum(parts["residual"] ** 2) < (1.1 - share) * np.sum(x**2)
+        assert set(stats["kept"]) == {"kick", "snare", "residual"}
+
+
+def test_build_is_the_same_procedure_as_the_product():
+    """実験の `build` が、製品の `analyze` の後半と同じキットと打点を作る（実験の数字を、製品の数字として読めること）。"""
+    hits = [Hit(0.1 + 0.5 * i, ("kick", "snare", "hihat_closed")[i % 3], 60 + 5 * i) for i in range(12)]
+    x = render(hits, sr=SR, duration=7.0)
+    a = analyze(x, SR, hits=[Hit(h.time, h.cls, None) for h in hits])
+    b = build(a.parts, a.sep_stats, hits, SR)
+    assert [(h.time, h.cls, h.velocity) for h in b.hits] == [(h.time, h.cls, h.velocity) for h in a.hits]
+    assert np.array_equal(render_midi(b.hits, b.kit, duration=a.duration), preview(a))

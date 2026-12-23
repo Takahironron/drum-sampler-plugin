@@ -58,6 +58,11 @@ def threshold_in_quiet_db(f: np.ndarray) -> np.ndarray:
     return 3.64 * k**-0.8 - 6.5 * np.exp(-0.6 * (k - 3.3) ** 2) + 1e-3 * k**4
 
 
+def frame_sec(cfg: EarConfig, sr: int) -> float:
+    """1 コマの本当の長さ（秒）。44.1 kHz では 5 ms ちょうどではなく、220 サンプル（4.989 ms）になる。時刻とコマの換算には、これを使う。"""
+    return int(round(cfg.hop_sec * sr)) / sr
+
+
 def band_centers(cfg: EarConfig, sr: int) -> np.ndarray:
     top = min(cfg.f_max, sr / 2 * 0.95)
     return erb_to_hz(np.arange(erb_number(cfg.f_min), erb_number(top) + 1e-9, cfg.band_step_erb))
@@ -163,13 +168,8 @@ def onset_flux(n: np.ndarray, cfg: EarConfig) -> np.ndarray:
     return np.maximum(d, 0.0)
 
 
-def compare(x: np.ndarray, y: np.ndarray, sr: int, cfg: EarConfig = EarConfig(), gain: str = "robust", per_band: bool = False) -> dict:
-    """元 `x` と再現 `y` の、聞こえの距離。返り値（どれも 0 が「同じ」）:
-
-    - `loudness`: 比ラウドネスの差（均した後）÷ 2 つの音の大きさの平均。音色・音量・余韻・抜け・余分の全部が入る。
-    - `less`／`more`: そのうち、再現が足りない分／多い分。
-    - `missing`: 元の立ち上がりのうち、再現に無い分の割合。`extra`: 再現の立ち上がりのうち、元に無い分（元の立ち上がりの和に対する割合）。
-    """
+def loudness_maps(x: np.ndarray, y: np.ndarray, sr: int, cfg: EarConfig = EarConfig(), gain: str = "robust") -> tuple[np.ndarray, ...]:
+    """元 `x` と再現 `y` の比ラウドネス [帯域, 時間]。返り値: (元, 再現, 均した元, 均した再現)。音量は `gain` の決め方でそろえる。"""
     x = np.asarray(x, dtype=np.float64).ravel()
     y = np.asarray(y, dtype=np.float64).ravel()
     n = min(x.size, y.size)
@@ -182,7 +182,17 @@ def compare(x: np.ndarray, y: np.ndarray, sr: int, cfg: EarConfig = EarConfig(),
         ey = ey * (np.mean(x**2) + 1e-20) / (np.mean(y**2) + 1e-20)
     nx = specific_loudness(temporal_window(ex, cfg), sr, cfg)
     ny = specific_loudness(temporal_window(ey, cfg), sr, cfg)
-    sx, sy = _smooth(nx, cfg.smooth_sec, cfg), _smooth(ny, cfg.smooth_sec, cfg)
+    return nx, ny, _smooth(nx, cfg.smooth_sec, cfg), _smooth(ny, cfg.smooth_sec, cfg)
+
+
+def compare(x: np.ndarray, y: np.ndarray, sr: int, cfg: EarConfig = EarConfig(), gain: str = "robust", per_band: bool = False) -> dict:
+    """元 `x` と再現 `y` の、聞こえの距離。返り値（どれも 0 が「同じ」）:
+
+    - `loudness`: 比ラウドネスの差（均した後）÷ 2 つの音の大きさの平均。音色・音量・余韻・抜け・余分の全部が入る。
+    - `less`／`more`: そのうち、再現が足りない分／多い分。
+    - `missing`: 元の立ち上がりのうち、再現に無い分の割合。`extra`: 再現の立ち上がりのうち、元に無い分（元の立ち上がりの和に対する割合）。
+    """
+    nx, ny, sx, sy = loudness_maps(x, y, sr, cfg, gain)
     total = 0.5 * float(sx.sum() + sy.sum()) + 1e-12
     d = sy - sx
     out = {
@@ -211,6 +221,7 @@ def hit_audibility(mix: np.ndarray, parts: dict[str, np.ndarray], hits, sr: int,
     混ざった音の興奮パターンから、そのパートの分を引いたときと比べる。他の音に隠れている打は 0 に近い。
     """
     ref = reference_gain(mix, sr, cfg) if gain_ref is None else gain_ref
+    dt = frame_sec(cfg, sr)
     e_mix = temporal_window(excitation(mix, sr, cfg) * ref, cfg)
     n_mix = specific_loudness(e_mix, sr, cfg)
     out = np.zeros(len(hits))
@@ -222,14 +233,14 @@ def hit_audibility(mix: np.ndarray, parts: dict[str, np.ndarray], hits, sr: int,
             continue
         e_part = temporal_window(excitation(parts[cls], sr, cfg) * ref, cfg)
         n_without = specific_loudness(np.maximum(e_mix[:, : e_part.shape[1]] - e_part, 0.0), sr, cfg)
-        gain = np.maximum(n_mix[:, : n_without.shape[1]] - n_without, 0.0).sum(axis=0) * cfg.hop_sec
+        gain = np.maximum(n_mix[:, : n_without.shape[1]] - n_without, 0.0).sum(axis=0) * dt
         cum = np.concatenate([[0.0], np.cumsum(gain)])
         idx = sorted(idx, key=lambda i: hits[i].time)
         for k, i in enumerate(idx):
             end = hits[i].time + window_sec
             if k + 1 < len(idx):
                 end = min(end, max(hits[idx[k + 1]].time - 0.005, hits[i].time + 0.01))
-            a = min(max(int(round((hits[i].time - 0.005) / cfg.hop_sec)), 0), gain.size)
-            b = min(max(int(round(end / cfg.hop_sec)), a + 1), gain.size)
+            a = min(max(int(round((hits[i].time - 0.005) / dt)), 0), gain.size)
+            b = min(max(int(round(end / dt)), a + 1), gain.size)
             out[i] = cum[b] - cum[min(a, b)]
     return out

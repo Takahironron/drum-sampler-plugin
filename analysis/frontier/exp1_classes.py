@@ -47,6 +47,8 @@ if __name__ == "__main__":
     keys = ["D", "C"] + [f"{a}:{c}" for a in ("D→C", "C→D", "単独", "単独（本当のパート）") for c in COARSE_CLASSES]
     for k in keys:
         v = [r[k] for _, r in res if k in r]
+        if not v:
+            continue
         print(f"{k:28s}（{len(v):2d}）" + "  ".join(f"{n} {np.mean([x[m] for x in v]):.4f}" for m, n in
                                                  (("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))))
     print("帯域ごとの過不足（全体の大きさに対する %。負 ＝ 再現が足りない）")
@@ -54,6 +56,8 @@ if __name__ == "__main__":
     edges = [0, 100, 250, 600, 1500, 4000, 8000, 20000]
     print(f"{'':28s}" + "".join(f"{f'{a}-{b}':>12s}" for a, b in zip(edges[:-1], edges[1:])))
     for k in ["D", "C"] + [f"単独:{c}" for c in COARSE_CLASSES]:
+        if not any(k in r for _, r in res):
+            continue
         v = np.mean([r[k]["band_signed"] for _, r in res if k in r], axis=0)
         w = np.mean([r[k]["band_loudness"] for _, r in res if k in r], axis=0)
         print(f"{k:28s}" + "".join(f"{100 * v[(f >= a) & (f < b)].sum():6.1f}/{100 * w[(f >= a) & (f < b)].sum():4.1f} " for a, b in zip(edges[:-1], edges[1:])))

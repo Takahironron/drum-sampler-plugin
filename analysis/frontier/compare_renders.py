@@ -119,6 +119,10 @@ def main() -> int:
     if not res:
         print("比べられる曲が無い（各曲のフォルダに original_cut.wav と rerender_midi_<印>.wav が要る）", file=sys.stderr)
         return 1
+    absent = [t for t in tags if not any(t in r for r in res.values())]
+    if absent:
+        print(f"どの曲にも無い印は外した: {', '.join(absent)}", file=sys.stderr)
+        tags = [t for t in tags if t not in absent]
     md = report(res, tags, parse_answers(a.answers))
     print(md)
     if a.out:
