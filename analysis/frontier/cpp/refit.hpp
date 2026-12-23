@@ -1,4 +1,5 @@
-// 打の強さの直し（analysis/frontier/exp6_refit.py の refit_levels と earrender.py の EarRenderer）を C++ で書いた下書き。製品のコードではない。
+// 打の強さの直し（analysis/frontier/exp6_refit.py の refit_levels と earrender.py の EarRenderer）と、強さの段ごとの「鳴らす音の表」
+// （spread.py の Spread）を C++ で書いた下書き。製品のコードではない。
 // 外のライブラリは使わない。入力は、元の音の大きさの表と、キットの音の型（帯域ごとのパワー）。型まで作る部分は ear.hpp。
 #pragma once
 
@@ -8,7 +9,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace refit {
@@ -46,7 +49,7 @@ struct Reader {
 
 // 行 ＝ コマ、列 ＝ 帯域（1 コマの全部の帯域が続いて並ぶ。帯域ごとの計算を、まとめて行うため）
 struct Pattern { int frames = 0; std::vector<double> p; };
-struct Class { bool choked = false; double lo = 0, hi = 0; std::vector<double> pool; std::vector<Pattern> pat; };
+struct Class { bool choked = false; double lo = 0, hi = 0; std::vector<double> pool; std::vector<Pattern> pat; std::vector<int> table; };  // table: 強さ 1〜127 → 音の番号（空なら、一番近い音）
 struct Item { int cls = 0; double time = 0, level = 0, start = 0; };
 
 struct Renderer {
@@ -65,7 +68,10 @@ struct Renderer {
     std::vector<float> n, s, flux, wide;
     long evals = 0;
 
-    int seat(const Class& c, double level) const {  // 強さに一番近いピークの音。同じ近さなら、小さい方（pool は小さい順）
+    int seat(const Class& c, double level) const {
+        return c.table.empty() ? nearest(c, level) : c.table[(size_t) (std::clamp(velocity(level, c), 1, 127) - 1)];
+    }
+    static int nearest(const Class& c, double level) {  // 強さに一番近いピークの音。同じ近さなら、小さい方（pool は小さい順）
         int best = 0; double d = std::abs(c.pool[0] - level);
         for (int j = 1; j < (int) c.pool.size(); ++j) { const double e = std::abs(c.pool[(size_t) j] - level); if (e < d) { d = e; best = j; } }
         return best;
@@ -80,10 +86,10 @@ struct Renderer {
         return f0 + full;
     }
 
-    // to の区間（コマ off から frames コマ）に、打 1 つ分のパワーを足す（sign ＝ ±1）
-    void add(double* to, int off, int frames, const Item& it, bool hasStop, double stop, double sign) const {
+    // to の区間（コマ off から frames コマ）に、打 1 つ分のパワーを足す（sign ＝ ±1）。which を渡すと、表ではなく、その番号の音で
+    void add(double* to, int off, int frames, const Item& it, bool hasStop, double stop, double sign, int which = -1) const {
         const Class& c = cls[(size_t) it.cls];
-        const int j = seat(c, it.level);
+        const int j = which >= 0 ? which : seat(c, it.level);
         const double g = sign * std::pow(10.0, std::min(it.level - c.pool[(size_t) j], kMaxBoost) / 10.0);
         const long u = std::lrint((it.time - lead) / dt * kSub);  // 四捨五入は、Python の round と同じ偶数への丸め
         const int o = (int) (((u % kSub) + kSub) % kSub), f0 = (int) ((u - o) / kSub);
@@ -213,6 +219,122 @@ struct Renderer {
             snap(); passes = 1;
         }
         for (int p = 0; p < passes; ++p) if (sweep(F, 15, stay) < 0.02 * (double) items.size()) break;
+    }
+
+    // ---- 強さの段ごとの表（spread.py） ----
+
+    static double slot(const Class& c, int k) { return c.lo + (c.hi - c.lo) * k / 126.0; }  // k 段目（0〜126）の大きさ（dB）
+
+    // 1 打ずつ、近くの段（±8 段の全部と、もう少し離れた所）を試す
+    int sweepNear(double stay) {
+        int m = 0;
+        for (size_t i = 0; i < items.size(); ++i) {
+            const Class& c = cls[(size_t) items[i].cls];
+            double steps[22]; int n = 0;
+            for (int k = -8; k <= 8; ++k) if (k != 0) steps[n++] = k * ((c.hi - c.lo) / 126.0);
+            for (double d : {-6.0, -4.0, -3.0, 3.0, 4.0, 6.0}) steps[n++] = d;
+            m += tryOptions((int) i, steps, n, stay);
+        }
+        return m;
+    }
+
+    // その打を (音, 大きさ) のそれぞれで鳴らしたときの、近くの差（どれでも変わらない所の分は、数えない）。短すぎるときは空
+    std::vector<double> costs(int index, const std::vector<std::pair<int, double>>& options) {
+        const Item& it = items[(size_t) index];
+        const Item* nx = next(index);
+        const double stop = nx ? nx->time : 0;
+        const int f0 = (int) std::lrint((it.time - lead) / dt), a = std::max(f0 - 1, 0);
+        int b = std::min(f0 + window, T), end = 0;
+        if (b - a < 4) return {};
+        for (const auto& [j, level] : options) end = std::max(end, endOf(it, j, nx != nullptr, stop));
+        b = std::clamp(std::max(end, endOf(it, seat(cls[(size_t) it.cls], it.level), nx != nullptr, stop)) + reach, a + 4, b);
+        const int lo = std::max(a - reach, 0), hi = std::min(b + reach, T), frames = hi - lo;
+        base.assign(E.begin() + (std::ptrdiff_t) ((size_t) lo * (size_t) B), E.begin() + (std::ptrdiff_t) ((size_t) hi * (size_t) B));
+        add(base.data(), lo, frames, it, nx != nullptr, stop, -1.0);
+        std::vector<double> out;
+        for (const auto& [j, level] : options) {
+            trial = base;
+            Item q = it; q.level = level;
+            add(trial.data(), lo, frames, q, nx != nullptr, stop, 1.0, j);
+            out.push_back(distance(a, b, trial.data(), lo, frames));
+        }
+        return out;
+    }
+
+    // 種類 k の表を、打の求めに合わせて置き直す。返り値は、替えた段の数
+    int fitTable(int k, double reachDb = 3.0, double width = 1.5, int sweeps = 3) {
+        Class& c = cls[(size_t) k];
+        const size_t J = c.pool.size();
+        if (byClass[(size_t) k].size() < 2 || J < 2) return 0;
+        constexpr double inf = std::numeric_limits<double>::infinity();
+        std::vector<double> C, level, bend;  // C[打][音] ＝ いまの大きさのまま、その音で鳴らしたときの差
+        for (int i : byClass[(size_t) k]) {
+            const Item& it = items[(size_t) i];
+            const int now = seat(c, it.level);
+            std::vector<std::pair<int, double>> opts;
+            for (int j = 0; j < (int) J; ++j) if (j == now || std::abs(c.pool[(size_t) j] - it.level) <= reachDb + width) opts.emplace_back(j, it.level);
+            const size_t n = opts.size();
+            opts.emplace_back(now, it.level - 1.0); opts.emplace_back(now, it.level + 1.0);
+            const std::vector<double> v = costs(i, opts);
+            if (v.empty()) continue;
+            const size_t row = C.size();
+            C.resize(row + J, inf);
+            for (size_t q = 0; q < n; ++q) C[row + (size_t) opts[q].first] = v[q];
+            level.push_back(it.level);
+            bend.push_back((v[n] + v[n + 1]) / 2 - C[row + (size_t) now]);  // 1 dB ずらすと、どれだけ悪くなるか
+        }
+        const size_t N = level.size();
+        if (N < 2) return 0;
+        std::sort(bend.begin(), bend.end());
+        const double w = std::max(N % 2 ? bend[N / 2] : 0.5 * (bend[N / 2 - 1] + bend[N / 2]), 1e-7);
+        std::vector<double> pen(N * 127, inf), cost(N * 127), others(N);
+        std::vector<int> table = c.table;
+        for (size_t i = 0; i < N; ++i) for (int q = 0; q < 127; ++q) {
+            const double d = slot(c, q) - level[i];
+            if (std::abs(d) <= width) pen[i * 127 + (size_t) q] = w * d * d;
+            cost[i * 127 + (size_t) q] = C[i * J + (size_t) table[(size_t) q]] + pen[i * 127 + (size_t) q];
+        }
+        int moved = 0;
+        for (int s = 0; s < sweeps; ++s) {
+            int m = 0;
+            for (size_t q = 0; q < 127; ++q) {
+                double near = inf, cur = 0;
+                for (double p : c.pool) near = std::min(near, std::abs(p - slot(c, (int) q)));
+                for (size_t i = 0; i < N; ++i) {
+                    double o = 1e3;
+                    for (size_t r = 0; r < 127; ++r) if (r != q) o = std::min(o, cost[i * 127 + r]);
+                    others[i] = o; cur += std::min(o, cost[i * 127 + q]);
+                }
+                double best = inf; int bestSound = -1;
+                for (size_t j = 0; j < J; ++j) {
+                    if (std::abs(c.pool[j] - slot(c, (int) q)) > std::max(reachDb, near + 1e-9)) continue;
+                    double tot = 0; for (size_t i = 0; i < N; ++i) tot += std::min(others[i], C[i * J + j] + pen[i * 127 + q]);
+                    if (tot < best) { best = tot; bestSound = (int) j; }
+                }
+                if (bestSound >= 0 && best < cur - 1e-9) { table[q] = bestSound; ++m; }
+                for (size_t i = 0; i < N; ++i) cost[i * 127 + q] = C[i * J + (size_t) table[q]] + pen[i * 127 + q];
+            }
+            moved += m;
+            if (m == 0) break;
+        }
+        c.table = table;
+        rebuild();
+        return moved;
+    }
+
+    // 強さと、段の表を、交互に直す。強さの範囲（lo・hi）は、はじめのまま動かさない
+    void refitWithTable(double stay, int rounds = 2) {
+        for (auto& c : cls) { c.table.resize(127); for (int q = 0; q < 127; ++q) c.table[(size_t) q] = nearest(c, slot(c, q)); }
+        grid = true;
+        for (auto& it : items) it.level = onGrid(it.cls, it.level);
+        rebuild();
+        const double few = 0.02 * std::max((double) items.size(), 1.0);
+        for (double w : {0.0, 1.0}) { onset = w; for (int p = 0; p < 2; ++p) if (sweepNear(stay) < few) break; }  // まず大きさだけ、次に立ち上がりも
+        for (int r = 0; r < rounds; ++r) {
+            int n = 0; for (size_t k = 0; k < cls.size(); ++k) n += fitTable((int) k);
+            sweepNear(stay);
+            if (n == 0) break;
+        }
     }
 };
 

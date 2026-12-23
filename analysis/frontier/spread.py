@@ -142,12 +142,13 @@ class Spread(EarRenderer):
         self._rebuild()
         return moved
 
-    def expanded(self) -> Kit:
+    def expanded(self, kit: Kit | None = None) -> Kit:
         """段の表を、いまの約束（目標に一番近いピークの音が鳴る）だけで表したキット。段の大きさに合わせた写しを置く。
 
         同じ音が続く段は、その両端にだけ置けば足りる（間の段からは、どちらかの端が一番近い）。
+        `kit` に、席の並びとピークが同じ別のキット（`stereo.stereo_kits` の、左か右）を渡すと、その音で作る。
         """
-        kit, parts = self.kit, {}
+        kit, parts = kit or self.kit, {}
         for c in self.pools:
             pool = sorted(((s, p) for s, p, _ in kit.all_samples(c)), key=lambda t: t[1])
             T, L = self.table[c], self.levels[c]

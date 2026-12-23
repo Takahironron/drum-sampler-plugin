@@ -8,13 +8,13 @@
 - `rerender_midi_fr0.wav`  いまの製品と同じ（比べる相手）
 - `rerender_midi_fr1.wav`  **強さだけ**を直したもの。キットの音も形も、いまのまま。打ごとの MIDI の強さを、「鳴らした音」と「元の音」の聞こえの差が
   減るように、選び直す（強さで、鳴る音も替わる）
-- `rerender_midi_fr1t.wav`  fr1 ＋ **強さの段ごとに、どの音を鳴らすかの表**を持たせたもの。キットの音もノートも、いまのまま（種類ごと 24 音、1 ノート）。いまは
-  「一番近い大きさの音」が鳴る所を、曲の打に合わせた表で決める
-- `rerender_midi_fr2t.wav`  fr1t ＋ **キットに入れる 24 音そのもの**も直したもの（別の打の音との入れ替え、音の混ざりの直し）。ノートは、いまのまま
+- `rerender_midi_fr1t.wav`  fr1 ＋ **強さの段ごとに、どの音を鳴らすかの表**を持たせたもの。キットの音は種類ごとに 48（いまは 24）。いまは「一番近い大きさの音」が
+  鳴る所を、曲の打に合わせた表で決める。音そのものにも、ノートの数にも、手を付けていない
 - `rerender_midi_fr1s.wav`  fr1 と同じ MIDI で、**キットの音をステレオで切り出した**もの（曲のフォルダのドラムの WAV がステレオのときだけ）。いまの製品は、
   キットの音がモノラルで、真ん中から鳴る。比べる元は、同じ区間をステレオのまま切った `original_cut_stereo.wav`（これも書く）
+- `rerender_midi_fr1ts.wav`  fr1t ＋ ステレオ ＝ **おすすめの直しを、全部重ねたもの**
 
-`--notes` を付けると、段の表を使わない 2 つ（聞き比べのページ 1 と同じもの）も書く:
+`--more` を付けると、段の表を使わない 2 つ（聞き比べのページ 1 と同じもの）も書く:
 - `rerender_midi_fr2.wav`  fr1 ＋ キットに入れる音も直したもの（音の選び直し、途切れた余韻、音の混ざり）
 - `rerender_midi_fr3.wav`  fr2 ＋ **ノートを増やした**もの。同じ種類の打を、音色で別のノートに自動で分ける（General MIDI の表にある数まで: キック 2、
   スネア 3、ハイハット 3、タム 6、シンバル 7）。どの音を鳴らすかを、MIDI のノートでも選べる。キットの音の数は、ほぼ同じ
@@ -47,9 +47,10 @@ from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
 from frontier.notes import GM_NOTES, render_notes  # noqa: E402
-from frontier.spread import fit_spread, improve_sounds, items_of  # noqa: E402
+from frontier.spread import fit_spread, items_of  # noqa: E402
 from frontier.stereo import joined, split, stereo_kits  # noqa: E402
 
+SOUNDS = 48  # 段の表を持たせるときの、種類ごとの音の数（表が無いと、増やした分の多くは、どの強さでも鳴らない）
 COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
 
@@ -83,14 +84,14 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
     hs1, kit1, _ = fit(x, sr, b, steps=())
     yield "fr1", render_notes(hs1, kit1, dur)
-    k0 = ordered(b.kit)
-    R = fit_spread(x, sr, k0, items_of(b.hits, k0))
-    yield "fr1t", render_midi(R.result()[0], R.expanded(), duration=dur)
-    improve_sounds(R, b.segments)
-    yield "fr2t", render_midi(R.result()[0], R.expanded(), duration=dur)
+    k = ordered(build(a.parts, a.sep_stats, raw, sr, kit_size=SOUNDS).kit)
+    R = fit_spread(x, sr, k, items_of(b.hits, k))
+    hst = R.result()[0]
+    yield "fr1t", render_midi(hst, R.expanded(), duration=dur)
     if X is not None:
         _, _, sides = split(X, sr, raw)
         yield "fr1s", np.stack([render_notes(hs1, k, dur) for k in stereo_kits(kit1, sides, b.hits, sr)], axis=1)
+        yield "fr1ts", np.stack([render_midi(hst, R.expanded(k), duration=dur) for k in stereo_kits(R.kit, sides, b.hits, sr)], axis=1)
     if more:
         for name, kw in (("fr2", {"steps": ("音", "継ぐ", "磨く")}), ("fr3", {"notes": GM_NOTES})):
             hs, kit, _ = fit(x, sr, b, **kw)
@@ -115,7 +116,7 @@ def main() -> int:
     ap.add_argument("stems", type=Path)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--songs", default="", help="a01,a03 のように、曲を絞る")
-    ap.add_argument("--notes", action="store_true", help="段の表を使わない形（fr2）と、ノートを増やした形（fr3）も書く")
+    ap.add_argument("--more", action="store_true", help="段の表を使わない形（fr2）と、ノートを増やした形（fr3）も書く")
     ap.add_argument("--adapt", action="store_true")
     ap.add_argument("--out", type=Path, default=None, help="表を書く Markdown")
     a = ap.parse_args()
@@ -136,11 +137,13 @@ def main() -> int:
         if X is not None:
             sf.write(d / "original_cut_stereo.wav", X.astype(np.float32), sr)
         mono = {}
-        for name, y in renders(x, sr, a.model, a.adapt, X, a.notes):
+        for name, y in renders(x, sr, a.model, a.adapt, X, a.more):
             sf.write(d / f"rerender_midi_{name}.wav", level_to(x, y, sr), sr)
-            if y.ndim == 2:  # ステレオは、左右をつないで、別に測る（モノラルにした音は fr1 と同じ）
+            if y.ndim == 2:  # ステレオは、左右をつないで、別に測る（モノラルにした音は、元になった fr1・fr1t と同じ）
                 both = lambda v: measure(joined(X, sr), joined(v, sr), sr)["ear"]  # noqa: E731
-                stereo[d.name] = {"元をモノラルに": both(np.stack([x, x], axis=1)), **{n: both(np.stack([v, v], axis=1)) for n, v in mono.items()}, name: both(y)}
+                row = stereo.setdefault(d.name, {"元をモノラルに": both(np.stack([x, x], axis=1))})
+                row.update({n: both(np.stack([v, v], axis=1)) for n, v in mono.items() if n not in row})
+                row[name] = both(y)
                 continue
             mono[name] = y
             table[d.name][name] = measure(x, y, sr)
@@ -154,7 +157,7 @@ def main() -> int:
         lines.append(f"| {n} | " + " | ".join(f"{np.mean([r[n][k] for r in table.values()]):.3f}" for k, _ in COLUMNS) + " |")
     if stereo:
         keys = list(next(iter(stereo.values())))
-        lines += ["", f"左右を別々に聞いたときの「耳」（ステレオの元があった {len(stereo)} 曲。fr1s のほかは、真ん中から鳴らした値）:", "",
+        lines += ["", f"左右を別々に聞いたときの「耳」（ステレオの元があった {len(stereo)} 曲。名前の終わりが s でないものは、真ん中から鳴らした値）:", "",
                   "| 曲 | " + " | ".join(keys) + " |", "|---" * (1 + len(keys)) + "|"]
         lines += [f"| {s} | " + " | ".join(f"{r[k]:.3f}" for k in keys) + " |" for s, r in stereo.items()]
         lines.append("| 平均 | " + " | ".join(f"{np.mean([r[k] for r in stereo.values()]):.3f}" for k in keys) + " |")

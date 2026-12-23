@@ -16,6 +16,8 @@
 
     python frontier/exp20_stereo.py --limit 25
     python frontier/exp20_stereo.py --limit 16 --src sisec/IRM1 --quick --out exp20_irm   # 理想のマスクで分離したドラム（にじみがある）
+    python frontier/exp20_stereo.py --limit 25 --table --out exp20_table                 # 強さの段ごとの表（実験 22）と重ねる
+    python frontier/exp20_stereo.py --limit 25 --table --size 48 --out exp20_table48     # 表を持たせる形だけ、キットの音を種類ごとに 48 に
 """
 import argparse
 import json
@@ -29,9 +31,10 @@ from frontier.common import WORK, pmap  # noqa: E402
 from frontier.compare_renders import measure  # noqa: E402
 from frontier.earrender import base_class  # noqa: E402
 from frontier.exp1_bakeoff import ROOT, read  # noqa: E402
-from frontier.final import fit  # noqa: E402
+from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
 from frontier.notes import GM_NOTES, render_notes  # noqa: E402
+from frontier.spread import fit_spread, improve_sounds, items_of  # noqa: E402
 from frontier.stereo import fit_gains, joined, note_sounds, pan_and_gain, split, stereo_kits  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -41,7 +44,7 @@ from drumeval.labels import COARSE_CLASSES  # noqa: E402
 
 
 def one(job):
-    path, quick = job
+    path, quick, table, size = job
     t0 = time.time()
     X, sr = read(Path(path))
     X = X[:, :2]
@@ -56,6 +59,24 @@ def one(job):
         rows[name] = measure(x2, joined(np.stack([left, right], axis=1), sr), sr)
 
     put("元をモノラルに", m, m)
+    if table:
+        hs, kit, _ = fit(m, sr, b, steps=())
+        k0 = ordered(build(parts, stats, raw, sr, kit_size=size).kit if size else b.kit)
+        R = fit_spread(m, sr, k0, items_of(b.hits, k0))
+        for form in ("今の強さ", "強さの直し", "強さと表", *(() if size else ("強さと表と音",))):
+            if form == "強さと表と音":
+                improve_sounds(R, b.segments, polish=False)  # 別の打の音との入れ替えまで（磨きは、左右に掛ける形を作っていない）
+            if form in ("今の強さ", "強さの直し"):
+                h, k = (b.hits, b.kit) if form == "今の強さ" else (hs, kit)
+                mono, pair = k, stereo_kits(k, sides, b.hits, sr)
+            else:
+                h, mono, pair = R.result()[0], R.expanded(), [R.expanded(k) for k in stereo_kits(R.kit, sides, b.hits, sr)]
+            y = render_notes(h, mono, dur)
+            put(f"{form}・真ん中", y, y)
+            z = [render_notes(h, k, dur) for k in pair]
+            put(f"{form}・ステレオの音", *z)
+            pans[form] = float(np.max(np.abs(0.5 * (z[0] + z[1]) - y)))  # 左右の平均が、モノラルの形と同じか
+        return Path(path).stem, rows, pans, 0.0, time.time() - t0
     forms = {"今の強さ": (b.hits, b.kit)}
     st: dict = {}
     fit(m, sr, b, steps=(), stages=st)
@@ -84,11 +105,13 @@ if __name__ == "__main__":
     ap.add_argument("--limit", type=int, default=25)
     ap.add_argument("--src", default="ref", help="Bake-off のデータの中のフォルダ")
     ap.add_argument("--quick", action="store_true", help="ノートを増やす形は測らない")
+    ap.add_argument("--table", action="store_true", help="強さの段ごとの表と重ねる（定位は測らない）")
+    ap.add_argument("--size", type=int, default=0, help="表を持たせる形の、種類ごとの音の数（いまは 24）")
     ap.add_argument("--out", default="exp20_stereo")
     a = ap.parse_args()
     F = sorted(str(p) for p in (ROOT / a.src).glob("*.wav"))
     F = F[:: max(len(F) // a.limit, 1)][: a.limit]
-    res = pmap(one, [(f, a.quick) for f in F])
+    res = pmap(one, [(f, a.quick, a.table, a.size) for f in F])
     (WORK / "results" / f"{a.out}.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
     print(f"{len(res)} 曲。左右の差の大きさ（中央に対して）: 中央値 {np.median([r[3] for r in res]):.1f} dB。1 曲 {np.mean([r[4] for r in res]):.0f} 秒\n")
     v = lambda k, q: np.array([r[1][k][q] for r in res])  # noqa: E731
@@ -97,6 +120,9 @@ if __name__ == "__main__":
     for k in res[0][1]:
         print(f"| {k} | " + " | ".join(f"{v(k, q).mean():.3f}" for q in ("ear", "loudness", "missing", "extra", "stft"))
               + f" | {(v(k, 'ear') < v(now, 'ear')).sum()}／{(v(k, 'stft') < v(now, 'stft')).sum()} |")
+    if a.table:
+        print("\n左右の音の平均と、モノラルの形との差の最大:", max(max(r[2].values()) for r in res))
+        raise SystemExit
     print("\n種類ごとの定位（強さの直しの後。−1 ＝ 左、1 ＝ 右）と音量:")
     for c in COARSE_CLASSES:
         p = np.array([r[2]["強さの直し"][c] for r in res if c in r[2]["強さの直し"]])

@@ -74,14 +74,27 @@ def pan_and_gain(left: float, right: float) -> tuple[float, float]:
 
 
 def stereo_kits(kit: Kit, sides: list[dict[str, np.ndarray]], hits: list[Hit], sr: int) -> list[Kit]:
-    """キットの同じ席の音を、左の音と右の音から切り出したキット（音を選ぶための大きさは、モノラルのまま）。"""
-    out = []
-    for side in sides:
-        cut = {(s.cls, round(s.time, 6)): s.audio for s in cut_segments_from_parts({c: (side[c], sr) for c in {base_class(n) for n in kit.parts}}, hits)}
-        parts = {n: [Layer(l.vel_lo, l.vel_hi, [cut[base_class(n), round(t, 6)] for t in l.source_times], l.source_times, l.peaks_db, l.features, l.confidences)
-                     for l in layers] for n, layers in kit.parts.items()}
-        out.append(Kit(kit.sr, parts, kit.feat_norm, kit.level_range))
-    return out
+    """キットの同じ席の音を、左の音と右の音から切り出したキット（音を選ぶための大きさは、モノラルのまま）。
+
+    音の入れ替え（`exp8_select.choose`）は、入れた音を席の大きさに合わせてあるので、同じ倍率を左右にも掛ける（左右の平均 ＝ モノラルの音）。
+    """
+    classes = {base_class(n) for n in kit.parts}
+    cuts = [{(s.cls, round(s.time, 6)): s.audio for s in cut_segments_from_parts({c: (side[c], sr) for c in classes}, hits)} for side in sides]
+    out = [{} for _ in sides]
+    for n, layers in kit.parts.items():
+        for o in out:
+            o[n] = []
+        for l in layers:
+            audio = [[cut[base_class(n), round(t, 6)] for t in l.source_times] for cut in cuts]
+            for i, mono in enumerate(l.samples):
+                both = 0.5 * (audio[0][i] + audio[1][i])
+                g = float(np.dot(both, mono) / (np.dot(both, both) + 1e-20)) if both.size == mono.size else 1.0
+                if abs(g - 1.0) > 1e-9 and g > 0:
+                    for a in audio:
+                        a[i] = a[i] * g
+            for o, a in zip(out, audio):
+                o[n].append(Layer(l.vel_lo, l.vel_hi, a, l.source_times, l.peaks_db, l.features, l.confidences))
+    return [Kit(kit.sr, o, kit.feat_norm, kit.level_range) for o in out]
 
 
 def coarse_hits(raw: list[Hit], dur: float) -> list[Hit]:

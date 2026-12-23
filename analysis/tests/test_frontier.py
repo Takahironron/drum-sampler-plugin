@@ -21,11 +21,12 @@ from frontier.exp3_graft import graft  # noqa: E402
 from frontier.exp6_refit import refit_levels  # noqa: E402
 from frontier.exp8_select import choose  # noqa: E402
 from frontier.exp9_notes import fit_notes, rand_index  # noqa: E402
+from frontier.final import ordered  # noqa: E402
 from frontier.kits import Built, build, masks_to_parts  # noqa: E402
 from frontier.notes import build_kit_by_notes, render_notes, split_segments  # noqa: E402
 from frontier.percept import compare  # noqa: E402
 from frontier.polish import polish  # noqa: E402
-from frontier.spread import fit_spread  # noqa: E402
+from frontier.spread import fit_spread, items_of  # noqa: E402
 from frontier.stereo import fit_gains, note_sounds, pan_and_gain, separate_stereo, split, stereo_kits  # noqa: E402
 
 SR = 22050
@@ -345,6 +346,11 @@ def test_stereo_kit_keeps_the_mono_sound_and_brings_back_the_sides(song):
     center = render_midi(b.hits, b.kit, duration=5.2)
     assert np.max(np.abs(0.5 * (L + R) - center)) < 1e-9
     assert np.mean((X[:, 1] - R) ** 2) < 0.5 * np.mean((X[:, 1] - center) ** 2)
+    # 音を入れ替えて大きさを合わせた席（`choose`）も、強さの段ごとの表と重ねた形も、左右の平均は、モノラルの形と同じ
+    b.kit.parts["snare"][0].samples[0] = 1.3 * b.kit.parts["snare"][0].samples[0]
+    T = fit_spread(m, SR, ordered(b.kit), items_of(b.hits, b.kit))
+    hs, pair = T.result()[0], [render_midi(T.result()[0], T.expanded(k), duration=5.2) for k in stereo_kits(T.kit, sides, b.hits, SR)]
+    assert np.max(np.abs(0.5 * (pair[0] + pair[1]) - render_midi(hs, T.expanded(), duration=5.2))) < 1e-9
     g = fit_gains(X, parts, SR)
     assert abs(pan_and_gain(*g["snare"])[0] - 0.6) < 0.1 and abs(pan_and_gain(*g["kick"])[0]) < 0.1 and compare(m, center, SR)["loudness"] < 0.1
 

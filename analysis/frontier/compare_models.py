@@ -8,6 +8,7 @@
 入力のステムとの差を並べる。1 つ目のモデルとの差は、曲ごとの組で比べ、良くなった曲の数と、符号検定の p（両側）、平均の差の 95% の幅（曲を引き直す）を出す。
 
 - `名前=モデル@peak:-15` のように書くと、入力の音量をそろえる（`run_eval.py --input-level` と同じ書き方）。`@none` で、json にあってもそろえない。
+- `名前=モデル@hihat=0.7,cymbal=0.6` のように書くと、種類ごとのしきい値を替える（`@peak:-15,hihat=0.7` のように、音量と一緒にも書ける）。
 - `--refit` で、打の強さを鳴らした音で直した後（`final.fit` の最初の段）でも比べる。鳴らし方の誤差が減る分、採譜の違いが見えやすい。
 - 打の抜けと余分は、向きが逆に動くことが多い。合計（耳）だけで決めず、抜けが増えたモデルは、聞くまで決めない。
 """
@@ -42,8 +43,8 @@ def one(arg):
     X, sr = read(Path(path))
     x = X.mean(axis=1)
     dur, out = x.size / sr, {}
-    for name, model, level in models:
-        raw = transcribe_onnx(x, sr, model, **({"input_level": level} if level else {}))
+    for name, model, level, thr in models:
+        raw = transcribe_onnx(x, sr, model, threshold=thr, input_level=level)
         a = analyze(x, sr, hits=raw)
         b = build(a.parts, a.sep_stats, raw, sr)
         r = {"いまの鳴らし方": measure(x, render_midi(b.hits, b.kit, duration=dur), sr)}
@@ -63,7 +64,7 @@ def spread(d: np.ndarray, n: int = 4000) -> tuple[float, float]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("models", nargs="+", help="名前=モデル.onnx[@入力の音量]")
+    ap.add_argument("models", nargs="+", help="名前=モデル.onnx[@入力の音量,種類=しきい値]")
     ap.add_argument("--refit", action="store_true")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--workers", type=int, default=4)
@@ -72,10 +73,13 @@ def main() -> int:
     models = []
     for m in a.models:
         name, _, rest = m.partition("=")
-        path, _, level = rest.partition("@")
+        path, _, how = rest.partition("@")
+        words = [w for w in how.split(",") if w]
+        thr = {k: float(v) for k, _, v in (w.partition("=") for w in words if "=" in w)}
+        level = next((w for w in words if "=" not in w), None)
         if not Path(path).exists():
             ap.error(f"モデルが無い: {path or m}")
-        models.append((name, path, level or None))
+        models.append((name, path, level, thr or None))
     songs = [(t, str(p)) for (t, m), p in sorted(files().items()) if m == "htdemucs_ft"][: a.limit]
     if not songs:
         ap.error("曲が無い（先に python analysis/frontier/fetch_bakeoff.py --only-songs）")
@@ -84,11 +88,11 @@ def main() -> int:
     first = models[0][0]
     print(f"{len(res)} 曲、{time.time() - t0:.0f} 秒")
     for state in res[0][1][first]["差"]:
-        v = {n: {k: np.array([r[1][n]["差"][state][k] for r in res]) for k, _ in NAMES} for n, _, _ in models}
+        v = {n: {k: np.array([r[1][n]["差"][state][k] for r in res]) for k, _ in NAMES} for n, *_ in models}
         print(f"\n### {state}\n\n| | " + " | ".join(label for _, label in NAMES) + " |\n" + "|---" * (len(NAMES) + 1) + "|")
-        for n, _, _ in models:
+        for n, *_ in models:
             print(f"| {n} | " + " | ".join(f"{v[n][k].mean():.4f}" for k, _ in NAMES) + " |")
-        for n, _, _ in models[1:]:
+        for n, *_ in models[1:]:
             cells = []
             for k, _ in NAMES:
                 d = v[n][k] - v[first][k]
@@ -97,7 +101,7 @@ def main() -> int:
                 cells.append(f"{w}/{m} 曲で良い（p {binomtest(w, m).pvalue if m else 1.0:.2f}）、差 {d.mean():+.4f}（{lo:+.4f}〜{hi:+.4f}）")
             print(f"| {n} と {first} | " + " | ".join(cells) + " |")
     print("\n| 打の数 | " + " | ".join(COARSE_CLASSES) + " |\n" + "|---" * (len(COARSE_CLASSES) + 1) + "|")
-    for n, _, _ in models:
+    for n, *_ in models:
         print(f"| {n} | " + " | ".join(str(sum(r[1][n]["数"][c] for r in res)) for c in COARSE_CLASSES) + " |")
     if a.out or (WORK / "results").exists():
         out = a.out or WORK / "results" / "compare_models.json"

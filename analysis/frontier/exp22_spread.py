@@ -13,7 +13,7 @@
     python frontier/exp22_spread.py --sets real --limit 16
     python frontier/exp22_spread.py --sets stemgmd,egmdci --quick
     python frontier/exp22_spread.py --halves --limit 16          # 片方の半分で作った表で、もう片方を鳴らす
-    python frontier/exp22_spread.py --size 48 --limit 16         # 種類ごとの音の数を変える（強さだけと、表だけ）
+    python frontier/exp22_spread.py --size 48 --limit 16         # 種類ごとの音の数を変える（強さだけと、表だけ。--halves とも重ねられる）
     python frontier/exp22_spread.py --count --limit 16           # いまのキットに、どの強さでも鳴らない音がいくつあるか
 """
 import argparse
@@ -96,12 +96,12 @@ def halves(arg):
     """曲を半分に切り、片方で作ったキットと表で、もう片方を鳴らす（両方の向きの平均）。強さは、どの行も、鳴らす区間の音に合わせて選び直す。"""
     from frontier.exp14_halves import half
 
-    _, path, *_ = arg
+    _, path, _, size = arg
     X, sr = read(Path(path))
     x = X.mean(axis=1)
     hits, dur = transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]), x.size / sr
     cut = min((h.time - 0.03 for h in hits), key=lambda t: abs(t - dur / 2), default=dur / 2)
-    H = [half(x, sr, hits, 0.0, cut), half(x, sr, hits, cut, dur)]
+    H = [half(x, sr, hits, *span, size=size or 24) for span in ((0.0, cut), (cut, dur))]
     fits = [fit_spread(y, sr, ordered(b.kit), items_of(b.hits, b.kit)) for y, b in H]
     out = []
     for i in (0, 1):
@@ -136,14 +136,14 @@ def halves(arg):
 
 def count(arg):
     """いまの約束で、キットの音のうち、どれかの強さで鳴る音と、曲の中で実際に鳴った音の数。"""
-    corpus, path, *_ = arg
+    corpus, path, _, size = arg
     if corpus == "real":
         X, sr = read(Path(path))
         x, name = X.mean(axis=1), Path(path).parent.name
     else:
         s = load_song(corpus, Path(path))
         x, sr, name = s.x, s.sr, s.id
-    a, out = analyze(x, sr, hits=transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"])), {}
+    a, out = analyze(x, sr, hits=transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]), kit_size=size or 24), {}
     for c in a.kit.parts:
         pk = np.sort([p for _, p, _ in a.kit.all_samples(c)])
         near = lambda v, pk=pk, c=c: int(np.argsort(np.abs(pk - level_for_velocity(v, a.kit.level_range[c])), kind="stable")[0])  # noqa: E731

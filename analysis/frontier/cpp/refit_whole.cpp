@@ -1,4 +1,5 @@
 // 「強さの直し」の全部（元の音とキットと打 → 直した MIDI の強さと、強さの範囲）を C++ だけで。使い方は ../exp17_cpp.py の --whole。
+// 3 つ目の引数に table を付けると、強さの段ごとの「鳴らす音の表」も作る（強さの範囲は動かさない）。
 #include "ear.hpp"
 
 #include <ctime>
@@ -9,7 +10,8 @@
 using namespace refit;
 
 int main(int argc, char** argv) try {
-    if (argc < 3) { std::cerr << "refit_whole 入力 出力\n"; return 2; }
+    if (argc < 3) { std::cerr << "refit_whole 入力 出力 [table]\n"; return 2; }
+    const bool withTable = argc > 3 && std::string(argv[3]) == "table";
     Reader r(argv[1]);
     const int sr = r.one<int32_t>();
     const double lead = r.one<double>();
@@ -35,13 +37,17 @@ int main(int argc, char** argv) try {
     }
     R.rebuild();
     R.onset = 1; const double first = R.distance(0, R.T, R.E.data(), 0, R.T);
-    R.onset = 0; R.refit(1e-4);  // まず大きさだけ
-    R.onset = 1; R.refit(1e-4);  // 次に立ち上がりも
+    if (withTable) R.refitWithTable(1e-4);
+    else {
+        R.onset = 0; R.refit(1e-4);  // まず大きさだけ
+        R.onset = 1; R.refit(1e-4);  // 次に立ち上がりも
+    }
     const double last = R.distance(0, R.T, R.E.data(), 0, R.T);
     const auto t2 = std::clock();
     std::ofstream o(argv[2], std::ios::binary);
     for (const auto& it : R.items) { const int32_t v = Renderer::velocity(it.level, R.cls[(size_t) it.cls]); o.write(reinterpret_cast<const char*>(&v), sizeof v); }
     for (const auto& c : R.cls) { o.write(reinterpret_cast<const char*>(&c.lo), sizeof c.lo); o.write(reinterpret_cast<const char*>(&c.hi), sizeof c.hi); }
+    for (const auto& c : R.cls) for (int j : c.table) { const int32_t v = j; o.write(reinterpret_cast<const char*>(&v), sizeof v); }
     const auto sec = [](std::clock_t d) { return (double) d / CLOCKS_PER_SEC; };
     std::printf("%zu %ld %.3f %.3f %.6f %.6f\n", R.items.size(), R.evals, sec(t1 - t0), sec(t2 - t1), first, last);  // 打の数、試した回数、型を作る時間、直す時間（CPU の秒）、はじめと終わりの「耳」
     return 0;

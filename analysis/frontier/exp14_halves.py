@@ -52,12 +52,12 @@ def play(x, sr, b, kit: Kit, refit: bool) -> tuple[list[Hit], Kit]:
     return R.result()
 
 
-def half(x, sr, hits, lo: float, hi: float):
-    """[lo, hi) 秒だけを、1 つの曲として解析する。"""
+def half(x, sr, hits, lo: float, hi: float, size: int = 24):
+    """[lo, hi) 秒だけを、1 つの曲として解析する。`size` は、種類ごとの音の数。"""
     y = x[int(lo * sr) : int(hi * sr)]
     hs = [Hit(h.time - lo, h.cls, None) for h in hits if lo + 0.02 <= h.time < hi - 0.02]
     a = analyze(y, sr, hits=hs)
-    return y, build(a.parts, a.sep_stats, hs, sr)
+    return y, build(a.parts, a.sep_stats, hs, sr, kit_size=size)
 
 
 def one(arg):
