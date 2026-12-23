@@ -6,13 +6,14 @@
 各曲のフォルダの `original_cut.wav`（`run_eval.py --render` が書いた、60 秒ほどの元の音）を解析し、MIDI だけで鳴らした音を、同じフォルダに書く:
 
 - `rerender_midi_fr0.wav`  いまの製品と同じ（比べる相手）
-- `rerender_midi_fr1.wav`  キットの形と MIDI の約束（種類ごと 24 音、時刻・種類・強さ）は、いまのまま。打の強さ、キットに入れる音、途切れた余韻、
-  音の混ざりを、「鳴らした音」と「元の音」の聞こえの差が減るように直したもの
-- `rerender_midi_fr2.wav`  fr1 ＋ 同じ種類の打を、音色で別のノートに自動で分けたもの（General MIDI の表にある数まで: キック 2、スネア 3、ハイハット 3、
-  タム 6、シンバル 7）。どの音を鳴らすかを、MIDI のノートでも選べる。キットの音の数は、ほぼ同じ
-- `rerender_midi_fr3.wav`  fr2 ＋ 採譜を、その曲の音に合わせ直したもの（`--adapt` を付けたとき。PyTorch と、`.onnx` の隣の `.best.pt` が要る）
+- `rerender_midi_fr1.wav`  **強さだけ**を直したもの。キットの音も形も、いまのまま。打ごとの MIDI の強さを、「鳴らした音」と「元の音」の聞こえの差が
+  減るように、選び直す（強さで、鳴る音も替わる）
+- `rerender_midi_fr2.wav`  fr1 ＋ **キットに入れる音**も直したもの（音の選び直し、途切れた余韻、音の混ざり）。形は、いまのまま（種類ごと 24 音）
+- `rerender_midi_fr3.wav`  fr2 ＋ **ノートを増やした**もの。同じ種類の打を、音色で別のノートに自動で分ける（General MIDI の表にある数まで: キック 2、
+  スネア 3、ハイハット 3、タム 6、シンバル 7）。どの音を鳴らすかを、MIDI のノートでも選べる。キットの音の数は、ほぼ同じ
+- `rerender_midi_fr4.wav`  fr3 ＋ 採譜を、その曲の音に合わせ直したもの（`--adapt` を付けたとき。PyTorch と、`.onnx` の隣の `.best.pt` が要る）
 
-1 曲 1〜2 分。上書きするのは、この 4 つの名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
+1 曲 1〜2 分。上書きするのは、この 5 つの名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
 """
 
 from __future__ import annotations
@@ -53,16 +54,18 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool):
     raw = transcribe_onnx(x, sr, model)
     a, b = steps(raw)
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
-    hs, kit, _ = fit(x, sr, b, steps=("音", "継ぐ", "磨く"))
-    yield "fr1", render_notes(hs, kit, dur)
-    hs, kit, _ = fit(x, sr, b, notes=GM_NOTES)
+    stages: dict = {}
+    hs, kit, _ = fit(x, sr, b, steps=("音", "継ぐ", "磨く"), stages=stages)
+    yield "fr1", render_notes(*stages["強さ"][:2], dur)
     yield "fr2", render_notes(hs, kit, dur)
+    hs, kit, _ = fit(x, sr, b, notes=GM_NOTES)
+    yield "fr3", render_notes(hs, kit, dur)
     if adapt:
         from frontier.exp7_all import adapted
 
         _, b = steps(adapted(x, sr, a))
         hs, kit, _ = fit(x, sr, b, notes=GM_NOTES)
-        yield "fr3", render_notes(hs, kit, dur)
+        yield "fr4", render_notes(hs, kit, dur)
 
 
 def level_to(x: np.ndarray, y: np.ndarray, sr: int) -> np.ndarray:
