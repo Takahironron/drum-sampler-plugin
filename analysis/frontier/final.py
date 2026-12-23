@@ -79,6 +79,10 @@ def fit(x: np.ndarray, sr: int, b, steps=STEPS, onset: float = 1.0, total: int =
     `notes`（種類 → 数）を渡すと、奏法の数を音のまとまりで決めずに、必ずその数に分ける。
     """
     t0 = time.time()
+    if not any(h.cls in b.kit.level_range for h in b.hits):  # 鳴らす打が無い（無音、打が 1 つも採れなかった）
+        if stages is not None:
+            stages.update({k: ([], b.kit, 0.0) for k in ("強さ", *steps)})
+        return [], b.kit, {}
     if "奏法" in steps:
         names, info = split_segments(b.segments, sr, notes, seed=seed, force=notes is not None)
         kit = ordered(build_kit_by_notes(b.segments, names, sr, total, 4 if notes is None else 2))

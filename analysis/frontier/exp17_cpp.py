@@ -15,6 +15,7 @@ import os
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -82,40 +83,37 @@ def prepare(x, sr, a):
 
 
 def run(tool: Path, R, items) -> tuple[np.ndarray, list[float]]:
-    src, out = WORK / "refit_in.bin", WORK / "refit_out.bin"
-    dump(R, items, src)
-    r = subprocess.run([str(tool), str(src), str(out)], check=True, capture_output=True, text=True).stdout.split()
-    lv = np.fromfile(out, dtype="<f8")
-    src.unlink()
-    out.unlink()
-    return lv, [float(v) for v in r]
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:  # 同時に走らせても、ファイルを取り合わないように
+        src, out = Path(tmp) / "in.bin", Path(tmp) / "out.bin"
+        dump(R, items, src)
+        r = subprocess.run([str(tool), str(src), str(out)], check=True, capture_output=True, text=True).stdout.split()
+        return np.fromfile(out, dtype="<f8"), [float(v) for v in r]
 
 
 def whole(tool: Path, x, sr, a) -> tuple[np.ndarray, dict, list[float]]:
     """元の音・いまの解析のキット・打だけを渡して、全部を C++ で。返り値: (打ごとの強さ, 種類ごとの強さの範囲, 時間など)。打は時刻の順。"""
     names, hits = list(a.kit.parts), sorted((h for h in a.hits if h.cls in a.kit.parts), key=lambda h: h.time)
-    src, out = WORK / "whole_in.bin", WORK / "whole_out.bin"
-    with src.open("wb") as f:
-        w = lambda fmt, *v: f.write(struct.pack("<" + fmt, *v))  # noqa: E731
-        w("id", sr, SAMPLE_LEAD_SEC)
-        w("q", x.size)
-        f.write(np.asarray(x, "<f8").tobytes())
-        w("i", len(names))
-        for c in names:
-            pool = sorted(((s, p) for s, p, _ in a.kit.all_samples(c)), key=lambda t: t[1])
-            w("i2di", int(c in CHOKE_CLASSES), *a.kit.level_range[c], len(pool))
-            for s, p in pool:
-                w("dq", p, len(s))
-                f.write(np.asarray(s, "<f8").tobytes())
-        w("i", len(hits))
-        for h in hits:
-            w("idi", names.index(h.cls), h.time, h.velocity)
-    r = subprocess.run([str(tool), str(src), str(out)], check=True, capture_output=True, text=True).stdout.split()
-    raw = out.read_bytes()
+    with tempfile.TemporaryDirectory(dir=WORK) as tmp:
+        src, out = Path(tmp) / "in.bin", Path(tmp) / "out.bin"
+        with src.open("wb") as f:
+            w = lambda fmt, *v: f.write(struct.pack("<" + fmt, *v))  # noqa: E731
+            w("id", sr, SAMPLE_LEAD_SEC)
+            w("q", x.size)
+            f.write(np.asarray(x, "<f8").tobytes())
+            w("i", len(names))
+            for c in names:
+                pool = sorted(((s, p) for s, p, _ in a.kit.all_samples(c)), key=lambda t: t[1])
+                w("i2di", int(c in CHOKE_CLASSES), *a.kit.level_range[c], len(pool))
+                for s, p in pool:
+                    w("dq", p, len(s))
+                    f.write(np.asarray(s, "<f8").tobytes())
+            w("i", len(hits))
+            for h in hits:
+                w("idi", names.index(h.cls), h.time, h.velocity)
+        r = subprocess.run([str(tool), str(src), str(out)], check=True, capture_output=True, text=True).stdout.split()
+        raw = out.read_bytes()
     v = np.frombuffer(raw, "<i4", len(hits))
     g = np.frombuffer(raw, "<f8", 2 * len(names), 4 * len(hits)).reshape(-1, 2)
-    src.unlink()
-    out.unlink()
     return v, {c: tuple(q) for c, q in zip(names, g.tolist())}, [float(q) for q in r]
 
 

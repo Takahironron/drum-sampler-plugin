@@ -66,7 +66,7 @@ def build(sep: dict[str, np.ndarray], stats: dict | None, hits: list[Hit], sr: i
         hs, corr = [h for h, d in zip(hs, drop) if not d], [c for c, d in zip(corr, drop) if not d]
         levels = own(hs)
     segs = aligned_segments(cut_segments_from_parts(pa, hs), hs, corr)
-    if stats is not None:
+    if stats is not None and hs:
         attach_confidence(segs, hs, hit_confidence(stats, hs, sr))
     kit = build_kit_by_level(segs, sr, n_per_class=kit_size)
     for c in kit.parts:
