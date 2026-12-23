@@ -11,9 +11,11 @@
 - `rerender_midi_fr2.wav`  fr1 ＋ **キットに入れる音**も直したもの（音の選び直し、途切れた余韻、音の混ざり）。形は、いまのまま（種類ごと 24 音）
 - `rerender_midi_fr3.wav`  fr2 ＋ **ノートを増やした**もの。同じ種類の打を、音色で別のノートに自動で分ける（General MIDI の表にある数まで: キック 2、
   スネア 3、ハイハット 3、タム 6、シンバル 7）。どの音を鳴らすかを、MIDI のノートでも選べる。キットの音の数は、ほぼ同じ
+- `rerender_midi_fr1s.wav`  fr1 と同じ MIDI で、**キットの音をステレオで切り出した**もの（曲のフォルダのドラムの WAV がステレオのときだけ）。いまの製品は、
+  キットの音がモノラルで、真ん中から鳴る。比べる元は、同じ区間をステレオのまま切った `original_cut_stereo.wav`（これも書く）
 - `rerender_midi_fr4.wav`  fr3 ＋ 採譜を、その曲の音に合わせ直したもの（`--adapt` を付けたとき。PyTorch と、`.onnx` の隣の `.best.pt` が要る）
 
-1 曲 1〜2 分。上書きするのは、この 5 つの名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
+1 曲 1〜2 分。上書きするのは、ここに挙げた名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
 """
 
 from __future__ import annotations
@@ -34,17 +36,36 @@ from drumeval.analyzer import analyze  # noqa: E402
 from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 from drumeval.labels import Hit  # noqa: E402
+from drumeval.stems import find_stem  # noqa: E402
 from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.final import fit  # noqa: E402
 from frontier.kits import build  # noqa: E402
 from frontier.notes import GM_NOTES, render_notes  # noqa: E402
+from frontier.stereo import joined, split, stereo_kits  # noqa: E402
 
 COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
 
-def renders(x: np.ndarray, sr: int, model: Path, adapt: bool):
-    """(名前, 鳴らした音) を順に返す。"""
+def stereo_cut(song: Path, x: np.ndarray, sr: int) -> np.ndarray | None:
+    """`original_cut.wav` と同じ区間を、曲のフォルダのドラムの WAV から、ステレオのまま切り出す。モノラルのとき、見つからないときは None。"""
+    import soundfile as sf
+
+    path = find_stem(song)
+    if path is None or sf.info(str(path)).channels < 2 or sf.info(str(path)).samplerate != sr:
+        return None
+    X = sf.read(str(path), dtype="float64", always_2d=True)[0][:, :2]
+    m = X.mean(axis=1)
+    n = m.size + x.size
+    at = int(np.argmax(np.fft.irfft(np.fft.rfft(m, n) * np.conj(np.fft.rfft(x, n)), n)[: m.size]))  # いちばんよく重なる位置
+    X = X[at : at + x.size]
+    if len(X) < x.size or np.sqrt(np.mean((X.mean(axis=1) - x) ** 2)) > 0.02 * np.sqrt(np.mean(x**2)):
+        return None
+    return X if np.max(np.abs(X[:, 0] - X[:, 1])) > 1e-3 * np.max(np.abs(X)) else None
+
+
+def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | None = None):
+    """(名前, 鳴らした音) を順に返す。`X` は、同じ区間のステレオの元（無ければ None）。"""
     dur = x.size / sr
 
     def steps(raw: list[Hit]):
@@ -57,6 +78,10 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool):
     stages: dict = {}
     hs, kit, _ = fit(x, sr, b, steps=("音", "継ぐ", "磨く"), stages=stages)
     yield "fr1", render_notes(*stages["強さ"][:2], dur)
+    if X is not None:
+        hs1, kit1 = stages["強さ"][:2]
+        _, _, sides = split(X, sr, raw)
+        yield "fr1s", np.stack([render_notes(hs1, k, dur) for k in stereo_kits(kit1, sides, b.hits, sr)], axis=1)
     yield "fr2", render_notes(hs, kit, dur)
     hs, kit, _ = fit(x, sr, b, notes=GM_NOTES)
     yield "fr3", render_notes(hs, kit, dur)
@@ -69,8 +94,8 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool):
 
 
 def level_to(x: np.ndarray, y: np.ndarray, sr: int) -> np.ndarray:
-    """`y` の音量を `x` にそろえる（物差しと同じ決め方）。最大値が 1 を超えるなら、その分だけ下げる。"""
-    return (y * min(gain_to(x, y, sr), 0.99 / (np.max(np.abs(y)) + 1e-9))).astype(np.float32)
+    """`y`（モノラルかステレオ）の音量を `x` にそろえる（物差しと同じ決め方）。最大値が 1 を超えるなら、その分だけ下げる。"""
+    return (y * min(gain_to(x, y.reshape(len(y), -1).mean(axis=1), sr), 0.99 / (np.max(np.abs(y)) + 1e-9))).astype(np.float32)
 
 
 def main() -> int:
@@ -91,12 +116,22 @@ def main() -> int:
     if not dirs:
         ap.error(f"{a.stems} の下に、original_cut.wav のある曲のフォルダが無い（先に run_eval.py --render）")
     table: dict[str, dict[str, dict[str, float]]] = {}
+    stereo: dict[str, dict[str, float]] = {}
     for d in dirs:
         t0 = time.time()
         x, sr = read(d / "original_cut.wav")
         table[d.name] = {}
-        for name, y in renders(x, sr, a.model, a.adapt):
+        X = stereo_cut(d, x, sr)
+        if X is not None:
+            sf.write(d / "original_cut_stereo.wav", X.astype(np.float32), sr)
+        mono = {}
+        for name, y in renders(x, sr, a.model, a.adapt, X):
             sf.write(d / f"rerender_midi_{name}.wav", level_to(x, y, sr), sr)
+            if y.ndim == 2:  # ステレオは、左右をつないで、別に測る（モノラルにした音は fr1 と同じ）
+                both = lambda v: measure(joined(X, sr), joined(v, sr), sr)["ear"]  # noqa: E731
+                stereo[d.name] = {"元をモノラルに": both(np.stack([x, x], axis=1)), **{n: both(np.stack([v, v], axis=1)) for n, v in mono.items()}, name: both(y)}
+                continue
+            mono[name] = y
             table[d.name][name] = measure(x, y, sr)
         print(f"{d.name}: " + "  ".join(f"{n} {r['ear']:.3f}" for n, r in table[d.name].items()) + f"（耳 ＝ 聞こえ＋抜け＋余分。{time.time() - t0:.0f} 秒）", flush=True)
     names = list(next(iter(table.values())))
@@ -106,6 +141,12 @@ def main() -> int:
     lines += ["", "| 平均 | " + " | ".join(label for _, label in COLUMNS) + " |", "|---" * (1 + len(COLUMNS)) + "|"]
     for n in names:
         lines.append(f"| {n} | " + " | ".join(f"{np.mean([r[n][k] for r in table.values()]):.3f}" for k, _ in COLUMNS) + " |")
+    if stereo:
+        keys = list(next(iter(stereo.values())))
+        lines += ["", f"左右を別々に聞いたときの「耳」（ステレオの元があった {len(stereo)} 曲。fr1s のほかは、真ん中から鳴らした値）:", "",
+                  "| 曲 | " + " | ".join(keys) + " |", "|---" * (1 + len(keys)) + "|"]
+        lines += [f"| {s} | " + " | ".join(f"{r[k]:.3f}" for k in keys) + " |" for s, r in stereo.items()]
+        lines.append("| 平均 | " + " | ".join(f"{np.mean([r[k] for r in stereo.values()]):.3f}" for k in keys) + " |")
     md = "\n".join(lines) + "\n"
     print("\n" + md)
     if a.out:

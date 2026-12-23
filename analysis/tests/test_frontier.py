@@ -25,6 +25,7 @@ from frontier.kits import Built, build, masks_to_parts  # noqa: E402
 from frontier.notes import build_kit_by_notes, render_notes, split_segments  # noqa: E402
 from frontier.percept import compare  # noqa: E402
 from frontier.polish import polish  # noqa: E402
+from frontier.stereo import fit_gains, note_sounds, pan_and_gain, split, stereo_kits  # noqa: E402
 
 SR = 22050
 
@@ -296,6 +297,29 @@ def test_note_left_without_hits_can_still_be_chosen():
     assert [i.cls for i in R.items["hihat"]] == ["hihat~1"] * 4
     hs, k = R.result()
     assert compare(x, render_notes(hs, k, 2.0), SR)["loudness"] < 0.02
+
+
+def test_stereo_kit_keeps_the_mono_sound_and_brings_back_the_sides(song):
+    """左右の 2 本で切り出したキットは、左右を平均すると今のキットと同じ音で、左右に振った太鼓の位置が戻る。定位だけを合わせる方も、位置を当てる。"""
+    from drumeval.mixer import pan_gains
+
+    kit, hits, _ = song
+    parts = note_sounds(hits, kit, 5.2)
+    pans = {"kick": 0.0, "snare": 0.6}
+    X = np.stack([sum(pan_gains(pans[c])[k] * y for c, y in parts.items()) for k in range(2)], axis=1)
+    m = X.mean(axis=1)
+    mono, stats, sides = split(X, SR, hits)
+    b = build(mono, stats, hits, SR)
+    left, right = stereo_kits(b.kit, sides, b.hits, SR)
+    for c in b.kit.parts:
+        for a, l, r in zip(b.kit.parts[c][0].samples, left.parts[c][0].samples, right.parts[c][0].samples):
+            assert np.max(np.abs(a - 0.5 * (l + r))) < 1e-9
+    L, R = (render_midi(b.hits, k, duration=5.2) for k in (left, right))
+    center = render_midi(b.hits, b.kit, duration=5.2)
+    assert np.max(np.abs(0.5 * (L + R) - center)) < 1e-9
+    assert np.mean((X[:, 1] - R) ** 2) < 0.5 * np.mean((X[:, 1] - center) ** 2)
+    g = fit_gains(X, parts, SR)
+    assert abs(pan_and_gain(*g["snare"])[0] - 0.6) < 0.1 and abs(pan_and_gain(*g["kick"])[0]) < 0.1 and compare(m, center, SR)["loudness"] < 0.1
 
 
 def test_written_midi_plays_what_the_search_chose():
