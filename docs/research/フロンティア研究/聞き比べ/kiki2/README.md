@@ -15,5 +15,5 @@
 答えは、終わりの画面の文字をコピーしてチャットに貼る。集計は:
 
 ```bash
-python analysis/frontier/blind_page.py read docs/research/フロンティア研究/聞き比べ/kiki2 "kiki2-12-0:…"
+python ../drum-frontier/analysis/frontier/blind_page.py read ../drum-frontier/docs/research/フロンティア研究/聞き比べ/kiki2 "kiki2-12-0:…"
 ```

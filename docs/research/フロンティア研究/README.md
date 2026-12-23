@@ -62,6 +62,8 @@ Phase 1 の本作業（採譜 v7 の準備。別のセッション）と並行�
 
 もう 1 つ、[目隠しの聞き比べ 2（ステレオ）](https://claude.ai/artifact/DPX2ru46ok4AxJMUyVxcef)（12 問、5 分。ヘッドホンで）: 真ん中から鳴るいまの形と、キットの音をステレオにした形。説明は [聞き比べ/kiki2](聞き比べ/kiki2/README.md)。
 
+どちらのページも、下の (1) も、30〜60 秒の区間から作ったキットの音なので、**48 音（①②③）の効きは、曲の全体より大きく出ている**（1 節）。① も、いくらか大きく出る（曲の全体に当たる条件では、−32% が −20% になった）。ステレオは、同じ打、同じ音の、左右だけの違いなので、影響は小さいと見ている（測ってはいない）。曲の全体は (4) で確かめる。
+
 ここから先は、区分 A（CD 曲）で確かめるもの。クラウドには区分 A の音が無いので、Takahiro の PC が要る。上から順に、効きが大きい。
 
 はじめに、このブランチを、いまのフォルダとは別のフォルダ（隣の `drum-frontier`）に取り出す。いまのフォルダのブランチは切り替えないので、採譜 v7 の学習が動いていても、`data/` があっても、影響しない。下のコマンドは、どれも、いつものフォルダ（`drum-sampler-plugin`）で打つ。
@@ -71,15 +73,15 @@ git fetch origin
 ```
 
 ```bash
-git worktree add ..\drum-frontier origin/claude/friendly-babbage-qxb3vw
+git worktree add ../drum-frontier origin/claude/friendly-babbage-qxb3vw
 ```
 
-（要らなくなったら `git worktree remove ..\drum-frontier`。）
+（要らなくなったら `git worktree remove ../drum-frontier`。）
 
 **(1) 直した音を聞く**（10 曲で 10〜20 分。走らせて、待つだけ。`run_eval.py --render` が書いた `original_cut.wav` を使う）
 
 ```bash
-python ..\drum-frontier\analysis\frontier\try_on_stems.py data\stems --model analysis\models\crnn_egmd_v6.onnx --out data\results\frontier_try.md
+python ../drum-frontier/analysis/frontier/try_on_stems.py data/stems --model analysis/models/crnn_egmd_v6.onnx --out data/results/frontier_try.md
 ```
 
 各曲のフォルダに、`rerender_midi_fr0.wav`（いまの製品と同じ）、`fr1`、`fr1t` ができる。曲のフォルダのドラムの WAV がステレオなら、`fr1s`、`fr1ts` と、比べる元の `original_cut_stereo.wav` も（`pack_stems.py` が書いたモノラルの FLAC しか無い曲では、できない。分離の道具が書き出した元の WAV を置き直す。記録 6 の 5）。
@@ -95,7 +97,7 @@ python ..\drum-frontier\analysis\frontier\try_on_stems.py data\stems --model ana
 **(2) いつもの WAV を、新しい物差しで並べ直す**（数分）
 
 ```bash
-python ..\drum-frontier\analysis\frontier\compare_renders.py data\stems --tags v5b,v6,v6n,v6h --out data\results\frontier_compare.md
+python ../drum-frontier/analysis/frontier/compare_renders.py data/stems --tags v5b,v6,v6n,v6h --out data/results/frontier_compare.md
 ```
 
 どの曲でどちらが近く聞こえたかを `--answers a01=v6,a03=v6n` の形で足すと、どの物差しがその答えに合うかを数える。
@@ -103,19 +105,19 @@ python ..\drum-frontier\analysis\frontier\compare_renders.py data\stems --tags v
 **(3) 思い込みを外して聞きたいとき**: 名前を隠した 2 択のページを、(1) の WAV から作れる（組ごとに 12 問、全部で 36 問）。できたフォルダの `index.html` をブラウザで開いて答える（インターネットは要らない）。
 
 ```bash
-python ..\drum-frontier\analysis\frontier\blind_page.py make data\stems fr0 fr1 --also fr1:fr1t --also fr0:fr1t --questions 12 --out data\results\kiki_a
+python ../drum-frontier/analysis/frontier/blind_page.py make data/stems fr0 fr1 --also fr1:fr1t --also fr0:fr1t --questions 12 --out data/results/kiki_a
 ```
 
 終わりの画面に出た文字を渡すと、組ごとの勝ち負けと偶然の確率、どの物差しが答えに合うかが出る。12 問のうち 10 勝が、差があると言える目安。
 
 ```bash
-python ..\drum-frontier\analysis\frontier\blind_page.py read data\results\kiki_a "ここに答えの文字"
+python ../drum-frontier/analysis/frontier/blind_page.py read data/results/kiki_a "ここに答えの文字"
 ```
 
-**(4) プラグインで鳴らしてみたいとき**: ステム 1 本を解析し、いまの形（`now/`）と直した形（`refit/`。①〜③）の `kit.json` と MIDI を書く。いまのプラグインの「kit.json を読む」で開ける。プラグインと同じ C++ のエンジンで読んで鳴らし（5 曲）、Python で鳴らした音と同じになることは確かめた（差の最大 0.0000001。DAW の中では開いていない）。ドラムの WAV の名前は、曲のフォルダに合わせて書き換える。画面には、直す前と後の「耳」と STFT も出る。**`--seconds 60` を外すと曲の最後まで、`--sounds 96` で音の数を替えられるので、曲の全体での効き（1 節の 2 つ目の表）を、本物の曲で確かめられる**（1 曲で数分）。
+**(4) プラグインで鳴らしてみたいとき**: ステム 1 本を解析し、いまの形（`now/`）と直した形（`refit/`。①〜③）の `kit.json` と MIDI を書く。いまのプラグインの「kit.json を読む」で開ける。プラグインと同じ C++ のエンジンで読んで鳴らし（5 曲と、3 分の音）、Python で鳴らした音と同じになることは確かめた（差の最大 0.0000002。DAW の中では開いていない）。ドラムの WAV の名前は、曲のフォルダに合わせて書き換える。画面には、直す前と後の「耳」と STFT も出る。**`--seconds 60` を外すと曲の最後まで、`--sounds 96` で音の数を替えられるので、曲の全体での効き（1 節の 2 つ目の表）を、本物の曲で確かめられる**（1 曲で数分）。
 
 ```bash
-python ..\drum-frontier\analysis\frontier\refit_stem.py data\stems\a01\drums.wav data\results\refit_a01 --model analysis\models\crnn_egmd_v6.onnx --seconds 60
+python ../drum-frontier/analysis/frontier/refit_stem.py data/stems/a01/drums.wav data/results/refit_a01 --model analysis/models/crnn_egmd_v6.onnx --seconds 60
 ```
 
 ## 4. 製品に入れる順（提案）
@@ -131,7 +133,7 @@ python ..\drum-frontier\analysis\frontier\refit_stem.py data\stems\a01\drums.wav
 - 2 と 3 は、裏のスレッドで、いまのキットを先に出し、直しが済んだら「提案」として差し替える形が、計画書 5 章の原則に合う。
 - 計算は、2 だけなら 3 分の曲で 13 秒、3 まで入れて 21 秒（48 音。C++ の下書き、1 コア、クラウドの 2.1 GHz の CPU）。いまの解析（16〜20 秒）に足しても、1 分以内に収まる。
 - 2 だけで、③ までの効きの 6〜7 割が取れる。
-- 3 の音の数は、曲の長さに合わせて決める（30 秒に 12 音の割合なら、4 分の曲で 96 音）。WAV の大きさ（いまは 5〜9 MB）と、画面のキットの見せ方を、先に決める。
+- 3 の音の数は、曲の長さに合わせて決める（30 秒に 12 音の割合なら、4 分の曲で 96 音）。キットの WAV の大きさ（3 分の音で、いま 9 MB。表を写しの WAV で書くと、48 音でも 96 音でも 23〜24 MB。`kit.json` の欄で書けば、写しの分は要らない）と、画面のキットの見せ方を、先に決める。
 
 ## 5. うまくいかなかったこと
 
@@ -164,13 +166,16 @@ python ..\drum-frontier\analysis\frontier\refit_stem.py data\stems\a01\drums.wav
 - 採譜 v7（`4a35710`）の判定: 本物の 50 曲で v6 と比べる道具を用意した。区分 A（10 曲）より、小さい差が確かに見える。
 
   ```bash
-  python analysis/frontier/fetch_bakeoff.py --only-songs
-  python analysis/frontier/compare_models.py v6=<v6 の .onnx> v7=<v7 の .onnx> --refit
+  python ../drum-frontier/analysis/frontier/fetch_bakeoff.py --only-songs
+  ```
+
+  ```bash
+  python ../drum-frontier/analysis/frontier/compare_models.py v6=analysis/models/crnn_egmd_v6.onnx v7=analysis/models/crnn_egmd_v7.onnx --refit
   ```
 - E-GMD の時刻のずれ: 全 45,537 本を独立に測った表が公開されている（[Zenodo 24662153](https://zenodo.org/records/24662153)、CC BY 4.0）。クラウドの標本 28 本では、手元の測り方との差は、中央 1.3 ms、最大 3.0 ms で、10 ms 以上ずれているのは、どちらも同じ 18 本。**手元の測り方の正しさが、別の人の測り方で裏付けられた**ことになる。全部で突き合わせれば、「確かでない」として外している 2〜3% を戻せる見込み（この表に値が無いのは 119 本だけ）。学習した PC で:
 
   ```bash
-  python ..\drum-frontier\analysis\frontier\compare_offsets.py <E-GMD のフォルダ> egmd-label-offsets.csv
+  python ../drum-frontier/analysis/frontier/compare_offsets.py <E-GMD のフォルダ> egmd-label-offsets.csv
   ```
 
 ## 8. 中身の一覧
@@ -192,6 +197,6 @@ python ..\drum-frontier\analysis\frontier\refit_stem.py data\stems\a01\drums.wav
 
 - **人の耳での確かめ。** 数字は、どれも物差しの上のもの。直しは「耳」の数字を下げるように選んでいるので、下がるのは当たり前の部分がある。使っていない物差しでも良くなることは確かめたが、聞いた感想の代わりにはならない。
 - 区分 A（CD 曲）での値。
-- 長い曲の全体。測ったのは 30〜60 秒の区間で、曲の全体の値は、音の数を減らした代わりの試しだけ（1 節の 2 つ目の表）。曲の半分で作ったキットで、もう半分を鳴らすと、距離は 2 倍ほどになる（そこでも、直したキットの方が、いまのキットより少し良い。25 曲のうち 23 曲。記録 5 の 6）。
+- 長い、本物の 1 曲の全体。測ったのは 30〜60 秒の区間で、曲の全体の値は、代わりの試しだけ（音の数を減らしたもの ＝ 1 節の 2 つ目の表と、標本をつないだ 3 分の音）。曲の半分で作ったキットで、もう半分を鳴らすと、距離は 2 倍ほどになる（そこでも、直したキットの方が、いまのキットより少し良い。25 曲のうち 23 曲。記録 5 の 6）。
 - 「音」「磨く」の段の C++ での時間。Windows（MSVC）での速さと、一致。
 - ステレオのまま測ったのは、記録 6 だけ。ほかの記録は、モノラルにしてから測った。区分 A のステムがステレオかどうかも、見ていない。

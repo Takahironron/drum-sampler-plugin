@@ -16,8 +16,9 @@
 - 終わりの画面で、その場で答え合わせが見られる。「答えの文字」をコピーしてチャットに貼れば、物差しごとの合い方まで数えられる:
 
   ```bash
-  python analysis/frontier/blind_page.py read docs/research/フロンティア研究/聞き比べ/kiki1 "kiki1-36-1:…"
+  python ../drum-frontier/analysis/frontier/blind_page.py read ../drum-frontier/docs/research/フロンティア研究/聞き比べ/kiki1 "kiki1-36-1:…"
   ```
 
 - 12 問のうち 10 問で同じ方を選べば、偶然ではないと言える目安（偶然なら 4%）。
+- 注意: キットは、その 30 秒だけから作ったもの。48 音あれば、打の多くを「その打そのものの音」で鳴らせるので、fr1t は、曲の全体で使うときより良く聞こえる（[README](../../README.md) の 1 節）。
 - 注意: 材料は、分離していないきれいな音で、いまの再現も、もう元にかなり近い（本物の曲を分離したドラムでは、いまの「耳」は 0.45）。ここで差が分からなくても、区分 A（CD 曲を分離したステム）では分かるかもしれない。そちらは `try_on_stems.py` で手元で作る（[README](../../README.md) の 3 節）。
