@@ -3,9 +3,12 @@
 
     python frontier/exp17_cpp.py [stemgmd,egmdci] [曲の数]     30 秒ほどの標本で、Python と C++ の答えと時間を比べる
     python frontier/exp17_cpp.py --long 180                    3 分の音（標本をつないだもの）で、C++ の時間だけを測る
+    どちらも、--whole を付けると、元の音・キット・打だけを渡して、全部を C++ で計算する（下）
 
-C++ は `cpp/refit_bench.cpp`（外のライブラリなし。g++ か clang++ でその場でビルドする）。Python が、帯域のパワーの型までを作って渡すので、
-C++ の時間は「1 打ずつ試す」部分だけ。型を作る部分（キットの音 1 つにつき 5 通りの STFT）の時間は、Python の値を別に出す。
+C++ は 2 つ（g++ か clang++ でその場でビルドする）:
+- `cpp/refit_bench.cpp`: Python が帯域のパワーの型までを作って渡す。C++ の時間は「1 打ずつ試す」部分だけ
+- `cpp/refit_whole.cpp`: 耳の物差しも、キットの音の型も C++ で作る（`cpp/ear.hpp`。FFT は製品の `plugin/Source/Analysis/Fft.*`）。
+  出てくるのは、直した MIDI の強さと、強さの範囲（`kit.level_range`）。製品に入れるときの下書き
 """
 import argparse
 import os
@@ -23,19 +26,21 @@ from frontier.exp6_refit import refit_levels  # noqa: E402
 import numpy as np  # noqa: E402
 
 from drumeval.analyzer import analyze  # noqa: E402
-from drumeval.extract import SAMPLE_LEAD_SEC, level_for_velocity  # noqa: E402
+from drumeval.extract import CHOKE_CLASSES, SAMPLE_LEAD_SEC, level_for_velocity, velocity_for_level  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 
 
-FLAGS = {"速い設定": ("-O3", "-march=x86-64-v3", "-ffast-math"), "ふつうの設定": ("-O2",)}  # 後の方は、AVX2 も、計算の順の入れ替えも使わない（プラグインの今のビルドに近い）
+FLAGS = {"速い設定": ("-O3", "-march=x86-64-v3", "-ffast-math"), "ふつうの設定": ("-O3",)}  # 後の方は、AVX2 も、計算の順の入れ替えも使わない（CMake の Release と同じ。プラグインの今のビルドに近い）
 
 
-def build_tool(kind: str = "速い設定") -> Path:
-    src, out = HERE / "cpp" / "refit_bench.cpp", WORK / f"refit_bench{list(FLAGS).index(kind)}"
-    if not out.exists() or out.stat().st_mtime < src.stat().st_mtime:
-        subprocess.run([os.environ.get("CXX", "g++"), "-std=c++20", *FLAGS[kind], "-Wall", "-Wextra", str(src), "-o", str(out)], check=True)
+def build_tool(kind: str = "速い設定", name: str = "refit_bench") -> Path:
+    cxx, fft = os.environ.get("CXX", "g++"), HERE.parents[1] / "plugin" / "Source" / "Analysis"
+    src, out = HERE / "cpp" / f"{name}.cpp", WORK / f"{name}{list(FLAGS).index(kind)}_{Path(cxx).name}"
+    if not out.exists() or out.stat().st_mtime < max(f.stat().st_mtime for f in (HERE / "cpp").iterdir()):
+        more = [f"-I{fft}", str(fft / "Fft.cpp")] if name == "refit_whole" else []
+        subprocess.run([cxx, "-std=c++20", *FLAGS[kind], "-Wall", "-Wextra", str(src), *more, "-o", str(out)], check=True)
     return out
 
 
@@ -86,13 +91,53 @@ def run(tool: Path, R, items) -> tuple[np.ndarray, list[float]]:
     return lv, [float(v) for v in r]
 
 
+def whole(tool: Path, x, sr, a) -> tuple[np.ndarray, dict, list[float]]:
+    """元の音・いまの解析のキット・打だけを渡して、全部を C++ で。返り値: (打ごとの強さ, 種類ごとの強さの範囲, 時間など)。打は時刻の順。"""
+    names, hits = list(a.kit.parts), sorted((h for h in a.hits if h.cls in a.kit.parts), key=lambda h: h.time)
+    src, out = WORK / "whole_in.bin", WORK / "whole_out.bin"
+    with src.open("wb") as f:
+        w = lambda fmt, *v: f.write(struct.pack("<" + fmt, *v))  # noqa: E731
+        w("id", sr, SAMPLE_LEAD_SEC)
+        w("q", x.size)
+        f.write(np.asarray(x, "<f8").tobytes())
+        w("i", len(names))
+        for c in names:
+            pool = sorted(((s, p) for s, p, _ in a.kit.all_samples(c)), key=lambda t: t[1])
+            w("i2di", int(c in CHOKE_CLASSES), *a.kit.level_range[c], len(pool))
+            for s, p in pool:
+                w("dq", p, len(s))
+                f.write(np.asarray(s, "<f8").tobytes())
+        w("i", len(hits))
+        for h in hits:
+            w("idi", names.index(h.cls), h.time, h.velocity)
+    r = subprocess.run([str(tool), str(src), str(out)], check=True, capture_output=True, text=True).stdout.split()
+    raw = out.read_bytes()
+    v = np.frombuffer(raw, "<i4", len(hits))
+    g = np.frombuffer(raw, "<f8", 2 * len(names), 4 * len(hits)).reshape(-1, 2)
+    src.unlink()
+    out.unlink()
+    return v, {c: tuple(q) for c, q in zip(names, g.tolist())}, [float(q) for q in r]
+
+
+def by_python(x, sr, a) -> tuple[np.ndarray, dict, float, float]:
+    """`whole` と同じものを Python で。時間は（型を作る, 直す）。"""
+    R, items, sec = prepare(x, sr, a)
+    R.load(items)
+    t0 = time.process_time()
+    refit_levels(R)
+    R.onset = 1.0
+    refit_levels(R)
+    return np.array([velocity_for_level(i.level, R.grid[i.cls]) for i in items]), R.grid, sec, time.process_time() - t0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("sets", nargs="?", default="stemgmd,egmdci")
     ap.add_argument("limit", nargs="?", type=int, default=3)
     ap.add_argument("--long", type=float, default=0.0)
+    ap.add_argument("--whole", action="store_true")
     a = ap.parse_args()
-    tools = {k: build_tool(k) for k in FLAGS}
+    tools = {k: build_tool(k, "refit_whole" if a.whole else "refit_bench") for k in FLAGS}
     songs = [s for c in a.sets.split(",") for s in list_song_dirs((c,))[: a.limit]]
     if a.long:
         parts, sr, n = [], 0, 0
@@ -106,6 +151,12 @@ def main() -> int:
         t0 = time.perf_counter()
         now = analyze(x, sr, hits=transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]))
         t1 = time.perf_counter()
+        if a.whole:
+            print(f"{x.size / sr:.0f} 秒の音、{len(now.hits)} 打。いまの解析（Python）{t1 - t0:.0f} 秒")
+            for k, tool in tools.items():
+                r = whole(tool, x, sr, now)[2]
+                print(f"C++（{k}）: 型を作る {r[2]:.1f} 秒 ＋ 直す {r[3]:.1f} 秒、耳 {r[4]:.4f} → {r[5]:.4f}", flush=True)
+            return 0
         R, items, sec = prepare(x, sr, now)
         print(f"{x.size / sr:.0f} 秒の音、{len(items)} 打。いまの解析（Python）{t1 - t0:.0f} 秒、音の型（Python）{sec:.1f} 秒")
         for k, tool in tools.items():
@@ -114,6 +165,16 @@ def main() -> int:
         return 0
     for c, d in songs:
         s = load_song(c, d)
+        if a.whole:
+            now = base_analysis(s, "v6")
+            mine, rng, t0, t1 = by_python(s.x, s.sr, now)
+            line = f"{s.id[:24]:24s} {mine.size:4d} 打  Python 型 {t0:.1f} ＋ 直す {t1:.1f} 秒"
+            for k, tool in tools.items():
+                v, g, r = whole(tool, s.x, s.sr, now)
+                far = max(abs(g[c][i] - rng[c][i]) for c in rng if c in {h.cls for h in now.hits} for i in (0, 1))
+                line += f"  | C++（{k}）型 {r[2]:.1f} ＋ 直す {r[3]:.1f} 秒、違う打 {int(np.sum(v != mine))}、範囲の差 {far:.1e} dB、耳 {r[4]:.4f} → {r[5]:.4f}"
+            print(line, flush=True)
+            continue
         R, items, sec = prepare(s.x, s.sr, base_analysis(s, "v6"))
         got = {k: run(t, R, items) for k, t in tools.items()}
         R.load(items)
