@@ -12,6 +12,7 @@
 - `--single` を付けると、音を埋め込んだ 1 つのファイル（index.html だけ）にする。人に渡すとき用（音は FLAC）。`--mp3` で、音の大きさが 4 分の 1 ほどになる。
 - `--reveal` を付けると、答え終わった後に、その場で答え合わせ（組ごとの数）を見られる。`--label fr0=いまの製品と同じ` の形で、見せる名前を付ける。
 - 比べる組を 2 つ以上混ぜられる: `make data/stems fr0 fr1 --also fr1:fr2`。組ごとに分けて数える。
+- 元と再現がステレオなら、そのまま左右で鳴る（元の WAV は `--original original_cut_stereo` のように名前で選ぶ。モノラルの再現は、真ん中から鳴る）。
 - 読むと、勝った数と偶然の確率、どの物差し（STFT、聞こえ、抜け、余分など）が耳の答えに合うかを出す。
 """
 
@@ -31,7 +32,7 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import numpy as np  # noqa: E402
 
-from frontier.compare_renders import MEASURES, measure, read  # noqa: E402
+from frontier.compare_renders import MEASURES, measure  # noqa: E402
 from frontier.percept import loudness_maps, robust_gain, excitation, reference_gain  # noqa: E402
 
 REASONS = ("打が抜けている", "余分な打がある", "音の感じが違う", "大きさの釣り合い", "余韻・切れ方", "時刻のずれ")
@@ -70,15 +71,20 @@ let src="r",au={},playing=false;
 const code=()=>ID+":"+[...Array(N).keys()].map(i=>{const q=st.a[i]||{};return q.pick?q.pick+(q.sure??"")+(q.why||[]).map(w=>"abcdefghi"[w]).join(""):"-"}).join(",");
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}};
 $("#why").innerHTML=WHY.map((w,i)=>`<button data-w="${i}">${w}</button>`).join("");
-function load(){Object.values(au).forEach(a=>{a.pause();a.removeAttribute("src")});playing=false;src="r";
-  const n=String(st.i+1).padStart(3,"0");au={};for(const s of "rxy"){const a=new Audio(CLIPS?CLIPS[st.i][s]:`clips/${n}_${s}.__EXT__`);a.preload="auto";a.loop=true;au[s]=a}draw()}
+// 音は、先に全部読んでから鳴らす（途中から読めない配り方のサーバーでは、切り替えたときに頭へ戻ってしまうため）。手元のファイルは、そのまま読む
+let turn=0,urls=[];
+function load(){Object.values(au).forEach(a=>{a.pause();a.removeAttribute("src")});urls.forEach(u=>URL.revokeObjectURL(u));urls=[];playing=false;src="r";
+  const my=++turn,n=String(st.i+1).padStart(3,"0");au={};
+  for(const s of "rxy"){const a=new Audio(),f=CLIPS?CLIPS[st.i][s]:`clips/${n}_${s}.__EXT__`,put=u=>{if(my!==turn)return;a.src=u;if(playing&&au[src]===a)start()};a.preload="auto";a.loop=true;au[s]=a;
+    if(CLIPS||location.protocol==="file:")put(f);else fetch(f).then(r=>r.ok?r.blob():Promise.reject()).then(b=>{const u=URL.createObjectURL(b);urls.push(u);put(u)}).catch(()=>put(f))}draw()}
+const start=()=>{if(au[src].src)au[src].play().catch(()=>{})};
 function draw(){const q=st.a[st.i]||{};$("#count").textContent=`${st.i+1} / ${N}`;$("#play").textContent=playing?"止める":"再生";
   $$("[data-s]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.s===src));$$("[data-a]").forEach(b=>b.setAttribute("aria-pressed",b.dataset.a===q.pick));
   $$("[data-c]").forEach(b=>b.setAttribute("aria-pressed",Number(b.dataset.c)===q.sure));$$("[data-w]").forEach(b=>b.setAttribute("aria-pressed",(q.why||[]).includes(Number(b.dataset.w))));
   $("#prev").disabled=st.i===0;$("#next").disabled=!(q.pick&&q.sure!==undefined);$("#next").textContent=st.i===N-1?"終わる":"次へ"}
-function to(s){const t=au[src].currentTime;au[src].pause();src=s;au[s].currentTime=t;if(playing)au[s].play();draw()}
+function to(s){const t=au[src].currentTime;au[src].pause();src=s;au[s].currentTime=t;if(playing)start();draw()}
 $$("[data-s]").forEach(b=>b.onclick=()=>{if(!playing){playing=true}to(b.dataset.s)});
-$("#play").onclick=()=>{playing=!playing;playing?au[src].play():au[src].pause();draw()};
+$("#play").onclick=()=>{playing=!playing;playing?start():au[src].pause();draw()};
 const put=(k,v)=>{(st.a[st.i]=st.a[st.i]||{})[k]=v;save();draw()};
 $$("[data-a]").forEach(b=>b.onclick=()=>put("pick",b.dataset.a));$$("[data-c]").forEach(b=>b.onclick=()=>put("sure",Number(b.dataset.c)));
 $$("[data-w]").forEach(b=>b.onclick=()=>{const w=Number(b.dataset.w),v=((st.a[st.i]||{}).why||[]);put("why",v.includes(w)?v.filter(q=>q!==w):[...v,w])});
@@ -104,6 +110,24 @@ load();
 """
 
 
+def load(path: Path) -> tuple[np.ndarray, int]:
+    """音を読む。モノラルなら [n]、ステレオなら [n, 2]。"""
+    import soundfile as sf
+
+    x, sr = sf.read(str(path), dtype="float64", always_2d=True)
+    return (x[:, 0] if x.shape[1] == 1 else x[:, :2]), sr
+
+
+def both(v: np.ndarray) -> np.ndarray:
+    """モノラルの音を、真ん中から鳴るステレオにする。"""
+    return v if v.ndim == 2 else np.stack([v, v], axis=1)
+
+
+def line(v: np.ndarray, sr: int) -> np.ndarray:
+    """測るための 1 本の音。ステレオは、左の後ろに、間を空けて、右をつなぐ。"""
+    return v if v.ndim == 1 else np.concatenate([v[:, 0], np.zeros(sr // 4), v[:, 1]])
+
+
 def gain_to(x: np.ndarray, y: np.ndarray, sr: int) -> float:
     """再現の音量を元にそろえる倍率（物差しと同じ決め方）。"""
     ref = reference_gain(x, sr)
@@ -113,9 +137,11 @@ def gain_to(x: np.ndarray, y: np.ndarray, sr: int) -> float:
 
 def windows(x, a, b, sr, count: int, sec: float) -> list[float]:
     """2 つの再現の聞こえの違いが大きい順に、重ならない `sec` 秒の区間の始まりを `count` 個。"""
-    _, _, sa, sb = loudness_maps(a, b, sr, gain="none")
-    d = np.abs(sa - sb).sum(axis=0)
-    fps = d.size / (min(a.size, b.size) / sr)
+    d = 0.0
+    for u, v in [(a, b)] if a.ndim == 1 else [(a[:, k], b[:, k]) for k in range(2)]:
+        _, _, sa, sb = loudness_maps(u, v, sr, gain="none")
+        d = d + np.abs(sa - sb).sum(axis=0)
+    fps = d.size / (min(len(a), len(b)) / sr)
     w = int(sec * fps)
     if d.size <= w:
         return [0.0]
@@ -156,12 +182,14 @@ def make(a) -> int:
     for d in sorted(p for p in a.stems.iterdir() if p.is_dir()):
         for A, B in pairs:
             f = {t: d / f"rerender_midi_{t}.wav" for t in (A, B)}
-            if not (d / "original_cut.wav").exists() or not all(p.exists() for p in f.values()):
+            if not (d / f"{a.original}.wav").exists() or not all(p.exists() for p in f.values()):
                 continue
-            x, sr = read(d / "original_cut.wav")
-            y = {t: read(p)[0] for t, p in f.items()}
-            n = min(x.size, *(v.size for v in y.values()))
-            y = {t: v[:n] * gain_to(x[:n], v[:n], sr) for t, v in y.items()}
+            x, sr = load(d / f"{a.original}.wav")
+            y = {t: load(p)[0] for t, p in f.items()}
+            if x.ndim == 2 or any(v.ndim == 2 for v in y.values()):
+                x, y = both(x), {t: both(v) for t, v in y.items()}
+            n = min(len(x), *(len(v) for v in y.values()))
+            y = {t: v[:n] * gain_to(line(x[:n], sr), line(v[:n], sr), sr) for t, v in y.items()}
             for t0 in windows(x[:n], y[A], y[B], sr, a.per_song, a.seconds):
                 i, j = int(t0 * sr), min(int((t0 + a.seconds) * sr), n)
                 trials.append((d.name, t0, sr, x[i:j], {t: v[i:j] for t, v in y.items()}, (A, B)))
@@ -172,7 +200,7 @@ def make(a) -> int:
             keep += [q[i] for i in sorted(rng.permutation(len(q))[: a.questions])]
         trials = keep
     if not trials:
-        print("original_cut.wav と " + "・".join(f"rerender_midi_{t}.wav" for t in dict.fromkeys(sum(pairs, ()))) + " のそろった曲が無い", file=sys.stderr)
+        print(f"{a.original}.wav と " + "・".join(f"rerender_midi_{t}.wav" for t in dict.fromkeys(sum(pairs, ()))) + " のそろった曲が無い", file=sys.stderr)
         return 1
     if (a.out / "index.html").exists():
         print(f"もうある: {a.out}（別の --out にする）", file=sys.stderr)
@@ -190,18 +218,18 @@ def make(a) -> int:
         song, t0, sr, x, y, (A, B) = trials[int(q)]
         order = [A, B] if first[int(q)] else [B, A]
         top = max(np.max(np.abs(v)) for v in (x, *y.values())) + 1e-9
-        fade = np.ones(x.size)
-        m = min(int(0.02 * sr), x.size // 4)
+        fade = np.ones(len(x))
+        m = min(int(0.02 * sr), len(x) // 4)
         fade[:m], fade[-m:] = np.linspace(0, 1, m), np.linspace(1, 0, m)
         uri = {}
         for name, v in (("r", x), ("x", y[order[0]]), ("y", y[order[1]])):
-            v = (v * fade * min(0.9 / top, 10.0)).astype(np.float32)
+            v = (v * (fade if v.ndim == 1 else fade[:, None]) * min(0.9 / top, 10.0)).astype(np.float32)
             if a.single:
                 uri[name] = clip_uri(v, sr, a.mp3)
             else:
                 (a.out / "clips" / f"{k + 1:03d}_{name}.{ext}").write_bytes(encode(v, sr, ext))
         clips.append(uri)
-        key.append({"song": song, "start": round(t0, 2), "x": order[0], "y": order[1], "pair": [A, B], "measures": {t: measure(x, v, sr) for t, v in y.items()}})
+        key.append({"song": song, "start": round(t0, 2), "x": order[0], "y": order[1], "pair": [A, B], "measures": {t: measure(line(x, sr), line(v, sr), sr) for t, v in y.items()}})
     name = f"{a.out.name}-{len(key)}-{a.seed}"
     (a.out / "key.json").write_text(json.dumps({"id": name, "tags": [a.first, a.second], "trials": key}, ensure_ascii=False, indent=1), encoding="utf-8")
     page = PAGE.replace("__N__", str(len(key))).replace("__WHY__", json.dumps(REASONS, ensure_ascii=False)).replace("__ID__", json.dumps(name, ensure_ascii=False))
@@ -277,6 +305,7 @@ def main() -> int:
     m.add_argument("first")
     m.add_argument("second")
     m.add_argument("--out", type=Path, required=True)
+    m.add_argument("--original", default="original_cut", help="元の WAV の名前（拡張子なし）")
     m.add_argument("--per-song", type=int, default=4)
     m.add_argument("--seconds", type=float, default=8.0)
     m.add_argument("--seed", type=int, default=0)

@@ -25,7 +25,7 @@ from frontier.kits import Built, build, masks_to_parts  # noqa: E402
 from frontier.notes import build_kit_by_notes, render_notes, split_segments  # noqa: E402
 from frontier.percept import compare  # noqa: E402
 from frontier.polish import polish  # noqa: E402
-from frontier.stereo import fit_gains, note_sounds, pan_and_gain, split, stereo_kits  # noqa: E402
+from frontier.stereo import fit_gains, note_sounds, pan_and_gain, separate_stereo, split, stereo_kits  # noqa: E402
 
 SR = 22050
 
@@ -320,6 +320,26 @@ def test_stereo_kit_keeps_the_mono_sound_and_brings_back_the_sides(song):
     assert np.mean((X[:, 1] - R) ** 2) < 0.5 * np.mean((X[:, 1] - center) ** 2)
     g = fit_gains(X, parts, SR)
     assert abs(pan_and_gain(*g["snare"])[0] - 0.6) < 0.1 and abs(pan_and_gain(*g["kick"])[0]) < 0.1 and compare(m, center, SR)["loudness"] < 0.1
+
+
+def test_the_side_signal_helps_to_split_sounds_that_overlap():
+    """真ん中のスネアと、右に振ったハイハットが、同じ時刻・同じ帯域で鳴るとき、中央と差を一緒に分解すると、どちらも本当の音に近づく。"""
+    rng, n, t = np.random.default_rng(3), 6 * SR, np.arange(int(0.25 * SR)) / SR
+    true, hits = {c: np.zeros((n, 2)) for c in ("snare", "hihat")}, []
+    for i in range(11):
+        sec, a = 0.2 + 0.5 * i, int((0.2 + 0.5 * i) * SR)
+        hat = np.fft.rfft(rng.standard_normal(t.size))
+        hat[np.fft.rfftfreq(t.size, 1 / SR) < 3000] = 0
+        true["hihat"][a : a + t.size] += (np.fft.irfft(hat, t.size) * np.exp(-t / 0.05) * 0.15)[:, None] * [0.2, 1.0]
+        hits.append(Hit(sec, "hihat", 90))
+        if i % 2:
+            true["snare"][a : a + t.size] += (rng.standard_normal(t.size) * np.exp(-t / 0.06) * 0.25)[:, None]
+            hits.append(Hit(sec, "snare", 100))
+    snr = {}
+    for views in ("", "MS"):
+        _, _, sides = separate_stereo(sum(true.values()), SR, hits, views=views)
+        snr[views] = {c: 10 * np.log10(np.sum(y**2) / np.sum((y - np.stack([s[c] for s in sides], axis=1)) ** 2)) for c, y in true.items()}
+    assert all(snr["MS"][c] > snr[""][c] + 2.0 for c in true), snr
 
 
 def test_written_midi_plays_what_the_search_chose():
