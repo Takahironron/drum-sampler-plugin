@@ -13,7 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, base_analysis, list_song_dirs, load_song, pmap  # noqa: E402
-from frontier.earrender import EarRenderer, Item  # noqa: E402
+from frontier.earrender import EarRenderer, Item, base_class  # noqa: E402
 from frontier.exp4_threshold import match, probabilities  # noqa: E402
 from frontier.kits import measure  # noqa: E402
 
@@ -31,9 +31,14 @@ STEPS = (-6.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0)
 STAY = 1e-4  # はじめの強さから離れる罰（0 だと、打の強さが、正解の MIDI の強さから離れる種類が出る）
 
 
-def refit_levels(R: EarRenderer, passes: int = 3, stay: float = STAY) -> int:
-    """強さの直し。`stay` は、はじめの強さ（測ったピーク）から離れる罰: 6 dB で `stay`、離れた幅の 2 乗に比例（差と同じ単位 ＝ 元の大きさの和に対する割合）。"""
-    items = sorted((i for l in R.items.values() for i in l if i.on), key=lambda i: i.time)
+# 測った強さがもともと正確な種類（単独の録音との誤差が 0.2〜0.4 dB。`exp6_truth.py`）は、離れる罰を重くする
+FIRM = {"kick": 1e-3, "snare": 1e-3, "tom": 1e-3, "hihat": 1e-4, "cymbal": 1e-4}
+
+
+def refit_levels(R: EarRenderer, passes: int = 3, stay: float | dict[str, float] = STAY, only: set[str] | None = None) -> int:
+    """強さの直し。`stay` は、はじめの強さ（測ったピーク）から離れる罰: 6 dB で `stay`、離れた幅の 2 乗に比例（差と同じ単位 ＝ 元の大きさの和に対する割合）。
+    種類ごとの表でもよい。`only` を渡すと、その種類だけ選び直す。"""
+    items = sorted((i for l in R.items.values() for i in l if i.on and (only is None or base_class(i.cls) in only)), key=lambda i: i.time)
     start = {id(i): i.level for i in items}
     moved = 0
     for _ in range(passes):
@@ -41,7 +46,8 @@ def refit_levels(R: EarRenderer, passes: int = 3, stay: float = STAY) -> int:
         for it in items:
             s0 = start[id(it)]
             opts = [(True, float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0))) for d in STEPS if d]
-            _, _, gain = R.try_options(it, opts, None if stay == 0 else lambda v, s0=s0: stay * ((v - s0) / 6.0) ** 2)
+            w = stay[base_class(it.cls)] if isinstance(stay, dict) else stay
+            _, _, gain = R.try_options(it, opts, None if w == 0 else lambda v, s0=s0, w=w: w * ((v - s0) / 6.0) ** 2)
             n += gain > 0
         moved += n
         if n < 0.02 * len(items):

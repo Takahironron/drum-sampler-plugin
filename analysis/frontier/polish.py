@@ -56,9 +56,10 @@ def polish(R: EarRenderer, iterations: int = 12, beta: float = 0.5, prior: float
     target = temporal_window(excitation(R.x, R.sr, R.cfg) * R.ref, R.cfg)
     w_t = np.ones(R.T) if mask is None else mask.astype(float)
     use: dict[tuple[str, int], list[tuple[int, np.ndarray]]] = {}
-    for c, lst in R.items.items():
+    for lst in R.items.values():
         on = [i for i in lst if i.on]
         for k, it in enumerate(on):
+            c = it.cls
             j = int(np.argsort(np.abs(R.pools[c] - it.level), kind="stable")[0])
             use.setdefault((c, j), []).append(R.contribution(it, on[k + 1].time if k + 1 < len(on) else None))
     A = {key: np.ones((target.shape[0], max(P.shape[1] for _, P in v))) for key, v in use.items()}

@@ -5,6 +5,7 @@
   s  捨てていた残差の音を、そこにいるパートへ配り直す（`kits.masks_to_parts` の share=1）
   g  途切れた余韻を、同じ種類のもっと長い打から継ぐ（`exp3_graft.graft`）
   r  打の強さを、聞こえの差が減るように選び直す（`exp6_refit.refit_levels`）
+  k  キットの音も、聞こえの差が減るように選び直す（`exp8_select.fit`。r を含む）。g があれば、選んだ後に継いで、強さをもう一度合わせる
 打点: oracle（正解）、v6、adapt（曲ごとに最後の層を合わせた v6。`exp4_adapt.adapt`）
 """
 import argparse
@@ -21,6 +22,7 @@ from frontier.exp2_kit import add_bleed, split  # noqa: E402
 from frontier.exp3_graft import graft  # noqa: E402
 from frontier.exp4_threshold import match  # noqa: E402
 from frontier.exp6_refit import refit_levels  # noqa: E402
+from frontier.exp8_select import fit  # noqa: E402
 from frontier.kits import build, measure  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -70,9 +72,11 @@ def one(arg):
                 built[sh] = build(sep, stats, hits, s.sr)
             b = built[sh]
             hs, kit = b.hits, b.kit
+            if "k" in st:
+                hs, kit, _ = fit(x, s.sr, hs, kit, b.segments)
             if "g" in st:
                 kit, _ = graft(kit, b.segments, s.sr, np.random.default_rng(0))
-            if "r" in st:
+            if "r" in st or ("k" in st and "g" in st):
                 hs, kit = refit(x, s.sr, hs, kit)
             r = measure(s.x, render_midi(hs, kit, duration=s.duration), s.sr)
             hr, _ = match(s.truth, hs)

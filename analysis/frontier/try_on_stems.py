@@ -36,7 +36,7 @@ from frontier.exp3_graft import graft  # noqa: E402
 from frontier.exp7_all import refit  # noqa: E402
 from frontier.kits import build  # noqa: E402
 
-COLUMNS = (("stft", "STFT"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
+COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
 
 def renders(x: np.ndarray, sr: int, model: Path, adapt: bool):
@@ -87,7 +87,7 @@ def main() -> int:
         for name, y in renders(x, sr, a.model, a.adapt):
             sf.write(d / f"rerender_midi_{name}.wav", (y / (np.max(np.abs(y)) + 1e-9) * 0.9).astype(np.float32), sr)
             table[d.name][name] = measure(x, y, sr)
-        print(f"{d.name}: " + "  ".join(f"{n} {r['loudness']:.3f}" for n, r in table[d.name].items()) + f"（聞こえ。{time.time() - t0:.0f} 秒）", flush=True)
+        print(f"{d.name}: " + "  ".join(f"{n} {r['ear']:.3f}" for n, r in table[d.name].items()) + f"（耳 ＝ 聞こえ＋抜け＋余分。{time.time() - t0:.0f} 秒）", flush=True)
     names = list(next(iter(table.values())))
     lines = ["| 曲 | " + " | ".join(f"{n} {label}" for _, label in COLUMNS[:2] for n in names) + " |", "|---" * (1 + 2 * len(names)) + "|"]
     for s, r in table.items():

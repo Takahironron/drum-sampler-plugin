@@ -23,7 +23,7 @@ import numpy as np  # noqa: E402
 from drumeval.metrics import multi_resolution_stft_distance  # noqa: E402
 from frontier.percept import compare  # noqa: E402
 
-MEASURES = (("stft", "STFT（今の物差し）"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
+MEASURES = (("stft", "STFT（今の物差し）"), ("ear", "耳（聞こえ＋抜け＋余分）"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
 
 def read(path: Path) -> tuple[np.ndarray, int]:
@@ -38,7 +38,8 @@ def measure(x: np.ndarray, y: np.ndarray, sr: int) -> dict[str, float]:
     x, y = x[:n], y[:n]
     r = np.sqrt(np.mean(x**2)) / (np.sqrt(np.mean(y**2)) + 1e-12)
     c = compare(x, y, sr)
-    return {"stft": multi_resolution_stft_distance(x, y * r)["total"], **{k: c[k] for k in ("loudness", "less", "more", "missing", "extra")}}
+    return {"stft": multi_resolution_stft_distance(x, y * r)["total"], "ear": c["loudness"] + c["missing"] + c["extra"],
+            **{k: c[k] for k in ("loudness", "less", "more", "missing", "extra")}}
 
 
 def run(stems: Path, tags: list[str], songs: list[str] | None = None) -> dict[str, dict[str, dict[str, float]]]:

@@ -20,6 +20,11 @@ from .percept import EarConfig, excitation, frame_sec, reference_gain, specific_
 SUB = 5  # 5 ms のコマを、さらに 5 つに分けた位置ごとに、音の型を作っておく
 
 
+def base_class(name: str) -> str:
+    """奏法に分けた種類の名前（"hihat~1"）→ もとの種類（"hihat"）。分けていなければそのまま。"""
+    return name.split("~")[0]
+
+
 @dataclass
 class Item:
     cls: str
@@ -46,6 +51,9 @@ class EarRenderer:
         self.unit = float(self.target.sum()) + 1e-12  # 差は、元の大きさの和に対する割合で数える
         self.window = int(window_sec / self.dt)
         self.pools, self.pat = {}, {}
+        split = {base_class(c) for c in kit.parts if "~" in c}
+        # 同じ種類の次の打で止める種類。高さの違うタムは止め合わないので、奏法に分けたタムは、ここでは止めない（近似）
+        self.choked = {c for c in kit.parts if base_class(c) in CHOKE_CLASSES and not (base_class(c) == "tom" and "tom" in split)}
         hop = int(round(self.dt * sr))
         for c in kit.parts:
             pool = sorted(((s, p) for s, p, _ in kit.all_samples(c)), key=lambda t: t[1])
@@ -73,7 +81,7 @@ class EarRenderer:
         u = int(round(u))
         f0, o = u // SUB, u % SUB
         P = self.pat[it.cls][j][o] * g
-        if stop is not None and it.cls in CHOKE_CLASSES:
+        if stop is not None and it.cls in self.choked:
             k = int(round(stop / self.dt)) - f0
             if k < P.shape[1]:
                 k = max(k, 1)
@@ -90,7 +98,8 @@ class EarRenderer:
             E[:, a - off : b - off] += sign * P[:, a - f0 : b - f0]
 
     def load(self, items: list[Item]) -> None:
-        self.items = {c: sorted((i for i in items if i.cls == c), key=lambda i: i.time) for c in self.pools}
+        self.items = {b: sorted((i for i in items if base_class(i.cls) == b and i.cls in self.pools), key=lambda i: i.time)
+                      for b in dict.fromkeys(base_class(c) for c in self.pools)}
         self.E[:] = 0.0
         for c, lst in self.items.items():
             on = [i for i in lst if i.on]
@@ -109,18 +118,18 @@ class EarRenderer:
         return float(np.abs(n[:, a - lo : b - lo] - self.target[:, a:b]).sum()) / self.unit
 
     def _neighbours(self, it: Item) -> tuple[Item | None, Item | None]:
-        on = [i for i in self.items[it.cls] if i.on and i is not it]
+        on = [i for i in self.items[base_class(it.cls)] if i.on and i is not it]
         prev = [i for i in on if i.time <= it.time]
         nxt = [i for i in on if i.time > it.time]
         return (prev[-1] if prev else None), (nxt[0] if nxt else None)
 
-    def try_options(self, it: Item, options: list[tuple[bool, float]], penalty=None) -> tuple[bool, float, float]:
-        """`options`（鳴らすか, 強さ）のうち、差 ＋ 罰が最も小さいものにする。返り値: (鳴らすか, 強さ, 減った量)。
+    def try_options(self, it: Item, options: list[tuple], penalty=None) -> tuple[bool, float, float]:
+        """`options`（鳴らすか, 強さ[, ノート]）のうち、差 ＋ 罰が最も小さいものにする。返り値: (鳴らすか, 強さ, 減った量)。
 
         `penalty(強さ)` は、強さごとの罰（元の強さから離れるほど大きい罰など）。
         """
         prev, nxt = self._neighbours(it)
-        choke = it.cls in CHOKE_CLASSES
+        choke = it.cls in self.choked
         f0 = int(round((it.time - SAMPLE_LEAD_SEC) / self.dt))
         a, b = max(f0 - 1, 0), min(f0 + self.window, self.T)
         if b - a < 4:
@@ -135,27 +144,28 @@ class EarRenderer:
             tail_on, tail_off = self.contribution(prev, it.time), self.contribution(prev, stop_next)
             self._add(base, lo, *(tail_on if it.on else tail_off), -1.0)
         best, now = None, None
-        same = (it.on, it.level)  # いまのままも、必ず比べる
-        for on, level in [same] + [o for o in options if o != same]:
+        same = (it.on, it.level, it.cls)  # いまのままも、必ず比べる
+        options = [(o[0], o[1], o[2] if len(o) > 2 else it.cls) for o in options]
+        for on, level, cls in [same] + [o for o in options if o != same]:
             E = base.copy()
-            q = Item(it.cls, it.time, level, on)
+            q = Item(cls, it.time, level, on)
             if on:
                 self._add(E, lo, *self.contribution(q, stop_next), 1.0)
             if tail_on is not None:
                 self._add(E, lo, *(tail_on if on else tail_off), 1.0)
             v = self.distance(a, b, E) + (it.cost if on else 0.0) + (penalty(level) if penalty is not None and on else 0.0)
-            if on == it.on and level == it.level:
+            if (on, level, cls) == same:
                 now = v
             if best is None or v < best[0] - 1e-12:
-                best = (v, on, level)
+                best = (v, on, level, cls)
         assert now is not None
-        _, on, level = best
-        if (on, level) != (it.on, it.level):  # 決めたものを、全体の表に入れる
+        _, on, level, cls = best
+        if (on, level, cls) != same:  # 決めたものを、全体の表に入れる
             if it.on:
                 self._add(self.E, 0, *self.contribution(it, stop_next), -1.0)
             if tail_on is not None:
                 self._add(self.E, 0, *(tail_on if it.on else tail_off), -1.0)
-            it.on, it.level = on, level
+            it.on, it.level, it.cls = on, level, cls
             if on:
                 self._add(self.E, 0, *self.contribution(it, stop_next), 1.0)
             if tail_on is not None:
@@ -165,9 +175,10 @@ class EarRenderer:
     def result(self) -> tuple[list[Hit], Kit]:
         """いまの打を MIDI の強さに直したものと、強さの範囲（`level_range`）をそれに合わせ直したキット（音は同じ）。"""
         ranges = dict(self.kit.level_range)
-        for c, lst in self.items.items():
-            lv = [i.level for i in lst if i.on]
+        every = [i for lst in self.items.values() for i in lst if i.on]
+        for c in self.pools:
+            lv = [i.level for i in every if i.cls == c]
             if lv:
                 ranges[c] = level_range_for(lv)
-        out = [Hit(i.time, i.cls, velocity_for_level(i.level, ranges[c])) for c, lst in self.items.items() for i in lst if i.on]
+        out = [Hit(i.time, i.cls, velocity_for_level(i.level, ranges[i.cls])) for i in every]
         return sorted(out, key=lambda h: h.time), Kit(self.kit.sr, self.kit.parts, self.kit.feat_norm, ranges)

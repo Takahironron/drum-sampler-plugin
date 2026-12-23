@@ -19,7 +19,10 @@ from drumeval.synth import render  # noqa: E402
 from frontier.earrender import EarRenderer, Item  # noqa: E402
 from frontier.exp3_graft import graft  # noqa: E402
 from frontier.exp6_refit import refit_levels  # noqa: E402
-from frontier.kits import build, masks_to_parts  # noqa: E402
+from frontier.exp8_select import choose  # noqa: E402
+from frontier.exp9_notes import fit_notes, rand_index  # noqa: E402
+from frontier.kits import Built, build, masks_to_parts  # noqa: E402
+from frontier.notes import build_kit_by_notes, render_notes, split_segments  # noqa: E402
 from frontier.percept import compare  # noqa: E402
 from frontier.polish import polish  # noqa: E402
 
@@ -190,3 +193,61 @@ def test_blind_page_hides_the_answer_and_reads_it_back(tmp_path, song):
     assert r.returncode == 0 and f"good が近い {n}、bad が近い 0" in r.stdout and f"| 聞こえ | {n} | {n} |" in r.stdout
     (tmp_path / "other.json").write_text(json.dumps({**ans, "id": "ほかのフォルダ"}), encoding="utf-8")
     assert run("read", out, tmp_path / "other.json").returncode == 1
+
+
+def test_notes_unsplit_is_the_same_sound_as_the_product(song):
+    """奏法に分けないキットなら、`render_notes` は、製品の鳴らし方（`render_midi`）と 1 サンプルも違わない。"""
+    kit, hits, x = song
+    assert np.array_equal(render_notes(hits, kit, 5.2), x)
+
+
+def test_notes_separate_open_from_closed_and_choke_across_them():
+    """長く鳴る音と、短い音（同じ種類、同じ強さの幅）は、別のノートに分かれる。長い音は、次の短い打で止まる。強さだけの違いでは分かれない。"""
+    rng = np.random.default_rng(3)
+    amps = 10 ** (rng.uniform(-9, 0, 24) / 20) * 0.5
+    segs = [Segment("hihat", 0.3 * i, _tone(3000, 0.15 if i % 3 == 0 else 0.02, 0.28, amp=a, seed=i), 0.0) for i, a in enumerate(amps)]
+    names, info = split_segments(segs, SR)
+    a, b = {names[i] for i in range(24) if i % 3 == 0}, {names[i] for i in range(24) if i % 3}
+    assert a == {"hihat~1"} and b == {"hihat~0"}, info
+    same = [Segment("hihat", 0.3 * i, _tone(3000, 0.02, 0.28, amp=v, seed=i), 0.0) for i, v in enumerate(amps)]
+    assert set(split_segments(same, SR)[0].values()) == {"hihat"}
+    kit = build_kit_by_notes(segs, names, SR)
+    for c in kit.parts:
+        kit.level_range[c] = (-30.0, 0.0)
+    y = render_notes([Hit(0.1, "hihat~1", 120), Hit(0.2, "hihat~0", 60)], kit, 0.6)
+    alone = render_notes([Hit(0.1, "hihat~1", 120)], kit, 0.6)
+    tail = slice(int(0.27 * SR), int(0.35 * SR))
+    assert np.sqrt(np.mean(y[tail] ** 2)) < 0.1 * np.sqrt(np.mean(alone[tail] ** 2))
+
+
+def test_fit_notes_and_choose_bring_back_the_right_sounds():
+    """2 つの奏法が混ざった曲を、強さだけで 1 列から選ぶと違う音が鳴る。奏法に分けて選び直すと、ほぼ元の音に戻る。"""
+    rng = np.random.default_rng(5)
+    kinds = [int(k) for k in rng.random(30) < 0.4]
+    amps = 10 ** (rng.uniform(-9, 0, 30) / 20) * 0.5
+    clips = [_tone(3000, 0.12 if k else 0.02, 0.18, amp=a, seed=i % 7 + 10 * k) for i, (k, a) in enumerate(zip(kinds, amps))]
+    x = np.zeros(int(6.4 * SR))
+    times = [0.1 + 0.2 * i for i in range(30)]
+    for t, c in zip(times, clips):
+        i = int(round(t * SR)) - int(round(0.002 * SR))
+        x[i : i + c.size] += c
+    segs = [Segment("hihat", t, c, 20 * np.log10(np.max(np.abs(c)))) for t, c in zip(times, clips)]
+    pk = [s.peak_db for s in segs]
+    kit = Kit(SR, {"hihat": [Layer(1, 127, clips[:8], times[:8], pk[:8], [np.zeros(6)] * 8, [None] * 8)]}, {}, {"hihat": level_range_for(pk)})
+    lo, hi = kit.level_range["hihat"]
+    from drumeval.extract import velocity_for_level
+
+    hits = [Hit(t, "hihat", velocity_for_level(p, (lo, hi))) for t, p in zip(times, pk)]
+    b = Built(hits, kit, segs, pk)
+    hs, k, _ = fit_notes(x, SR, b, total=8)
+    before = compare(x, render_midi(hits, kit, duration=6.4), SR)["loudness"]
+    after = compare(x, render_notes(hs, k, 6.4), SR)["loudness"]
+    assert after < 0.5 * before
+    assert rand_index(kinds, [h.cls for h in hs]) > 0.9
+    # 音の選び直しは、計算の表を壊さない（作り直しても同じ差）
+    R = EarRenderer(x, kit, SR)
+    R.load([Item("hihat", t, p) for t, p in zip(times, pk)])
+    choose(R, kit, segs, np.random.default_rng(0))
+    d = R.distance()
+    R.load([i for l in R.items.values() for i in l])
+    assert abs(R.distance() - d) < 1e-9
