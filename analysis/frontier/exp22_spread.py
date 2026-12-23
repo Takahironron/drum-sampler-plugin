@@ -13,6 +13,7 @@
     python frontier/exp22_spread.py --sets real --limit 16
     python frontier/exp22_spread.py --sets stemgmd,egmdci --quick
     python frontier/exp22_spread.py --halves --limit 16          # 片方の半分で作った表で、もう片方を鳴らす
+    python frontier/exp22_spread.py --size 48 --limit 16         # 種類ごとの音の数を変える（強さだけと、表だけ）
     python frontier/exp22_spread.py --count --limit 16           # いまのキットに、どの強さでも鳴らない音がいくつあるか
 """
 import argparse
@@ -42,7 +43,7 @@ from drumeval.infer import transcribe_onnx  # noqa: E402
 
 
 def one(arg):
-    corpus, path, full = arg
+    corpus, path, full, size = arg
     if corpus == "real":
         X, sr = read(Path(path))
         x, name = X.mean(axis=1), Path(path).parent.name
@@ -51,7 +52,7 @@ def one(arg):
         x, sr, name = s.x, s.sr, s.id
     dur = x.size / sr
     a = analyze(x, sr, hits=transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]))
-    b = build(a.parts, a.sep_stats, a.hits, sr)
+    b = build(a.parts, a.sep_stats, a.hits, sr, kit_size=size or 24)
     rows = {}
 
     def put(k, hits, kit, t0):
@@ -59,6 +60,13 @@ def one(arg):
         rows[k] = {**ear(x, render_notes(hits, kit, dur), sr), "秒": sec, "ノート": len(kit.parts)}
 
     put("いま", b.hits, b.kit, time.time())
+    if size:  # キットの音の数を変えたとき、強さだけと、段の表で、どこまで変わるか
+        t = time.time()
+        put("強さ", *fit(x, sr, b, steps=())[:2], t)
+        kit, t = ordered(b.kit), time.time()
+        R = fit_spread(x, sr, kit, items_of(b.hits, kit))
+        put("表", R.result()[0], R.expanded(), t)
+        return corpus, name, rows
     st0: dict = {}
     fit(x, sr, b, steps=("音", "継ぐ", "磨く"), stages=st0)  # いまの約束（一番近い大きさの音が鳴る）のまま
     for k, v in (("強さ", "強さ"), ("強さ→音→磨く", "磨く")):
@@ -88,7 +96,7 @@ def halves(arg):
     """曲を半分に切り、片方で作ったキットと表で、もう片方を鳴らす（両方の向きの平均）。強さは、どの行も、鳴らす区間の音に合わせて選び直す。"""
     from frontier.exp14_halves import half
 
-    _, path, _ = arg
+    _, path, *_ = arg
     X, sr = read(Path(path))
     x = X.mean(axis=1)
     hits, dur = transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]), x.size / sr
@@ -128,7 +136,7 @@ def halves(arg):
 
 def count(arg):
     """いまの約束で、キットの音のうち、どれかの強さで鳴る音と、曲の中で実際に鳴った音の数。"""
-    corpus, path, _ = arg
+    corpus, path, *_ = arg
     if corpus == "real":
         X, sr = read(Path(path))
         x, name = X.mean(axis=1), Path(path).parent.name
@@ -149,6 +157,7 @@ def main() -> int:
     ap.add_argument("--sets", default="real")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--quick", action="store_true", help="ノートを増やす形と、1 音 1 ノートは測らない")
+    ap.add_argument("--size", type=int, default=0, help="種類ごとの音の数を変えて、「強さ」と「表」だけを測る（いまは 24）")
     ap.add_argument("--halves", action="store_true", help="片方の半分で作った音と表で、もう片方を鳴らす")
     ap.add_argument("--count", action="store_true", help="いまのキットに、どの強さでも鳴らない音がいくつあるかを数える")
     ap.add_argument("--out", default="exp22_spread")
@@ -156,7 +165,7 @@ def main() -> int:
     jobs = []
     for c in a.sets.split(","):
         F = [str(p) for (_, m), p in sorted(files().items()) if m == METHOD] if c == "real" else [str(d) for _, d in list_song_dirs((c,))]
-        jobs += [(c, f, not a.quick) for f in (F[:: max(len(F) // a.limit, 1)][: a.limit] if a.limit else F)]
+        jobs += [(c, f, not a.quick, a.size) for f in (F[:: max(len(F) // a.limit, 1)][: a.limit] if a.limit else F)]
     if a.count:
         res = pmap(count, jobs)
         for c in ("kick", "snare", "hihat", "tom", "cymbal"):
