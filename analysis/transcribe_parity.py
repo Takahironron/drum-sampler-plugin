@@ -20,6 +20,8 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。変え�
 - 比べるもの: 対数メル（フレーム数と値）、モデルの出力の確率、打点（数・種類・時刻）。
 - 入力の音量をそろえる経路（モデルの json の `input_level`。2026-12-20）も比べる: 同じモデルの写しの json に `input_level` を足して
   （作業フォルダの `input_level/`）、音の大きいステム、小さいステム、そのままのステムの 3 本で、上と同じものと、掛けた倍率を比べる。
+- 対数メルの床の高さ（json の `features.log_scale`。2026-12-23）も比べる: 同じモデルの写しの json に `log_scale` を足して
+  （作業フォルダの `log_scale/`）、そのままのステムと、小さいステムの 2 本で、上と同じものを比べる。
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ from drumeval.synth import random_pattern, render  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
 DEFAULT_MODEL = Path(__file__).resolve().parent / "models" / "crnn_synth_v0.onnx"
-FEATURE_TOLERANCE = 1e-4  # 対数メル（log(1 + 1000·x)）の差の上限。倍精度で計算して float32 に丸めるので、丸めの分だけ違う
+FEATURE_TOLERANCE = 1e-4  # 対数メル（log(1 + log_scale·x)）の差の上限。倍精度で計算して float32 に丸めるので、丸めの分だけ違う
 PROBABILITY_TOLERANCE = 1e-3  # 確率の差の上限。同じ版の ONNX Runtime でも、スレッドの数や CPU の命令で丸めが変わる
 TIME_TOLERANCE = 1e-6  # 打点の時刻の差の上限（秒）
 STEMS = ("mono_44100", "stereo_48000", "mono_22050", "mono_96000", "mono_32000", "mono_16000")
@@ -51,6 +53,11 @@ LEVEL_STEMS = (("loud_44100", "mono_44100", 1.9), ("quiet_48000", "stereo_48000"
 LEVEL_DIR = "input_level"  # 作業フォルダの中の、この検査の置き場
 LEVEL_DBFS = -15.0  # モデルの写しの json に書く値
 GAIN_TOLERANCE = 1e-12  # 掛けた倍率の差（相対）の上限
+# 対数メルの床の高さ（json の features.log_scale）の検査に使うステム: (名前, 元にする形, 音量の倍率) と、モデルの写しの json に書く値。
+# 対数メルは log(1 + log_scale × パワー)。v6 までの 1000 では、小さい音が、ほぼパワーに比例する区間に入る。1e6 は、v7 の学習で使う値
+SCALE_STEMS = (("wide_44100", "mono_44100", 1.0), ("wide_quiet_48000", "stereo_48000", 0.02))
+SCALE_DIR = "log_scale"
+SCALE_VALUE = 1e6
 
 
 def make_stem(name: str, seconds: float, seed: int) -> tuple[np.ndarray, int]:
@@ -119,6 +126,19 @@ def level_model(work: Path, model: Path) -> Path:
     return out
 
 
+def scale_model(work: Path, model: Path, value: float = SCALE_VALUE, tag: str = "wide") -> Path:
+    """モデルの写し（json の features に `log_scale` を足したもの）を、作業フォルダの `log_scale/` に置いて、そのパスを返す。"""
+    import shutil
+
+    out = work / SCALE_DIR / f"{model.stem}_{tag}.onnx"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(model, out)
+    meta = json.loads(model.with_suffix(".json").read_text(encoding="utf-8"))
+    meta["features"] = {**meta["features"], "log_scale": value}
+    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
+
+
 def cmd_make(work: Path, model: Path, seconds: float, seed: int) -> int:
     work.mkdir(parents=True, exist_ok=True)
     for i, name in enumerate(STEMS):
@@ -132,6 +152,15 @@ def cmd_make(work: Path, model: Path, seconds: float, seed: int) -> int:
         plain = python_reference(work / LEVEL_DIR / f"{name}.wav", model)
         if not ref["levelled"] or (scale != 1.0 and float(np.max(np.abs(ref["features"] - plain["features"]))) < 0.1):
             print(f"{name}: 音量をそろえても、対数メルが変わっていない（検査になっていない）")
+            return 1
+    # 対数メルの床の高さ: json の features に log_scale を足したモデルの写しで採譜する
+    wide = scale_model(work, model)
+    for i, (name, base, scale) in enumerate(SCALE_STEMS):
+        x, sr = make_stem(base, seconds / 3.0, seed + 10 * i + 131)
+        ref = _write_reference(work / SCALE_DIR / f"{name}.wav", scale * x, sr, wide)
+        plain = python_reference(work / SCALE_DIR / f"{name}.wav", model)
+        if float(np.max(np.abs(ref["features"] - plain["features"]))) < 0.1:
+            print(f"{name}: log_scale を変えても、対数メルが変わっていない（検査になっていない）")
             return 1
     return 0
 
@@ -196,6 +225,11 @@ def cmd_check(work: Path) -> int:
         good, line = compare(work / LEVEL_DIR, name)
         print(line)
         ok &= good
+    print(f"対数メルの床の高さ（モデルの json の features.log_scale ＝ {SCALE_VALUE:g}）:")
+    for name, _, _ in SCALE_STEMS:
+        good, line = compare(work / SCALE_DIR, name)
+        print(line)
+        ok &= good
     print("一致" if ok else "不一致")
     return 0 if ok else 1
 
@@ -212,7 +246,9 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
         return 1
     extra = ["--preload-library", preload] if preload else []
     levelled = work / LEVEL_DIR / f"{model.stem}_level.onnx"  # cmd_make が置いた、json に input_level のあるモデルの写し
-    runs = [(model, work, name) for name in STEMS] + [(levelled, work / LEVEL_DIR, name) for name, _, _ in LEVEL_STEMS]
+    wide = work / SCALE_DIR / f"{model.stem}_wide.onnx"  # 同じく、json の features に log_scale のあるモデルの写し
+    runs = ([(model, work, name) for name in STEMS] + [(levelled, work / LEVEL_DIR, name) for name, _, _ in LEVEL_STEMS]
+            + [(wide, work / SCALE_DIR, name) for name, _, _ in SCALE_STEMS])
     for m, folder, name in runs:
         r = subprocess.run([str(tool), str(m), str(folder / f"{name}.wav"), str(folder / f"cpp_{name}"), *extra])
         if r.returncode != 0:
@@ -235,6 +271,19 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
         print(f"json の input_level の書き方が違うのに、止まらない（C++ の終了コード {r.returncode}、Python は{'止まる' if python_stops else '止まらない'}）")
         return 1
     print("json の input_level の書き方が違うとき: Python も C++ も止まる")
+    # json の features.log_scale が 0 以下のとき: Python も C++ も止まる
+    bad = scale_model(work, model, value=0.0, tag="bad_scale")
+    name = SCALE_STEMS[0][0]
+    r = subprocess.run([str(tool), str(bad), str(work / SCALE_DIR / f"{name}.wav"), str(work / SCALE_DIR / "cpp_bad_scale"), *extra], capture_output=True)
+    try:
+        load_meta(bad)
+        python_stops = False
+    except ValueError:
+        python_stops = True
+    if r.returncode == 0 or not python_stops:
+        print(f"json の features.log_scale が 0 なのに、止まらない（C++ の終了コード {r.returncode}、Python は{'止まる' if python_stops else '止まらない'}）")
+        return 1
+    print("json の features.log_scale が 0 以下のとき: Python も C++ も止まる")
     return cmd_check(work)
 
 

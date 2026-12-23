@@ -26,7 +26,7 @@
 | `Source/StemAnalysis.h/.cpp` | ステム 1 本 → 結果のフォルダ（`kit.json` と WAV、`hits.mid`、`analysis.json`）を 1 回の呼び出しで通す関数 `analyzeStem`: 音声ファイルを読む（JUCE）→ 採譜 → 解析 → 書き出し。**Python の `analyze_stem.py`（`analyze` → `save_analysis`）と同じフォルダを作る**（`analysis/pipeline_parity.py`）。WAV と FLAC は、整数のまま読んで 2^(bit 数 − 1) で割るので、Python（libsndfile）と同じ値になる（JUCE の単精度での読み方は、32 bit の整数で下の桁が落ちる）。10 分より長いファイルは断る（パート分けのメモリが長さに比例する。3 分で 0.55 GB）。例外は投げず、失敗の理由を文で返す |
 | `Source/AnalysisJob.h/.cpp` | `analyzeStem` を裏のスレッドで動かす（プロセッサーが 1 つ持つ）。進み具合は atomic で渡し、画面はタイマーで読む。終わりは、メッセージスレッドで知らせる。中止のときと、プラグインを閉じるときは、止める合図を出して止まるのを待つ（スレッドを強制終了しない）。パート分けの間は 1 回の更新ごと（3 分の曲で 0.4 秒ほど）に合図を見る。採譜の間（1〜2 秒）は見ない |
 | `Source/Text.h` | `drum::utf8()`。**日本語の文字列を JUCE に渡すときは、これを通す**（`juce::String ("日本語")` や `"日本語" + juce::String` は、バイト列を ASCII として読むので文字化けする。MSVC には `/utf-8` を付けてある） |
-| `Source/Analysis/Features.h/.cpp` | 解析の入口（計画書のモジュール `Analyzer` の最初の部分）。間引き、入力の音量をそろえる倍率（`inputGain`。使うのは、モデルの `.json` に `input_level` があるときだけ）、対数メル、確率から打点を拾う処理。**Python の参照実装（`analysis/drumeval/features.py`、`infer.py`）と同じ結果を出す**（`scipy.signal.resample_poly` と `stft` の決まりをそのまま移した）。JUCE に依らない |
+| `Source/Analysis/Features.h/.cpp` | 解析の入口（計画書のモジュール `Analyzer` の最初の部分）。間引き、入力の音量をそろえる倍率（`inputGain`。使うのは、モデルの `.json` に `input_level` があるときだけ）、対数メル（`log(1 + logScale × パワー)`。`logScale` は json の `features.log_scale`、無ければ 1000）、確率から打点を拾う処理。**Python の参照実装（`analysis/drumeval/features.py`、`infer.py`）と同じ結果を出す**（`scipy.signal.resample_poly` と `stft` の決まりをそのまま移した）。JUCE に依らない |
 | `Source/Analysis/Transcriber.h/.cpp` | 採譜（ステム → 打点）。ONNX のモデルを ONNX Runtime（MIT）で動かす。モデルの設定（`ModelInfo`）に入力の音量の目標があれば（`.json` の `input_level`。下の「採譜モデルの `.json`」）、間引いた後の音の最大値をその値にそろえてから、対数メルを作る（Python の `transcribe_onnx` と同じ。無ければ、音量に手を付けない）。裏のスレッドで呼ぶ（音を鳴らすスレッドでは呼ばない）。先に `loadOnnxRuntime` を呼んでおく。ONNX Runtime の利用状況の送信（テレメトリ）は、API でも切る |
 | `Source/Analysis/OnnxRuntimeLoader.h/.cpp` | ONNX Runtime の共有ライブラリを、**リンクせずに、実行時に絶対パスで読み込む**（`loadOnnxRuntime`。既定は、実行ファイルやプラグインの本体の隣。ビルドがそこに写す）。プラグインは DAW のプロセスの中で動くので、リンクしておくと、Windows に元から入っている古い `onnxruntime.dll`（System32）や、他のプラグインが読み込んだ別の版を掴む。絶対パスなら、別の版が既に読み込まれていても、隣のファイルを使う（CI の transcribe-parity で、別の ONNX Runtime を先に読み込んだ状態でも同じ結果になることを確かめている）。ライブラリが無くても、プラグインそのものは読み込める。読み込む前に、利用状況の送信を切る環境変数を置く。JUCE に依らない |
 | `Source/Analysis/Nmfd.h/.cpp`（と `Fft.*`、`NumpyRandom.*`、`Parallel.h`、`Types.*`） | パート分け（計画書の解析 ③。打点で縛った NMFD）。**Python の参照実装（`analysis/drumeval/nmfd.py` の `separate`）と同じ結果を出す**（倍精度。`scipy.signal.stft`／`istft` の決まりと、`numpy.random.default_rng` の乱数の列をそのまま移した。差は丸めの分だけ）。重い行列の積はスレッドに分けるが、足す順を固定してあるので、スレッドの数に依らず同じ結果になる。進み具合を受け取る関数が false を返すと途中で止まる。JUCE にも ONNX Runtime にも依らない（`Source/Analysis/CMakeLists.txt` だけでビルドできる） |
@@ -182,14 +182,15 @@ DAW が読み込む形の本体を、本物の pluginval（Linux 版。https://g
 
 | 項目 | 中身 |
 |---|---|
-| `features` | 対数メルの設定（`sr`、`n_fft`、`hop`、`n_mels`、`f_min`、`f_max`） |
+| `features` | 対数メルの設定（`sr`、`n_fft`、`hop`、`n_mels`、`f_min`、`f_max`、`log_scale`） |
 | `classes` | 種類の名前の並び（モデルの出力の順） |
 | `thresholds` | 種類ごとのしきい値（無ければ `threshold` の 1 つの値、それも無ければ 0.5） |
 | `input_level` | 採譜の前に、入力の音量をそろえる目標。`{"stat": "peak", "dbfs": -15.0}` の形（間引いた後の音の、最大値を −15 dBFS にする）。無ければ、音量に手を付けない |
 
 - `input_level` は 2026-12-20 に足した項目（採譜モデルは、入力の音量で答えが変わる。`docs/phase0/結果/2026-12-19_採譜v6_生音の標本と入力の音量.md`）。音量をそろえるのは採譜の入力だけで、パート分け・切り出し・キットの音は、元のステムの音量のまま。
 - 物差しは `peak`（最大値）だけ。ほかの値や、形が違うときは、黙って無視せずに、解析を止めて理由を出す（Python の `drumeval.infer.model_input_level` も同じ。片方だけが別の音量で採譜しないように）。音が無い（最大値が −120 dBFS 以下）ときは、何も掛けない。
-- **いまの v6 の `.json` には、この項目は無い**（入れるかは、区分 A の聞き比べの後で決める。入れるときは、しきい値を、音量をそろえた状態で、検証の分割で選び直す。`docs/phase0/結果/2026-12-20_採譜v6_区分Aでの結果と頭の打の正解.md` の 5）。
+- **v6 の `.json` には、この項目を書かない**（2026-12-23 に決めた。区分 A の聞き比べで、そろえた方が良くはなかった。`docs/phase0/結果/2026-12-23_採譜v6_聞き比べの結果と決めたこと.md`）。仕組みは残してある。これからのモデルの json に書くときは、聞き比べで確かめてから（しきい値は、音量をそろえた状態で、検証の分割で選び直す）。
+- `features.log_scale` は 2026-12-23 に足した項目。対数メルは `log(1 + log_scale × メルのパワー)`。**無ければ 1000**（v6 までのモデルは、今まで通り）。v7 からのモデルは 1e6（小さい音でも、対数の区間に入るように、床を 30 dB 下げる。`docs/phase0/結果/2026-12-23_採譜v7の準備_圧縮した音と対数メルの床と生音のキット.md` の 2）。0 以下の値のときは、解析を止めて理由を出す（Python の `drumeval.infer.load_meta` も同じ）。Python と C++ の一致は、CI の transcribe-parity が、`log_scale` を足したモデルの写しで確かめる。
 
 ## 聞き比べて、打点を直して、MIDI で DAW に渡す（Phase 1 の段階 4）
 

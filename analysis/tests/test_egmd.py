@@ -222,3 +222,143 @@ def test_training_stops_when_label_offsets_are_only_partly_measured(tmp_path):
     r = subprocess.run(train + ["--no-label-offsets"], capture_output=True, text=True)  # 直さないと明示すれば学習する（比較用）
     assert r.returncode == 0, r.stderr
     assert "正解の時刻のずれの補正: しない" in r.stdout and out.exists()
+
+
+def test_chunks_with_v7_augment_and_sample_kits(tmp_path):
+    """学習データの区間: 増強の版を選べる。生音のキット（1 打ずつの音）で、同じ演奏を鳴らした区間を混ぜられる。"""
+    import torch
+
+    from test_samplekit import fake_kits
+
+    root = tmp_path / "e-gmd"
+    _fake_egmd(root)
+    tracks = [t for t in read_index(root) if t.split == "train"]
+    cfg = FeatureConfig(log_scale=1e6)
+    kits = fake_kits(tmp_path / "hits")
+    with pytest.raises(ValueError, match="増強の版"):
+        EGMDChunks(tracks, cfg, augmenter="v9")
+    with pytest.raises(ValueError, match="キットが見つからない"):
+        EGMDChunks(tracks, cfg, sample_kits=tmp_path / "nothing", sample_kit_ratio=0.5)
+    with pytest.raises(ValueError, match="キットが見つからない"):
+        EGMDChunks(tracks, cfg, sample_kits=kits, sample_kit_ratio=0.5, sample_kit_names=["no_such_kit"])
+    # 割合 1 なら、全部の区間が生音のキットの音。区間の位置と正解は、E-GMD の音を使うときと同じ
+    kw = dict(chunk_sec=3.0, chunks_per_track=2, do_augment=False, seed=1, synthetic_ratio=1e-9)
+    plain = EGMDChunks(tracks, cfg, **kw)
+    kit_only = EGMDChunks(tracks, cfg, sample_kits=kits, sample_kit_ratio=1.0, sample_kit_names=["kit_b"], **kw)
+    assert kit_only.sample_kit_names == ["kit_b"]
+    for i in range(len(plain)):
+        (fa, ya), (fb, yb) = plain[i], kit_only[i]
+        assert torch.equal(ya, yb) and fa.shape == fb.shape and not torch.allclose(fa, fb) and ya.sum() > 0
+    assert set(kit_only._kit_cache) == {"kit_b"}  # 使うキットだけを読む
+    # 割合 0 なら、キットを指定しないときと同じ
+    off = EGMDChunks(tracks, cfg, sample_kits=kits, sample_kit_ratio=0.0, **kw)
+    assert torch.equal(plain[0][0], off[0][0]) and not off._kit_cache
+    # 鳴らした音は、正解の時刻に合っている
+    hits = kit_only.hits_of(tracks[0])
+    x = kit_only.render_with_sample_kit(hits, 0.0, int(8.0 * cfg.sr), np.random.default_rng(0))
+    assert x.dtype == np.float32 and abs(estimate_offset(x, cfg.sr, [h for h in hits if h.time < 8.0], cfg)) <= 0.011
+    # 増強 v7 と混ぜても、同じ種・同じエポックなら同じ区間。エポックが変われば変わる
+    mixed = EGMDChunks(tracks, cfg, chunk_sec=3.0, augmenter="v7", sample_kits=kits, sample_kit_ratio=0.5, synthetic_ratio=0.2, seed=2)
+    mixed.set_epoch(1)
+    first = [mixed[i][0] for i in range(len(mixed))]
+    assert all(torch.equal(first[i], mixed[i][0]) and bool(torch.isfinite(first[i]).all()) for i in range(len(mixed)))
+    mixed.set_epoch(2)
+    assert not torch.equal(first[0], mixed[0][0])
+    # 既定（増強 v6、キットなし）は、前と同じ道を通る
+    assert EGMDChunks(tracks, FeatureConfig()).augmenter == "v6"
+
+
+@pytest.mark.parametrize("context", ["fork", "spawn"])
+def test_workers_get_new_chunks_every_epoch(tmp_path, context):
+    """ワーカーのある DataLoader でも、エポックごとに、区間の位置と増強が変わる。
+
+    2026-12-23 まで、学習の道具はワーカーを使い回していた（persistent_workers）。ワーカーの中のデータセットの写しには
+    `set_epoch` の番号が届かないので、どのエポックも、最初のエポックと同じ区間・同じ増強だった（v6 までの学習）。
+    spawn は Windows の始め方（Takahiro の PC）。
+    """
+    import multiprocessing
+
+    import train_transcriber
+
+    from test_samplekit import fake_kits
+
+    if context not in multiprocessing.get_all_start_methods():
+        pytest.skip(f"この OS には {context} が無い")
+    root = tmp_path / "e-gmd"
+    _fake_egmd(root)
+    tracks = [t for t in read_index(root) if t.split == "train"]
+    # v7 の学習と同じ組み合わせ（増強 v7、生音のキット、合成音）を、ワーカーの中で作る
+    ds = EGMDChunks(tracks, FeatureConfig(log_scale=1e6), chunk_sec=3.0, chunks_per_track=2, seed=1, augmenter="v7",
+                    sample_kits=fake_kits(tmp_path / "hits"), sample_kit_ratio=0.5, synthetic_ratio=0.2)
+    assert len(ds) % 2 == 0  # バッチ 2 で、余りを捨てない
+
+    def chunks_of(loader, epoch: int) -> list[float]:
+        # 並ぶ順はエポックごとに変わるので、区間ごとの和を並べ替えて比べる
+        ds.set_epoch(epoch)
+        return sorted(float(x.double().sum()) for xb, _ in loader for x in xb)
+
+    dl = train_transcriber.chunk_loader(ds, 2, 2, context=context)
+    first, second, again = chunks_of(dl, 1), chunks_of(dl, 2), chunks_of(dl, 1)
+    assert len(first) == len(ds) and first == again  # 同じエポックなら、同じ区間
+    assert not set(first) & set(second)  # エポックが変われば、どの区間も変わる
+    assert chunks_of(train_transcriber.chunk_loader(ds, 2, 0), 2) == second  # ワーカーなしでも、同じ区間
+    # 区間ごとの乱数は、エポックと番号の組ごとに、別の並び（前の式では、エポック 2 の 0 番と、エポック 1 の 7,919 番が同じだった）
+    ds.set_epoch(1)
+    a, same = ds.rng_of(7919).random(4), ds.rng_of(7919).random(4)
+    ds.set_epoch(2)
+    assert np.array_equal(a, same) and not np.allclose(a, ds.rng_of(0).random(4)) and not np.allclose(a, ds.rng_of(7919).random(4))
+
+
+def test_train_egmd_with_v7_options(tmp_path):
+    """学習の道具: 増強 v7、対数メルの床、生音のキット（使わないキットの指定）、前のモデルから続ける。条件はモデルの json に残る。"""
+    import json
+
+    from drumeval.infer import load_meta
+    from test_samplekit import fake_kits
+
+    root = tmp_path / "e-gmd"
+    _fake_egmd(root)
+    kits = fake_kits(tmp_path / "hits")
+    tools = Path(__file__).resolve().parents[1]
+    out = tmp_path / "m.onnx"
+    base = [sys.executable, str(tools / "train_transcriber.py"), "--egmd", str(root), "--no-label-offsets", "--epochs", "1", "--batch", "2", "--seconds", "3",
+            "--chunks-per-track", "1", "--workers", "0", "--hidden", "16", "--val-tracks", "1", "--val-seconds", "5", "--max-tracks", "3"]
+    new = ["--augment", "v7", "--log-scale", "1e6", "--sample-kits", str(kits), "--sample-kit-ratio", "0.5", "--sample-kit-holdout", "kit_a"]
+    r = subprocess.run(base + new + ["--out", str(out)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    assert "生音のキット: 1 種（kit_b）を、区間の 0.5 に使う。使わないキット: kit_a" in r.stdout
+    meta = json.loads(out.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["features"]["log_scale"] == 1e6 and meta["augment"] == "v7" and meta["augment_peak_dbfs"] == [-30.0, 6.0]
+    assert meta["sample_kits"] == ["kit_b"] and meta["sample_kit_ratio"] == 0.5 and "init_from" not in meta
+    assert "StemGMD single hits (CC BY 4.0) 0.5" in meta["trained_on"]  # 学習の材料に、生音のキットの出どころが残る
+    assert meta["new_chunks_each_epoch"] is True
+    assert load_meta(out)[0].log_scale == 1e6  # 採譜（Python）は、json の値で対数メルを作る
+    log = out.with_suffix(".log.txt").read_text(encoding="utf-8")
+    assert "増強 v7" in log and "log_scale 1e+06" in log and "生音のキット 1 種 × 0.5" in log
+    r = subprocess.run([sys.executable, str(tools / "eval_egmd.py"), str(out), str(root), "--split", "validation", "--seconds", "5", "--no-label-offsets"],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and "まとめた M0-1" in r.stdout, r.stdout + r.stderr
+    # 前のモデルの重みから続ける（対数メルの設定が同じときだけ）
+    cont = tmp_path / "cont.onnx"
+    # （この回は、ワーカー 2 つ・2 エポックで走らせる ＝ 道具の本番の道。ほかの回は、速さのためにワーカー 0）
+    r = subprocess.run(base + new + ["--init-from", str(out.with_suffix(".best.pt")), "--workers", "2", "--epochs", "2", "--out", str(cont)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and "初期値: " in r.stdout and "epoch 2" in cont.with_suffix(".log.txt").read_text(encoding="utf-8"), r.stdout + r.stderr
+    assert json.loads(cont.with_suffix(".json").read_text(encoding="utf-8"))["init_from"] == "m.best.pt"
+    r = subprocess.run(base + ["--init-from", str(out.with_suffix(".best.pt")), "--out", str(tmp_path / "bad.onnx")], capture_output=True, text=True)
+    assert r.returncode == 1 and "続きから学習できない" in r.stderr and not (tmp_path / "bad.onnx").exists()
+    # 無い名前のキットを外そうとしたら、始めない
+    r = subprocess.run(base + ["--sample-kits", str(kits), "--sample-kit-holdout", "kit_z", "--out", str(tmp_path / "bad.onnx")], capture_output=True, text=True)
+    assert r.returncode == 1 and "kit_z" in r.stderr
+    # おかしい設定（log_scale が 0 以下、割合の和が 1 を超える）も、始めない
+    r = subprocess.run(base + ["--log-scale", "0", "--out", str(tmp_path / "bad.onnx")], capture_output=True, text=True)
+    assert r.returncode == 1 and "--log-scale" in r.stderr
+    r = subprocess.run(base + ["--sample-kits", str(kits), "--sample-kit-ratio", "0.9", "--out", str(tmp_path / "bad.onnx")], capture_output=True, text=True)
+    assert r.returncode == 1 and "--sample-kit-ratio" in r.stderr and not (tmp_path / "bad.onnx").exists()
+    # 何も付けなければ、v6 までと同じ条件（増強 v6、log_scale 1000、キットなし）
+    old = tmp_path / "old.onnx"
+    r = subprocess.run(base + ["--out", str(old)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    meta = json.loads(old.with_suffix(".json").read_text(encoding="utf-8"))
+    assert meta["features"]["log_scale"] == 1000.0 and meta["augment"] == "v6" and "sample_kits" not in meta and "augment_peak_dbfs" not in meta
+    assert "StemGMD" not in meta["trained_on"]

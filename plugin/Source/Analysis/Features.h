@@ -3,7 +3,7 @@
 //   間引き        analysis/drumeval/infer.py の resample_to（scipy.signal.resample_poly、窓は kaiser 5.0）
 //   入力の音量    analysis/drumeval/infer.py の input_gain（間引いた後の音の最大値を、モデルの json の値にそろえる倍率）
 //   対数メル      analysis/drumeval/features.py の log_mel（scipy.signal.stft: 周期的な Hann 窓、両端に n_fft/2 の 0、
-//                 1/窓の和 の倍率 → パワー → 三角のメルフィルタ → log(1 + 1000·x)）
+//                 1/窓の和 の倍率 → パワー → 三角のメルフィルタ → log(1 + logScale·x)。logScale は json の log_scale、無ければ 1000）
 //   打点を拾う    analysis/drumeval/features.py の pick_hits（しきい値 ＋ 前後 gap フレームの最大 ＋ 最小間隔）
 //
 // JUCE に依らない（標準ライブラリだけ）。解析は裏のスレッドで動かす。オーディオスレッドからは呼ばない。
@@ -24,6 +24,8 @@ namespace drum::analysis
         int numMels = 64;
         double fMin = 30.0;
         double fMax = 11000.0;
+        /** 対数メルは log(1 + logScale × メルのパワー)。json の "log_scale"（無ければ 1000 ＝ v6 までのモデル）。 */
+        double logScale = 1000.0;
 
         double frameRate() const noexcept { return static_cast<double> (sampleRate) / hop; }
     };

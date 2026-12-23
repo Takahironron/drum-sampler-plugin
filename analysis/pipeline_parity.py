@@ -15,11 +15,12 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
     python pipeline_parity.py run   作業フォルダ --tool <AnalyzeStem の実行ファイル>     # 上の 3 つを続けて行う
     python pipeline_parity.py time  作業フォルダ --tool <AnalyzeStem の実行ファイル> [--seconds 180] [--limit 60]     # 所要時間を測る
 
-- 検査用のステムは合成音の 6 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
+- 検査用のステムは合成音の 7 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
   32 kHz モノラルの 32 bit の整数（ここまで WAV）、44.1 kHz ステレオの 16 bit の FLAC。
   整数の形式も、Python（libsndfile）と C++（JUCE で整数のまま読んで 2^31 で割る）は同じ値を読む。
   6 本目は、小さい音（−32 dBFS）のステムで、json に `input_level` を足したモデルの写しで解析する（採譜の前に入力の音量をそろえる経路。
   2026-12-20。キットの音は、元の音量のまま切り出される）。
+  7 本目は、json の `features` に `log_scale` を足したモデルの写しで解析する（対数メルの床の高さ。v7 からのモデルの形。2026-12-23）。
 - ステムと結果は、名前に日本語の入ったフォルダに置く（Windows で、日本語のパスをそのまま扱えることも確かめる）。
 - `--stems-dir data/egmd_stems`（`drums.wav` のあるフォルダの集まり）を付けると、本物の録音でも比べる
   （`--max-stems` 本、頭から `--stem-seconds` 秒）。
@@ -44,7 +45,7 @@ from analyze_parity import compare_kit_folders, compare_result_files  # noqa: E4
 from drumeval.analyzer import analyze, save_analysis  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
-from transcribe_parity import DEFAULT_MODEL, level_model, make_stem  # noqa: E402
+from transcribe_parity import DEFAULT_MODEL, level_model, make_stem, scale_model  # noqa: E402
 
 SUBFOLDER = "日本語のフォルダ"  # ステムと結果を置く所（日本語のパスを通す）
 # (種類_周波数, 形式, 秒, ファイルの種類)。32 bit の整数は、単精度を経由する読み方だと下の桁が落ちる形式
@@ -52,6 +53,8 @@ SYNTH_STEMS = (("mono_44100", "PCM_16", 16.0, "wav"), ("stereo_48000", "PCM_24",
                ("mono_32000", "PCM_32", 8.0, "wav"), ("stereo_44100", "PCM_16", 8.0, "flac"))
 # 入力の音量をそろえる経路のステム: (名前, 元にする形, 形式, 秒, ファイルの種類, 音量の倍率)。モデルは、json に input_level を足した写し
 LEVEL_STEM = ("quiet_mono_44100", "mono_44100", "PCM_24", 8.0, "wav", 0.05)
+# 対数メルの床の高さの経路のステム（同じ形）。モデルは、json の features に log_scale を足した写し
+SCALE_STEM = ("wide_stereo_48000", "stereo_48000", "PCM_16", 8.0, "wav", 0.3)
 
 
 def python_reference(wav: Path, model: Path, out_dir: Path) -> dict:
@@ -82,7 +85,19 @@ def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_ste
     if [(h.cls, h.time) for h in transcribe_onnx(quiet, sr, levelled)] == [(h.cls, h.time) for h in transcribe_onnx(quiet, sr, model)]:
         print(f"{name}: 音量をそろえても、採譜の打点が変わらない（検査になっていない）")
         return 1
-    stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1]), "model": str(levelled)})
+    stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1]), "model": str(levelled),
+                  "model_note": "入力の音量をそろえるモデル（json の input_level）"})
+    # json の features に log_scale のあるモデルの写しで解析する（対数メルの床の高さ。採譜の答えが、元のモデルと変わるステム）
+    name, base, subtype, seconds, ext, scale = SCALE_STEM
+    x, sr = make_stem(base, seconds, seed + 115)
+    sf.write(folder / f"{name}.{ext}", scale * x, sr, subtype=subtype)
+    wide = scale_model(work, model)
+    y, _ = load_mono(str(folder / f"{name}.{ext}"), None)
+    if [(h.cls, h.time) for h in transcribe_onnx(y, sr, wide)] == [(h.cls, h.time) for h in transcribe_onnx(y, sr, model)]:
+        print(f"{name}: log_scale を変えても、採譜の打点が変わらない（検査になっていない）")
+        return 1
+    stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1]), "model": str(wide),
+                  "model_note": "対数メルの床を変えたモデル（json の features.log_scale）"})
     if stems_dir is not None:  # 本物の録音（評価用のステムのフォルダ）。頭から切って、元と同じ形式で書く
         for d in sorted(p for p in stems_dir.iterdir() if (p / "drums.wav").exists())[:max_stems]:
             subtype = sf.info(str(d / "drums.wav")).subtype
@@ -104,7 +119,7 @@ def compare(work: Path, stem: dict) -> tuple[bool, str]:
     name = stem["name"]
     py_dir, cpp_dir = work / SUBFOLDER / f"python_{name}", work / SUBFOLDER / f"cpp_{name}"
     lines = [f"{stem['file']}: {stem['seconds']:.1f} 秒、{stem['sr']} Hz、{stem['channels']} ch、{stem['subtype']}"
-             + ("、入力の音量をそろえるモデル（json の input_level）" if stem.get("model") else "")]
+             + (f"、{stem.get('model_note') or 'モデルの写し'}" if stem.get("model") else "")]
     problems: list[str] = []
     for found, line in (compare_kit_folders(py_dir, cpp_dir), compare_result_files(py_dir, cpp_dir)):
         problems += found

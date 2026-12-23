@@ -40,6 +40,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit, transcription_scores  # noqa: E402
 from drumeval.align import EGMD_HEAD_RAMP_SEC  # noqa: E402
+from drumeval.augment import augment_meta  # noqa: E402
+from drumeval.egmd import AUGMENTERS  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, FeatureConfig, frame_targets, log_mel, pick_hits  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
 from drumeval.synth import render  # noqa: E402
@@ -220,16 +222,37 @@ def load_eval_examples(tracks, cfg: FeatureConfig, seconds: float) -> list[tuple
     return examples
 
 
+def chunk_loader(dataset, batch: int, workers: int, context: str | None = None):
+    """学習の区間を配る DataLoader。**ワーカーは、エポックごとに作り直す**（`persistent_workers` を使わない）。
+
+    区間の位置と増強は、データセットの `set_epoch` の番号で決まる。ワーカーは、作られたときのデータセットの写しを持つので、
+    使い回すと、後から変えた番号が届かない。どのエポックも、最初のエポックと同じ区間・同じ増強になる
+    （2026-12-23 に見つけた。v6 までの学習は、この状態だった ＝ モデルの json に `new_chunks_each_epoch` が無い）。
+    作り直すと、エポックの初めに、ワーカーの立ち上げ（と、生音のキットの読み込み）の分だけ待つ。
+    `context` は、テストが Windows と同じ始め方（spawn）を試すためのもの。
+    """
+    from torch.utils.data import DataLoader
+
+    return DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=workers, drop_last=True,
+                      multiprocessing_context=context if workers > 0 else None)
+
+
 def train_egmd(args) -> int:
     import torch
     import torch.nn.functional as F
-    from torch.utils.data import DataLoader
 
     from drumeval.egmd import CLASSES5, EGMDChunks, collect_bleed_files, read_index
     from drumeval.model import DrumCRNN
 
     classes = CLASSES5
-    cfg = FeatureConfig(n_mels=args.n_mels)
+    # 一晩かかる学習なので、おかしい設定は、始める前に止める
+    if not args.log_scale > 0:
+        print(f"--log-scale は 0 より大きい値にする: {args.log_scale}", file=sys.stderr)
+        return 1
+    if args.sample_kits and not (0.0 <= args.sample_kit_ratio and args.synthetic_ratio + args.sample_kit_ratio <= 1.0):
+        print(f"--sample-kit-ratio は 0 以上で、--synthetic-ratio との和を 1 以下にする: {args.sample_kit_ratio} ＋ {args.synthetic_ratio}", file=sys.stderr)
+        return 1
+    cfg = FeatureConfig(n_mels=args.n_mels, log_scale=args.log_scale)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     device = pick_device(args.device)
@@ -274,12 +297,40 @@ def train_egmd(args) -> int:
     bleed = collect_bleed_files(args.bleed_dir) if args.bleed_dir else []
     kits = sorted({t.kit for t in train})
     print(f"E-GMD: 学習 {len(train)} 本（キット {len(kits)} 種）、検証 {len(val)} 本、にじみ用の音声 {len(bleed)} 本、device={device}", flush=True)
+    # 生音のキット（1 打ずつ録った音。`drumeval.samplekit`）で、E-GMD の演奏を鳴らした区間を混ぜる
+    sample_kit_names: list[str] = []
+    if args.sample_kits:
+        from drumeval.samplekit import kit_names
+
+        held = [k.strip() for k in (args.sample_kit_holdout or "").split(",") if k.strip()]
+        found = kit_names(args.sample_kits)
+        unknown = [k for k in held if k not in found]
+        if unknown or not found:
+            print(f"--sample-kits に、キットが見つからない: {args.sample_kits}（見つかったキット: {found}、--sample-kit-holdout に無い名前: {unknown}）\n"
+                  "  先に python analysis/fetch_stemgmd_single_hits.py を走らせる", file=sys.stderr)
+            return 1
+        sample_kit_names = [k for k in found if k not in held]
+        print(f"生音のキット: {len(sample_kit_names)} 種（{'、'.join(sample_kit_names)}）を、区間の {args.sample_kit_ratio:g} に使う"
+              + (f"。使わないキット: {'、'.join(held)}" if held else ""), flush=True)
 
     ds = EGMDChunks(train, cfg, chunk_sec=args.seconds, chunks_per_track=args.chunks_per_track, bleed_files=bleed,
-                    do_augment=not args.no_augment, classes=classes, seed=args.seed, synthetic_ratio=args.synthetic_ratio)
-    dl = DataLoader(ds, batch_size=args.batch, shuffle=True, num_workers=args.workers, drop_last=True,
-                    persistent_workers=args.workers > 0)
+                    do_augment=not args.no_augment, classes=classes, seed=args.seed, synthetic_ratio=args.synthetic_ratio,
+                    augmenter=args.augment, sample_kits=args.sample_kits if sample_kit_names else None,
+                    sample_kit_ratio=args.sample_kit_ratio if sample_kit_names else 0.0, sample_kit_names=sample_kit_names or None)
+    dl = chunk_loader(ds, args.batch, args.workers)
     model = DrumCRNN(cfg.n_mels, len(classes), hidden=args.hidden, pools=args.pools, delta=not args.no_delta, layers=args.layers).to(device)
+    init_note = ""
+    if args.init_from:
+        # 前のモデルの重みから続ける（対数メルの設定とモデルの形が同じときだけ）
+        ck0 = torch.load(str(args.init_from), map_location=device)
+        if FeatureConfig(**ck0["features"]) != cfg or tuple(ck0["classes"]) != tuple(classes):
+            print(f"--init-from のモデルは、対数メルの設定か種類が違うので、続きから学習できない: {ck0['features']}、{ck0['classes']}\n"
+                  f"  いまの設定: {cfg.__dict__}、{list(classes)}", file=sys.stderr)
+            return 1
+        weights0 = ck0.get("weights", "raw") if args.init_weights == "auto" else args.init_weights
+        model.load_state_dict(ck0["ema_state_dict"] if weights0 == "ema" and "ema_state_dict" in ck0 else ck0["state_dict"])
+        init_note = f"、初期値 {Path(args.init_from).name}（{weights0}）"
+        print(f"初期値: {args.init_from}（{weights0} の重み、エポック {ck0.get('epoch')}）", flush=True)
     # 重みの移動平均（EMA）。エポック間の揺れを抑え、検証と test の差を小さくする
     import copy
 
@@ -317,7 +368,9 @@ def train_egmd(args) -> int:
     log_path = out.with_suffix(".log.txt")
     log_path.write_text(f"E-GMD: 学習 {len(train)} 本（キット {len(kits)} 種）、検証 {len(val)} 本、にじみ用の音声 {len(bleed)} 本、"
                         f"合成の混ぜ込み {args.synthetic_ratio:g}、hidden {args.hidden}、layers {args.layers}、n_mels {args.n_mels}、pools {args.pools}、"
-                        f"delta {not args.no_delta}、EMA {args.ema}、batch {args.batch}、epochs {args.epochs}、lr {args.lr}\n", encoding="utf-8")
+                        f"delta {not args.no_delta}、EMA {args.ema}、batch {args.batch}、epochs {args.epochs}、lr {args.lr}、"
+                        f"増強 {'なし' if args.no_augment else args.augment}、対数メルの log_scale {cfg.log_scale:g}、区間 {args.seconds:g} 秒、"
+                        f"生音のキット {len(sample_kit_names)} 種 × {args.sample_kit_ratio if sample_kit_names else 0:g}{init_note}\n", encoding="utf-8")
 
     def log(msg: str) -> None:
         print(msg, flush=True)
@@ -368,7 +421,8 @@ def train_egmd(args) -> int:
             chosen = ema if best_name == "ema" else model
             torch.save(ckpt, out.with_suffix(".best.pt"))  # 最良エポック（ONNX と同じ重み。微調整の初期値に使う）
             export_onnx(chosen, cfg, classes, out, best_thr,
-                        {"trained_on": "E-GMD (CC BY 4.0)" + (f" + synthetic {args.synthetic_ratio:g}" if args.synthetic_ratio else ""),
+                        {"trained_on": "E-GMD (CC BY 4.0)" + (f" + synthetic {args.synthetic_ratio:g}" if args.synthetic_ratio else "")
+                                       + (f" + StemGMD single hits (CC BY 4.0) {args.sample_kit_ratio:g}" if sample_kit_names else ""),
                          "epochs": epoch, "train_tracks": len(train), "kits": len(kits), "hidden": args.hidden, "layers": args.layers, "pools": args.pools,
                          "delta": not args.no_delta, "weights": best_name, "ema": args.ema,
                          "bleed_files": len(bleed), "bleed_dir": str(args.bleed_dir or ""),  # にじみに使った音の出どころ（製品に入れるモデルは権利の明確な音だけ。R3）
@@ -377,6 +431,14 @@ def train_egmd(args) -> int:
                          # 音の頭の打の正解の読み方: 最初の打からこの長さの間で、ずれが 0 から全部まで付く（`align.shifted_time`。v6 までは、全部の打に足した ＝ この項目が無い）
                          "label_head_ramp_ms": round(EGMD_HEAD_RAMP_SEC * 1000.0, 3),
                          "egmd_note_map": "54=hihat, 56=cymbal",  # E-GMD のタンバリン（54）とカウベル（56）も正解に数えた（v5 までは数えていない）
+                         # 増強の版（v6 までは、この項目が無い ＝ "v6" と同じ）。v7 は、圧縮・リミッターと、最大値を決まった範囲にそろえる（`drumeval.augment`）
+                         "augment": "none" if args.no_augment else args.augment,
+                         # エポックごとに、区間の位置と増強が変わる（`chunk_loader`。v6 までは、ワーカーにエポックの番号が届かず、どのエポックも同じ区間だった ＝ この項目が無い）
+                         "new_chunks_each_epoch": True,
+                         **(augment_meta() if args.augment == "v7" and not args.no_augment else {}),
+                         **({"init_from": Path(args.init_from).name} if args.init_from else {}),
+                         # 生音のキットで鳴らした区間（StemGMD の 1 打ずつの音、CC BY 4.0）。使ったキットの名前と、区間に占める割合
+                         **({"sample_kits": sample_kit_names, "sample_kit_ratio": args.sample_kit_ratio} if sample_kit_names else {}),
                          "val_m0_1": best_m0, "val_scores": {str(k): v for k, v in scores.items()}, "seed": args.seed})
             model.to(device)
     log(f"終了。最良の検証 M0-1 {best_m0:.3f}（しきい値 {best_thr}）。モデル: {out}。ログ: {log_path}")
@@ -470,7 +532,7 @@ def finetune_one(args, songs, holdout_id: str | None, egmd_train, egmd_val, blee
     """`holdout_id` 以外の曲で微調整し、`holdout_id` で前後を測る。返り値: 前後の採点と出力先。"""
     import torch
     import torch.nn.functional as F
-    from torch.utils.data import ConcatDataset, DataLoader
+    from torch.utils.data import ConcatDataset
 
     from drumeval.egmd import EGMDChunks, estimate_offset, load_audio
     from drumeval.stems import StemChunks, song_examples
@@ -535,8 +597,7 @@ def finetune_one(args, songs, holdout_id: str | None, egmd_train, egmd_val, blee
     if egmd_train:
         parts.append(_WithMask(EGMDChunks(egmd_train, cfg, chunk_sec=args.seconds, chunks_per_track=args.chunks_per_track, bleed_files=bleed,
                                           do_augment=not args.no_augment, classes=classes, seed=args.seed, synthetic_ratio=args.synthetic_ratio), len(classes)))
-    dl = DataLoader(ConcatDataset(parts), batch_size=args.batch, shuffle=True, num_workers=args.workers, drop_last=True,
-                    persistent_workers=args.workers > 0)
+    dl = chunk_loader(ConcatDataset(parts), args.batch, args.workers)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     total_steps = max(len(dl) * args.epochs, 1)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=total_steps, pct_start=0.3)
@@ -716,12 +777,22 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-delta", action="store_true", help="対数メルの時間差分のチャンネルを使わない（v4 から既定で使う）")
     ap.add_argument("--val-seconds", type=float, default=30.0)
     ap.add_argument("--no-augment", action="store_true")
+    ap.add_argument("--augment", default="v6", choices=AUGMENTERS,
+                    help="増強の版（E-GMD のとき）。v6: 音量 −12〜+6 dB、EQ、にじみ、雑音、飽和、短い残響。v7: それに、圧縮・リミッターと、最大値を −30〜+6 dBFS にそろえる")
+    ap.add_argument("--sample-kits", default=None, metavar="DIR",
+                    help="1 打ずつ録った生音のキットのフォルダ（fetch_stemgmd_single_hits.py が置く data/stemgmd_single_hits）。指定すると、E-GMD の演奏をこの音で鳴らした区間を混ぜる")
+    ap.add_argument("--sample-kit-ratio", type=float, default=0.3, help="生音のキットで鳴らした区間の割合（--sample-kits のとき）")
+    ap.add_argument("--sample-kit-holdout", default=None, help="学習に使わないキットの名前（コンマ区切り。そのキットの曲で、見ていないキットでの精度を測るため）")
+    ap.add_argument("--log-scale", type=float, default=1000.0,
+                    help="対数メルの log(1 + log_scale × メルのパワー) の log_scale（E-GMD のとき。v6 までは 1000。モデルの json の features に書く）")
     ap.add_argument("--synthetic-ratio", type=float, default=0.15, help="E-GMD の区間の代わりに合成音（電子系のキックを含む）を返す割合（E-GMD のとき）")
     # 微調整（実ステムの疑似ラベル）
     ap.add_argument("--finetune-stems", default=None, metavar="DIR",
                     help="評価用ステムのフォルダ（data/stems）。run_eval.py が書いた hits_pseudo.csv（か正解の hits.csv／.mid）のある曲で、"
                          "--init-from のモデルを短く学習し直す。--egmd を併せて渡すと E-GMD の区間も混ぜる（忘れ防止。--max-tracks 本、既定 200）")
-    ap.add_argument("--init-from", default=None, help="初期値のチェックポイント（train_egmd の .best.pt か .pt）。微調整では必須")
+    ap.add_argument("--init-from", default=None,
+                    help="初期値のチェックポイント（train_egmd の .best.pt か .pt）。微調整では必須。--egmd だけのときは、その重みから続けて学習する"
+                         "（製品に入れるモデルの初期値にできるのは、製品に入れられるモデル ＝ v6 から、だけ。json の init_from に名前が残る）")
     ap.add_argument("--init-weights", default="auto", choices=("auto", "raw", "ema"), help="チェックポイントの生の重みか EMA か（auto は学習時に選ばれた方）")
     ap.add_argument("--holdout", default=None, help="評価に回す曲 ID（コンマ区切り）。all なら曲ごとに leave-one-out。省略すると全曲で学習（当てはまりだけ出る）")
     ap.add_argument("--song-ids", default=None, help="微調整に使う曲 ID をコンマ区切りで絞る（省略で全曲）")

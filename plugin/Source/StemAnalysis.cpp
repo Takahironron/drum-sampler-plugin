@@ -46,8 +46,10 @@ namespace drum
             info.features.numMels = static_cast<int> (features.getProperty ("n_mels", info.features.numMels));
             info.features.fMin = static_cast<double> (features.getProperty ("f_min", info.features.fMin));
             info.features.fMax = static_cast<double> (features.getProperty ("f_max", info.features.fMax));
+            info.features.logScale = static_cast<double> (features.getProperty ("log_scale", info.features.logScale));
         }
-        if (info.features.sampleRate <= 0 || info.features.fftSize <= 0 || info.features.hop <= 0 || info.features.numMels <= 0)
+        if (info.features.sampleRate <= 0 || info.features.fftSize <= 0 || info.features.hop <= 0 || info.features.numMels <= 0
+            || ! (info.features.logScale > 0.0))
         {
             error = utf8 ("採譜モデルの json の features がおかしい: ") + jsonFile.getFullPathName();
             return false;

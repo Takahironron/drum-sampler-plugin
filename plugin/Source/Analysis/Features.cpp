@@ -260,7 +260,7 @@ namespace drum::analysis
                 const double* w = fb.data() + static_cast<size_t> (m) * static_cast<size_t> (numBins);
                 for (int k = first[static_cast<size_t> (m)]; k <= last[static_cast<size_t> (m)]; ++k)
                     acc += w[k] * power[static_cast<size_t> (k)];
-                row[m] = static_cast<float> (std::log1p (1000.0 * acc));
+                row[m] = static_cast<float> (std::log1p (config.logScale * acc));
             }
         }
         return out;

@@ -255,7 +255,7 @@ def estimate_offset(x: np.ndarray, sr: int, hits: list[Hit], cfg: FeatureConfig,
 
 
 def augment(x: np.ndarray, sr: int, rng: np.random.Generator, bleed_files: list[Path] | None = None) -> np.ndarray:
-    """学習用の増強。入力はモノラル float32。"""
+    """学習用の増強（v6 まで）。入力はモノラル float32。v7 からは `drumeval.augment.augment_v7`（圧縮・リミッター・広い音量）。"""
     y = x.astype(np.float64)
     # 音量
     y *= 10 ** (rng.uniform(-12.0, 6.0) / 20)
@@ -306,6 +306,9 @@ def augment(x: np.ndarray, sr: int, rng: np.random.Generator, bleed_files: list[
     return y.astype(np.float32)
 
 
+AUGMENTERS = ("v6", "v7")  # 増強の版（`EGMDChunks` の `augmenter`、`train_transcriber.py --augment`）
+
+
 class EGMDChunks:
     """E-GMD のトラックから、決まった長さの区間を切り出して (対数メル, 打点のフレーム) を返す。
 
@@ -314,8 +317,30 @@ class EGMDChunks:
 
     def __init__(self, tracks: list[Track], cfg: FeatureConfig, chunk_sec: float = 8.0, chunks_per_track: int = 2,
                  bleed_files: list[Path] | None = None, do_augment: bool = True, classes: tuple[str, ...] = CLASSES5, seed: int = 0,
-                 synthetic_ratio: float = 0.0):
-        """`synthetic_ratio`: この割合で、E-GMD の区間の代わりに合成音（`drumeval.synth`、電子系のキックを含む）の区間を返す。"""
+                 synthetic_ratio: float = 0.0, augmenter: str = "v6", sample_kits: str | Path | None = None,
+                 sample_kit_ratio: float = 0.0, sample_kit_names: list[str] | None = None):
+        """`synthetic_ratio`: この割合で、E-GMD の区間の代わりに合成音（`drumeval.synth`、電子系のキックを含む）の区間を返す。
+
+        `sample_kits`／`sample_kit_ratio`: この割合で、E-GMD の音の代わりに、そのトラックの演奏（MIDI）を、1 打ずつ録った生音のキット
+        （`drumeval.samplekit`。フォルダは `sample_kits`）で鳴らした音を返す。`sample_kit_names` で、使うキットを絞れる（省略で全部）。
+
+        `augmenter`: 増強の版。"v6" は `augment`（音量 −12〜+6 dB、EQ、にじみ、雑音、飽和、短い残響）、"v7" は `drumeval.augment.augment_v7`
+        （それに、圧縮・リミッターと、最大値を −30〜+6 dBFS にそろえる）。
+        """
+        if augmenter not in AUGMENTERS:
+            raise ValueError(f"増強の版が分からない: {augmenter}（{'、'.join(AUGMENTERS)} のどれか）")
+        self.augmenter = augmenter
+        self.sample_kits = Path(sample_kits) if sample_kits else None
+        self.sample_kit_ratio = sample_kit_ratio if self.sample_kits else 0.0
+        self.sample_kit_names: list[str] = []
+        if self.sample_kit_ratio > 0:
+            from .samplekit import kit_names
+
+            found = kit_names(self.sample_kits)
+            self.sample_kit_names = [k for k in found if sample_kit_names is None or k in sample_kit_names]
+            if not self.sample_kit_names:
+                raise ValueError(f"1 打ずつの音のキットが見つからない: {self.sample_kits}（<キット>/kick-0.wav … の形。見つかったキット: {found}）")
+        self._kit_cache: dict = {}
         self.synthetic_ratio = synthetic_ratio
         self.tracks = tracks
         self.cfg = cfg
@@ -339,12 +364,42 @@ class EGMDChunks:
             self._hits_cache[tr.midi] = track_hits(tr)
         return self._hits_cache[tr.midi]
 
+    def render_with_sample_kit(self, hits: list[Hit], start: float, n: int, rng: np.random.Generator) -> np.ndarray:
+        """トラックの演奏を、生音のキットの音で鳴らす（`start` 秒から `n` サンプル）。
+
+        半分は 1 つのキットで、半分はパートごとに別のキットから取って鳴らす。パートごとの音量も ±5 dB 揺らす（キットの中の釣り合い）。
+        """
+        from .samplekit import MAX_SAMPLE_SEC, PIECES, load_kit, render_hits
+
+        def kit(name: str):
+            if name not in self._kit_cache:
+                self._kit_cache[name] = load_kit(self.sample_kits, name, self.cfg.sr)
+            return self._kit_cache[name]
+
+        names = self.sample_kit_names
+        if rng.random() < 0.5:
+            kits = kit(names[int(rng.integers(len(names)))])
+        else:
+            kits = {p: kit(names[int(rng.integers(len(names)))]) for p in PIECES}
+        gains = {p: float(rng.uniform(-5.0, 5.0)) for p in PIECES}
+        near = [h for h in hits if start - MAX_SAMPLE_SEC <= h.time < start + n / self.cfg.sr]  # 前の打の余韻も入れる
+        return render_hits(kits, near, n, self.cfg.sr, start_sec=start, rng=rng, piece_gain_db=gains)
+
+    def rng_of(self, i: int) -> np.random.Generator:
+        """区間 i の乱数（区間の出どころ、位置、増強を決める）。種・エポック・番号の 3 つを、そのまま乱数の種にする。
+
+        2026-12-23 までは、種 × 1,000,003 ＋ エポック × 7,919 ＋ 番号 だった。区間が 7,919 個より多いと（v6 は 16,000 個）、
+        エポック e の i 番と、エポック e−1 の i＋7,919 番が、同じ乱数の並び ＝ 同じ増強の設定になる。
+        """
+        return np.random.default_rng([self.seed, self.epoch, i])
+
     def __getitem__(self, i: int):
         import torch
 
-        rng = np.random.default_rng((self.seed * 1_000_003 + self.epoch * 7_919 + i) % (2**32))
+        rng = self.rng_of(i)
         n = int(self.chunk_sec * self.cfg.sr)
-        if self.synthetic_ratio > 0 and rng.random() < self.synthetic_ratio:
+        source = rng.random() if self.synthetic_ratio > 0 or self.sample_kit_ratio > 0 else 1.0  # 区間の出どころ（合成／生音のキット／E-GMD）
+        if source < self.synthetic_ratio:
             from .synth import random_pattern, render
 
             hits = random_pattern(rng, self.chunk_sec)
@@ -354,11 +409,19 @@ class EGMDChunks:
             tr = self.tracks[i % len(self.tracks)]
             dur = tr.duration or sf.info(str(tr.audio)).duration
             start = float(rng.uniform(0.0, max(dur - self.chunk_sec, 0.0)))
-            x = load_audio(tr.audio, self.cfg.sr, start, self.chunk_sec)
-            x = np.pad(x, (0, max(n - x.size, 0)))[:n]
+            if source < self.synthetic_ratio + self.sample_kit_ratio:
+                x = self.render_with_sample_kit(self.hits_of(tr), start, n, rng)
+            else:
+                x = load_audio(tr.audio, self.cfg.sr, start, self.chunk_sec)
+                x = np.pad(x, (0, max(n - x.size, 0)))[:n]
             hits = [Hit(h.time - start, h.cls, h.velocity) for h in self.hits_of(tr) if 0.0 <= h.time - start < self.chunk_sec]
         if self.do_augment:
-            x = augment(x, self.cfg.sr, rng, self.bleed_files)
+            if self.augmenter == "v7":
+                from .augment import augment_v7
+
+                x = augment_v7(x, self.cfg.sr, rng, self.bleed_files)
+            else:
+                x = augment(x, self.cfg.sr, rng, self.bleed_files)
         feat = log_mel(x, self.cfg)
         y = frame_targets(hits, feat.shape[0], self.cfg, self.classes)
         return torch.from_numpy(feat), torch.from_numpy(y)

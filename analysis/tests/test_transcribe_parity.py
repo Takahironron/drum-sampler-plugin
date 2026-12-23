@@ -53,13 +53,28 @@ def test_make_and_check(tmp_path, capsys):
     assert gains["loud_44100"] < 0.25 and gains["quiet_48000"] > 10.0  # 大きい音は下げ、小さい音は上げる
     assert not bool(ref["levelled"]) and float(ref["gain"]) == 1.0  # 元のモデル（json に input_level が無い）は、そろえない
 
-    def check(level_changes: dict | None = None, **changes) -> int:
+    # 対数メルの床の高さの経路: json の features に log_scale を足したモデルの写しと、音量の違う 2 本のステム
+    scale_dir = work / transcribe_parity.SCALE_DIR
+    scale_names = [name for name, _, _ in transcribe_parity.SCALE_STEMS]
+    assert {f"{n}.wav" for n in scale_names} <= {p.name for p in scale_dir.iterdir()}
+    meta = json.loads((scale_dir / "crnn_synth_v0_wide.json").read_text(encoding="utf-8"))
+    assert meta["features"]["log_scale"] == transcribe_parity.SCALE_VALUE and meta["features"]["n_mels"] == 64
+    assert "log_scale" not in json.loads(transcribe_parity.DEFAULT_MODEL.with_suffix(".json").read_text(encoding="utf-8"))["features"]  # 元のモデルには無い
+    # 小さい音（−40 dBFS）は、1000 のままだと、ほぼパワーに比例する区間（値が 0.1 より小さい）。1e6 なら、対数の区間に入る
+    wide = np.load(scale_dir / "python_wide_quiet_48000.npz")
+    plain = transcribe_parity.python_reference(scale_dir / "wide_quiet_48000.wav", transcribe_parity.DEFAULT_MODEL)
+    assert float(plain["features"].max()) < 0.1 and float(wide["features"].max()) > 1.5
+
+    def check(level_changes: dict | None = None, scale_changes: dict | None = None, **changes) -> int:
         for name in transcribe_parity.STEMS:
             _write_like_cpp(work, name)
         for name in level_names:
             _write_like_cpp(level_dir, name)
+        for name in scale_names:
+            _write_like_cpp(scale_dir, name)
         _write_like_cpp(work, "mono_96000", **changes)
         _write_like_cpp(level_dir, "quiet_48000", **(level_changes or {}))
+        _write_like_cpp(scale_dir, "wide_quiet_48000", **(scale_changes or {}))
         code = transcribe_parity.main(["check", str(work)])
         capsys.readouterr()
         return code
@@ -74,6 +89,8 @@ def test_make_and_check(tmp_path, capsys):
     assert check(level_changes={"level_input": False}) == 1  # C++ が、音量をそろえていない
     assert check(level_changes={"feature_shift": 1e-2}) == 1
     assert check(level_input=True) == 1  # json に input_level が無いのに、C++ がそろえた
+    assert check(scale_changes={"feature_shift": 1e-2}) == 1  # log_scale のあるモデルで、対数メルが違う
+    assert check(scale_changes={"drop_hit": True}) == 1
     # C++ の出力が無い
     for p in (work / "cpp_mono_16000").iterdir():
         p.unlink()

@@ -44,6 +44,8 @@ def load_meta(onnx_path: str | Path) -> tuple[FeatureConfig, tuple[str, ...], fl
     """返り値のしきい値は、json に `thresholds`（種類別）があればその辞書、無ければ `threshold`（1 つ）。"""
     meta = json.loads(Path(onnx_path).with_suffix(".json").read_text(encoding="utf-8"))
     cfg = FeatureConfig(**meta["features"])
+    if not cfg.log_scale > 0:  # 対数メルの log(1 + log_scale × パワー)。C++（`readModelInfo`）も、0 以下なら止まる
+        raise ValueError(f"採譜モデルの json の features.log_scale がおかしい: {cfg.log_scale!r}（{Path(onnx_path).with_suffix('.json')}）")
     thr = meta.get("thresholds") or float(meta.get("threshold", 0.5))
     return cfg, tuple(meta["classes"]), thr
 

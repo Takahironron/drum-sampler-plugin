@@ -16,7 +16,8 @@
 出す表:
 1. 曲ごとの音量（最大値、p95 ＝ 約 10 ms ごとの RMS の上から 5% の値）と、M0-1（そのまま／音量をそろえたとき）。
 2. 入力の条件ごとの F（モデルのしきい値）。条件は、そのまま、一律に下げる（`gain:-12`）、最大値をそろえる（`peak:-15`）、
-   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。
+   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。`squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
+   そろえる（録ったままのドラムを、曲から分けたステムの音に寄せる。正解つきの標本で、圧縮した音での崩れ方を見る。2026-12-23）。
 3. しきい値ごとの F（`--sweep-at` の条件ごと。既定は、そのまま・`peak:-15`・`p95:-30`）。
 
 入力の音量をそろえる処理は、モデルの `.json` の `input_level`（最大値をそろえる。`drumeval.infer`）で、プラグインにも入っている
@@ -35,6 +36,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import transcription_scores  # noqa: E402
+from drumeval.augment import compressor, limiter, set_peak  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
 from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
@@ -44,6 +46,10 @@ from stft_distance import load_mono  # noqa: E402
 DEFAULT_CONDITIONS = ("gain:0", "gain:-6", "gain:-12", "gain:-18", "peak:-9", "peak:-12", "peak:-15", "peak:-18", "peak:-21",
                       "p95:-24", "p95:-27", "p95:-30", "p95:-33")
 DEFAULT_SWEEP_AT = ("gain:0", "peak:-15", "p95:-30")
+# `squash:<dBFS>` の条件の圧縮: コンプ（比 4:1、しきい値は p95 の 12 dB 下、RMS の時定数 10 ms）→ リミッター（最大値の 6 dB 下が天井）。
+# 録ったままのドラム（E-GMD、StemGMD）を、曲から分けたステムの音（区分 A は、最大値と p95 の差の中央が 9 dB。この圧縮で、StemGMD の標本は
+# 13.2 → 8.2 dB、E-GMD の標本は 16.8 → 11.8 dB になる）に寄せる。部品は `drumeval.augment`
+SQUASH = {"threshold_below_p95_db": 12.0, "ratio": 4.0, "limiter_db": 6.0}
 
 
 def condition_gain(x: np.ndarray, hop: int, cond: str) -> float:
@@ -55,10 +61,20 @@ def condition_gain(x: np.ndarray, hop: int, cond: str) -> float:
     return input_gain(x, hop, cond)
 
 
+def condition_apply(x: np.ndarray, sr: int, hop: int, cond: str) -> np.ndarray:
+    """条件を掛けた音を返す。`squash:0` は、圧縮（下の `SQUASH`）してから、最大値を 0 dBFS にそろえる。ほかは、係数を掛けるだけ。"""
+    kind, sep, value = cond.partition(":")
+    if kind == "squash" and sep:
+        return set_peak(limiter(compressor(x, sr, SQUASH["threshold_below_p95_db"], SQUASH["ratio"]), sr, SQUASH["limiter_db"]), float(value))
+    return x * condition_gain(x, hop, cond)
+
+
 def condition_name(cond: str) -> str:
     kind, _, value = cond.partition(":")
     if kind == "gain":
         return "そのまま" if float(value) == 0.0 else f"{float(value):+g} dB"
+    if kind == "squash":
+        return f"圧縮して、最大値を {float(value):g} dBFS に"
     return cond
 
 
@@ -111,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seconds", type=float, default=60.0, help="1 曲で使う長さ（秒）")
     ap.add_argument("--only", default=None, help="曲 ID をコンマ区切りで指定すると、その曲だけ測る（例: a01,a07）")
     ap.add_argument("--conditions", default=",".join(DEFAULT_CONDITIONS),
-                    help="表 2 の入力の条件（コンマ区切り）。gain:-12 = 一律に 12 dB 下げる、peak:-15 = 最大値を −15 dBFS に、p95:-30 = p95 を −30 dBFS に")
+                    help="表 2 の入力の条件（コンマ区切り）。gain:-12 = 一律に 12 dB 下げる、peak:-15 = 最大値を −15 dBFS に、p95:-30 = p95 を −30 dBFS に、"
+                         "squash:0 = 圧縮（コンプ ＋ リミッター）してから、最大値を 0 dBFS に")
     ap.add_argument("--sweep-at", default=",".join(DEFAULT_SWEEP_AT), help="表 3（しきい値ごとの F）を出す入力の条件（コンマ区切り）")
     args = ap.parse_args(argv)
 
@@ -121,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         conditions.insert(0, "gain:0")  # 「そのまま」は、いつも出す（比べる相手）
     try:
         for c in (*conditions, *sweep_at):
-            condition_gain(np.ones(4), 2, c)
+            condition_apply(np.ones(4), 100, 2, c)
     except ValueError as e:
         print(f"条件の書き方が違う: {e}", file=sys.stderr)
         return 2
@@ -150,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         audio.append(np.asarray(resample_to(x, sr, cfg.sr), dtype=np.float64))
 
     def probabilities(cond: str) -> list[np.ndarray]:
-        return [sess.run(None, {in_name: log_mel(x * condition_gain(x, cfg.hop, cond), cfg)[None]})[0][0] for x in audio]
+        return [sess.run(None, {in_name: log_mel(condition_apply(x, cfg.sr, cfg.hop, cond), cfg)[None]})[0][0] for x in audio]
 
     def tally(probs: list[np.ndarray], threshold) -> Tally:
         t = Tally(classes)

@@ -183,6 +183,39 @@ def test_sweep_tool_writes_tables(tmp_path):
     assert "| そのまま |" in md and "| -6 dB |" in md and "| peak:-15 |" in md and "| モデルの値 |" in md
 
 
+def test_sweep_tool_can_squash_the_input(tmp_path):
+    """`squash:<dBFS>`: コンプとリミッターを掛けてから、最大値をそろえる（録ったままのドラムを、曲から分けたステムの音に寄せる）。"""
+    pytest.importorskip("onnxruntime")
+    import sweep_transcription
+    from drumeval.infer import level_db
+
+    # 大きい打（0.5 秒ごと）と、その間の小さい打
+    sr = 22050
+    rng = np.random.default_rng(0)
+    x = np.zeros(2 * sr)
+    for k in range(4):
+        i, n = int((0.5 * k + 0.02) * sr), int(0.2 * sr)
+        x[i: i + n] += 0.8 * np.exp(-np.arange(n) / (0.040 * sr)) * np.sin(2 * np.pi * 180 * np.arange(n) / sr)
+        j, m = int((0.5 * k + 0.27) * sr), int(0.08 * sr)
+        x[j: j + m] += 0.02 * rng.standard_normal(m) * np.exp(-np.arange(m) / (0.015 * sr))
+    y = sweep_transcription.condition_apply(x, sr, 220, "squash:-3")
+    assert abs(level_db(y, 220, "peak") + 3.0) < 1e-6
+
+    def loud_minus_quiet(v):  # 大きい打と小さい打の、音量の差（dB）
+        loud, quiet = v[int(0.02 * sr): int(0.07 * sr)], v[int(0.27 * sr): int(0.30 * sr)]
+        return 10.0 * np.log10(np.mean(loud**2) / np.mean(quiet**2))
+
+    assert loud_minus_quiet(y) < loud_minus_quiet(x) - 6.0  # 大きい打と小さい打の差が縮む
+    assert np.allclose(sweep_transcription.condition_apply(x, 22050, 220, "gain:-6"), x * 10 ** (-6 / 20))  # ほかの条件は、係数を掛けるだけ
+    assert sweep_transcription.condition_name("squash:0") == "圧縮して、最大値を 0 dBFS に"
+    stems = _stems(tmp_path)
+    out = tmp_path / "sweep.md"
+    assert sweep_transcription.main([str(MODEL), str(stems), "--out", str(out), "--conditions", "squash:0,squash:-15", "--sweep-at", "squash:0"]) == 0
+    md = out.read_text(encoding="utf-8")
+    assert "| 圧縮して、最大値を 0 dBFS に |" in md and "| 圧縮して、最大値を -15 dBFS に |" in md and "### 入力: 圧縮して、最大値を 0 dBFS に" in md
+    assert sweep_transcription.main([str(MODEL), str(stems), "--conditions", "squash:loud"]) == 2
+
+
 def test_sweep_tool_rejects_bad_input(tmp_path):
     import sweep_transcription
 
