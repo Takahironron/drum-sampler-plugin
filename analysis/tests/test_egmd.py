@@ -1,6 +1,8 @@
 """E-GMD と同じ配置の小さな偽データで、読み込み → 学習 → ONNX → 評価 の通しを確かめる。torch が無ければ飛ばす。"""
 
+import contextlib
 import csv
+import io
 import subprocess
 import sys
 from pathlib import Path
@@ -307,6 +309,60 @@ def test_workers_get_new_chunks_every_epoch(tmp_path, context):
     a, same = ds.rng_of(7919).random(4), ds.rng_of(7919).random(4)
     ds.set_epoch(2)
     assert np.array_equal(a, same) and not np.allclose(a, ds.rng_of(0).random(4)) and not np.allclose(a, ds.rng_of(7919).random(4))
+
+
+def test_eval_egmd_with_a_sample_kit(tmp_path):
+    """採点の道具: E-GMD の音の代わりに、演奏（MIDI）を、1 打ずつの音のキットで鳴らして採点する（`--sample-kit`）。圧縮した音でも（`--squash`）。"""
+    import shutil
+
+    import eval_egmd
+    from test_samplekit import fake_kits
+
+    root = tmp_path / "e-gmd"
+    _fake_egmd(root, n=5)
+    # 4 本目と同じ演奏を、別のキットの録音としてもう 1 本（E-GMD は、同じ演奏を 43 のキットで録ってある）
+    lines = (root / "e-gmd-v1.0.0.csv").read_text(encoding="utf-8").splitlines()
+    shutil.copy(root / "drummer1/session3/3.mid", root / "drummer1/session3/3b.mid")
+    lines.append(lines[4].replace("3.mid", "3b.mid"))
+    (root / "e-gmd-v1.0.0.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    kits = fake_kits(tmp_path / "hits")
+    model = str(Path(__file__).resolve().parents[1] / "models" / "crnn_synth_v0.onnx")
+    base = [model, str(root), "--split", "train", "--seconds", "5", "--no-label-offsets"]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert eval_egmd.main(base) == 0
+    assert "E-GMD train 分割 5 本" in out.getvalue() and "1 打ずつの音のキット" not in out.getvalue()
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert eval_egmd.main(base + ["--sample-kit", "kit_a,kit_b", "--sample-kits-dir", str(kits), "--by-kit", "--worst", "4"]) == 0
+    text = out.getvalue()
+    assert "1 打ずつの音のキット（kit_a、kit_b）で鳴らしたもの" in text and "正解の時刻のずれ: 関係ない" in text
+    assert "E-GMD train 分割 4 本" in text and "まとめた M0-1" in text  # 同じ演奏は、1 回だけ数える
+    # キットごとの集計と、曲ごとの行に出るのは、鳴らしたキットの名前（演奏ごとに順番に使う ＝ 2 本ずつ）。E-GMD の録音のキットの名前ではない
+    by_kit = text.split("キットごとの M0-1（本数）:")[1].split("\n")[1:3]
+    assert sorted(line.split()[-1] for line in by_kit) == ["kit_a", "kit_b"] and all("(2)" in line for line in by_kit)
+    assert text.count("鳴らしたキット kit_a") == 2 and text.count("鳴らしたキット kit_b") == 2 and "ずれ 未測定" not in text
+    plain = text
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        assert eval_egmd.main(base + ["--sample-kit", "kit_a,kit_b", "--sample-kits-dir", str(kits), "--by-kit", "--worst", "4", "--squash"]) == 0
+    assert "圧縮して最大値を 0 dBFS に（--squash）" in out.getvalue() and out.getvalue() != plain
+    # 鳴らした音は、正解の時刻に打がある: 鳴らした音を、同じ時刻の正解と突き合わせると、立ち上がりが合う
+    from drumeval import samplekit
+    from drumeval.egmd import EGMD_NOTE_MAP
+    from drumeval.labels import load_hits_midi
+
+    hits = [h for h in load_hits_midi(root / "drummer1/session0/0.mid", note_map=EGMD_NOTE_MAP) if h.time < 5.0]
+    x = samplekit.render_hits(samplekit.load_kit(kits, "kit_a", 16000), hits, 5 * 16000, 16000)
+    first = min(h.time for h in hits)
+    assert not np.any(x[: int(first * 16000) - 1]) and np.any(x[int(first * 16000): int(first * 16000) + 160])
+    # 無いキット、しきい値の書き込みとの組み合わせは、止める
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        assert eval_egmd.main(base + ["--sample-kit", "kit_z", "--sample-kits-dir", str(kits)]) == 2
+        assert eval_egmd.main(base + ["--sample-kit", "kit_a", "--sample-kits-dir", str(tmp_path / "none")]) == 2
+        assert eval_egmd.main([model, str(root), "--split", "validation", "--write-thresholds", "--sample-kit", "kit_a", "--sample-kits-dir", str(kits)]) == 2
+    assert "kit_z" in err.getvalue() and "fetch_stemgmd_single_hits.py" in err.getvalue() and "--sample-kit" in err.getvalue()
 
 
 def test_train_egmd_with_v7_options(tmp_path):

@@ -784,7 +784,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sample-kit-ratio", type=float, default=0.3, help="生音のキットで鳴らした区間の割合（--sample-kits のとき）")
     ap.add_argument("--sample-kit-holdout", default=None, help="学習に使わないキットの名前（コンマ区切り。そのキットの曲で、見ていないキットでの精度を測るため）")
     ap.add_argument("--log-scale", type=float, default=1000.0,
-                    help="対数メルの log(1 + log_scale × メルのパワー) の log_scale（E-GMD のとき。v6 までは 1000。モデルの json の features に書く）")
+                    help="対数メルの log(1 + log_scale × メルのパワー) の log_scale（E-GMD のとき。v6 までは 1000、v7 は 1e8。モデルの json の features に書く。"
+                         "何も付けなければ 1000 ＝ v6 までと同じ）")
     ap.add_argument("--synthetic-ratio", type=float, default=0.15, help="E-GMD の区間の代わりに合成音（電子系のキックを含む）を返す割合（E-GMD のとき）")
     # 微調整（実ステムの疑似ラベル）
     ap.add_argument("--finetune-stems", default=None, metavar="DIR",

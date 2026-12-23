@@ -87,6 +87,37 @@ python analysis\egmd_offsets.py D:\data\e-gmd-v1.0.0
 
 ## 3. 学習
 
+### v7（2026-12-23 に準備。次に学習するモデル）
+
+```
+git pull
+python analysis\fetch_stemgmd_single_hits.py
+python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir data\bleed_synth --augment v7 --log-scale 1e8 --sample-kits data\stemgmd_single_hits --sample-kit-holdout bluebird,brooklyn --out analysis\models\crnn_egmd_v7.onnx
+```
+
+- 2 行目（初回だけ、数分）: StemGMD（CC BY 4.0）の「1 打ずつの音」（生音のキット 10 種 × 9 パート × 強さ 10 段。zip 0.2 GB、展開して 1 GB）を、`data\stemgmd_single_hits\` に取ってくる。学習データにだけ使う（音を製品に入れない。コミットしない。`ライセンス一覧.md` の 4a）。にじみの合成音（`data\bleed_synth`）は、v6 のときに作ったものを、そのまま使う（無ければ、v6 の 1 行目で作る）。
+- 3 行目が学習。v6 との違いは 5 つ（1〜3 は、区分 A のような「曲から分けたステム」に寄せるため。クラウドの小さい学習で、1 つずつ効き方を確かめて決めた。測ったことは `結果/2026-12-23_採譜v7の準備_圧縮した音と対数メルの床と生音のキット.md`。決めたことは、その 8 節）:
+  1. **対数メルの床を 50 dB 下げる**（`--log-scale 1e8`）。v6 までの `log(1 + 1000 × パワー)` は、E-GMD の小さい音では、打の 7〜9 割が「ほぼパワーに比例する」区間に入っていて、音量で入力の桁が変わっていた。1e6（30 dB）では足りない: 最大値が −12 dBFS より小さい音で、ハイハットを落とす（同じ記録の 6.6）。
+  2. **増強に、コンプ・リミッター・長い残響・広い音量を足す**（`--augment v7`）。最後に、最大値を −30〜+6 dBFS の中の値にそろえる。v6 は、圧縮して音量を上げた音で、大きく崩れる（生音の標本で 0.911 → 0.734）。
+  3. **生音のキットで鳴らした区間を 3 割混ぜる**（`--sample-kits`。割合の既定が 0.3）。E-GMD の演奏（MIDI）を、1 打ずつの音で鳴らす。v6 は、生音のキットの音で、タムとキックを余分に出す。`--sample-kit-holdout bluebird,brooklyn` の 2 キットは、学習に使わない（この 2 キットで、「見ていないキット」での精度を測るため。下の `--sample-kit` の採点と、クラウドにある StemGMD の標本）。
+  4. **頭の打の正解**（2.5 節の最後の項目。`git pull` してあれば自動。モデルの `.json` に `label_head_ramp_ms` が残る）。
+  5. **エポックごとに、区間の位置と増強を引き直す**（不具合の直し。`git pull` してあれば自動。`.json` に `new_chunks_each_epoch` が残る）。v6 までの学習は、ワーカーにエポックの番号が届かず、最初のエポックと同じ 16,000 個の区間を、同じ増強のまま、16 回見ていた（同じ記録の 5）。直した後は、エポックの初めに、ワーカーの立ち上げと、生音のキットの読み込みの分（数十秒）だけ待つ。
+- 学習の最初に、次の行が出ることを確かめる: 「生音のキット: 8 種（detroit_garage、east_bay、…）を、区間の 0.3 に使う。使わないキット: bluebird、brooklyn」。ログ（`.log.txt`）の 1 行目に「増強 v7、対数メルの log_scale 1e+08、…、生音のキット 8 種 × 0.3」。
+- それ以外の設定（8,000 本、16 エポック、GRU 160 × 2 層、EMA、合成音 15% など）は v6 と同じ。時間も、ほぼ同じ見込み（v6 は約 6 時間。増強と、1 打ずつの音で鳴らす処理は、1 区間あたり 10〜20 ms 増えるだけ ＝ クラウドの CPU で測った値。エポックの変わり目の待ちは、16 エポックで 10 分ほど。ワーカーごとに、キットの音が 0.2 GB ほどメモリに載る）。
+- 終わったら、4 節と同じ手順（名前を `crnn_egmd_v7` に変える）:
+  ```
+  python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split validation --max-tracks 160 --write-thresholds
+  python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --by-kit --worst 10 --diagnose --sweep
+  python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --seconds 60 --sample-kit bluebird,brooklyn
+  python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --seconds 60 --sample-kit bluebird,brooklyn --squash
+  python analysis\put_model.py crnn_egmd_v7
+  python analysis\run_eval.py data\stems --model analysis\models\crnn_egmd_v7.onnx --parts nmfd --render --tag v7 --save-kit kit_v7 --out data\results\YYYY-MM-DD_v7.md
+  ```
+  3〜4 行目（2026-12-23 に足した選択肢）は、E-GMD の test の演奏（MIDI）を、学習に使っていない生音のキット（bluebird、brooklyn）で鳴らして採点する。正解は、MIDI の時刻そのもの。`--squash` は、圧縮して、最大値を 0 dBFS に上げてから採譜する（区分 A のステムに近い音）。**同じ 2 行を、v6（`analysis\models\crnn_egmd_v6.onnx`）でも走らせて、並べる**（クラウドの一部（演奏 28 本）では、v6 は 0.892 と 0.750）。
+  比べる相手は v6（test の 58 本で、打をまとめた値 0.936、曲ごとの平均 0.887。区分 A は `--tag v6` の回）。**区分 A は、距離の平均だけで決めない**: まとめの「打をまとめた数」（スネアとキックの当たり）と、聞き比べ（`rerender_midi_v7.wav` と `rerender_midi_v6.wav` を、`original_cut.wav` と）で決める。
+  置き場に置いた後は、クラウドで、生音の標本（見ていないキットの曲、圧縮した音）も測る。
+- **v7 のモデルは、2026-12-23 より前にビルドしたプラグインでは、正しく動かない**（古いプラグインは、json の `features.log_scale` を読まないので、対数メルが合わない。エラーにもならない）。DAW で v7 を選ぶ前に、`git pull` して、プラグインをビルドし直す。Python の道具は、`git pull` だけでよい。v6 は、新しいプラグインでも、今まで通りに動く。
+
 ### v6（製品に入れるモデル。2026-11-16 から）
 
 ```

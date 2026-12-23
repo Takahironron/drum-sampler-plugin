@@ -8,7 +8,7 @@
     python analysis/train_transcriber.py --egmd <E-GMD> --sample-kits data/stemgmd_single_hits ...
 
 - 置き方: `<out>/StemGMD_single_hits/<キット>/<パート>-<0〜9>.wav`（zip を展開したまま。0 が強い打）。
-- StemGMD の本体（パート別の録音、210 GB）は取らない。評価用の少数の曲は `fetch_stemgmd_sample.py`。
+- StemGMD の本体（パート別の録音。展開すると 1.13 TB）は取らない。評価用の少数の曲は `fetch_stemgmd_sample.py`。
 - 出典の表示: Mezza, Giampiccolo, Bernardini, Sarti (2024) "Toward Deep Drum Source Separation", Pattern Recognition Letters。
   https://zenodo.org/records/7882857 （CC BY 4.0）。
 - 音は、学習データにだけ使う。切り出して製品（内蔵の音）に入れない（元は Logic Pro X のキットの音。`docs/phase0/ライセンス一覧.md` の注 7）。

@@ -60,7 +60,7 @@ def test_make_and_check(tmp_path, capsys):
     meta = json.loads((scale_dir / "crnn_synth_v0_wide.json").read_text(encoding="utf-8"))
     assert meta["features"]["log_scale"] == transcribe_parity.SCALE_VALUE and meta["features"]["n_mels"] == 64
     assert "log_scale" not in json.loads(transcribe_parity.DEFAULT_MODEL.with_suffix(".json").read_text(encoding="utf-8"))["features"]  # 元のモデルには無い
-    # 小さい音（−40 dBFS）は、1000 のままだと、ほぼパワーに比例する区間（値が 0.1 より小さい）。1e6 なら、対数の区間に入る
+    # 小さい音（−40 dBFS）は、1000 のままだと、ほぼパワーに比例する区間（値が 0.1 より小さい）。v7 の値（1e8）なら、対数の区間に入る
     wide = np.load(scale_dir / "python_wide_quiet_48000.npz")
     plain = transcribe_parity.python_reference(scale_dir / "wide_quiet_48000.wav", transcribe_parity.DEFAULT_MODEL)
     assert float(plain["features"].max()) < 0.1 and float(wide["features"].max()) > 1.5

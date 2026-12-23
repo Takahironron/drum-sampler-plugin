@@ -6,6 +6,7 @@
     python eval_egmd.py models/crnn_egmd_v1.onnx D:\\data\\e-gmd-v1.0.0 [--split test] [--max-tracks 60] [--seconds 30] [--no-label-offsets]
                         [--by-kit] [--worst 10] [--diagnose] [--sweep] [--min-velocity 40] [--input-level peak:-15]
     python eval_egmd.py models/crnn_egmd_v6.onnx D:\\data\\e-gmd-v1.0.0 --split validation --max-tracks 160 --write-thresholds
+    python eval_egmd.py models/crnn_egmd_v7.onnx D:\\data\\e-gmd-v1.0.0 --sample-kit bluebird,brooklyn [--squash]
 
 E-GMD の正解の MIDI は、ファイルごとに音とずれていることがある（test 分割の 9% が 50 ms 以上 = 採点の許容を超える）。
 `egmd_offsets.py` で測った一覧（`label_offsets.csv`）が E-GMD のフォルダにあれば、ずれを直した正解で採点する。
@@ -24,6 +25,12 @@ E-GMD の正解の MIDI は、ファイルごとに音とずれていること�
   残す（何度書いても、最初の値を残す。戻すときは、その値を `thresholds` に書き戻す）。Python も C++ も `thresholds` だけを読む。
 - `--input-level 物差し:dBFS`（試し。2026-12-19）: 採点する区間の音量をそろえてから採譜する（`peak:-15` = 最大値を −15 dBFS に）。
   モデルは音量をそろえずに対数メルを見るので、学習した音量から外れた音で、答えが変わる。プラグインには、まだ無い。
+- `--sample-kit キット[,キット…]`（2026-12-23）: E-GMD の音の代わりに、その演奏（MIDI）を、StemGMD の「1 打ずつの音」のキット
+  （`fetch_stemgmd_single_hits.py` で取る。場所は `--sample-kits-dir`）で鳴らした音を採点する ＝ **生音のキットでの採譜**。タムとシンバルの
+  打が多いので、StemGMD の標本（タムは 1 打、シンバルは、ほぼ 1 曲のライドだけ）より、種類ごとの数字が読める。鳴らした音は、最大値を
+  −1 dBFS にそろえる（StemGMD の音と同じ）。同じ演奏（MIDI の中身が同じ）は、1 回だけ数える。キットを 2 つ以上書くと、演奏ごとに順番に使う。
+  学習に使わなかったキット（`--sample-kit-holdout` で外したもの）を書けば、知らないキットでの数字になる。
+  `--squash` を付けると、圧縮（コンプ ＋ リミッター。`sweep_transcription.py` の `squash:0` と同じ）して、最大値を 0 dBFS にしてから採譜する。
 """
 
 from __future__ import annotations
@@ -39,11 +46,13 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import transcription_scores  # noqa: E402
+from drumeval import samplekit  # noqa: E402
 from drumeval.align import MIN_SHARPNESS  # noqa: E402
-from drumeval.egmd import estimate_offset, find_index_csv, load_audio, read_index, read_offsets, track_hits  # noqa: E402
+from drumeval.augment import set_peak, squash  # noqa: E402
+from drumeval.egmd import EGMD_NOTE_MAP, estimate_offset, find_index_csv, load_audio, read_index, read_offsets, track_hits  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
 from drumeval.infer import import_onnxruntime, input_gain, load_meta, model_input_level, parse_input_level, resolve_input_level  # noqa: E402
-from drumeval.labels import M0_CLASSES  # noqa: E402
+from drumeval.labels import M0_CLASSES, load_hits_midi  # noqa: E402
 
 
 def _drop_quiet(ref, est, min_velocity: int, tol: float = 0.05):
@@ -143,6 +152,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--input-level", default=None, metavar="物差し:dBFS",
                     help="音量をそろえてから採譜する（例: peak:-15 = 採点する区間の最大値を −15 dBFS に。p95:-30 = 約 10 ms ごとの RMS の上から 5%% の値を"
                          " −30 dBFS に。none = そろえない）。既定は、モデルの json の input_level の通り（無ければ、そろえない）＝ プラグインと同じ")
+    ap.add_argument("--sample-kit", default=None, metavar="キット[,キット…]",
+                    help="E-GMD の音の代わりに、演奏（MIDI）を、1 打ずつの音のキットで鳴らして採点する（生音のキットでの採譜。例: bluebird,brooklyn）")
+    ap.add_argument("--sample-kits-dir", default=str(Path(__file__).resolve().parents[1] / "data" / "stemgmd_single_hits"),
+                    help="1 打ずつの音のフォルダ（既定は data/stemgmd_single_hits。fetch_stemgmd_single_hits.py が置く場所）")
+    ap.add_argument("--squash", action="store_true", help="圧縮（コンプ ＋ リミッター）して、最大値を 0 dBFS にしてから採譜する（sweep_transcription.py の squash:0 と同じ）")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
     if args.input_level and args.input_level != "none":
@@ -155,8 +169,9 @@ def main(argv: list[str] | None = None) -> int:
         # しきい値は検証の分割で選ぶ（test で選ぶと、test の数字が良く見えるだけで、本当の良さが分からなくなる）。
         # ゴーストノートを外した採点や、ずれを直さない正解では選ばない。入力の音量は、モデルの json の通りで選ぶ（プラグインと同じ条件。
         # --input-level で替えた条件では選ばない）
-        if args.split != "validation" or args.min_velocity > 0 or args.no_label_offsets or args.input_level:
-            print("--write-thresholds は --split validation で使う（--min-velocity、--no-label-offsets、--input-level とは一緒に使わない）", file=sys.stderr)
+        if args.split != "validation" or args.min_velocity > 0 or args.no_label_offsets or args.input_level or args.sample_kit or args.squash:
+            print("--write-thresholds は --split validation で使う（--min-velocity、--no-label-offsets、--input-level、--sample-kit、--squash とは一緒に使わない）",
+                  file=sys.stderr)
             return 2
         args.sweep = True
     try:
@@ -182,6 +197,36 @@ def main(argv: list[str] | None = None) -> int:
     if not tracks:
         print("トラックが無い", file=sys.stderr)
         return 1
+    # --sample-kit: E-GMD の音の代わりに、演奏（MIDI）を、1 打ずつの音のキットで鳴らす。正解は、MIDI の時刻そのもの（ずれは、E-GMD の音の話）。
+    # E-GMD は、同じ演奏を 43 のキットで録ってあるので、同じ演奏（MIDI の中身が同じ）は 1 回だけ数える
+    kits: list = []
+    kit_hits: dict[str, list] = {}
+    if args.sample_kit:
+        names = [n.strip() for n in args.sample_kit.split(",") if n.strip()]
+        try:
+            known = samplekit.kit_names(args.sample_kits_dir)
+        except (FileNotFoundError, NotADirectoryError):
+            known = []
+        missing = [n for n in names if n not in known]
+        if missing or not names:
+            print(f"キットが無い: {'、'.join(missing) or '（名前が空）'}（{args.sample_kits_dir} にあるのは: {'、'.join(known) or '無し'}）。"
+                  "1 打ずつの音は、python analysis/fetch_stemgmd_single_hits.py で取る", file=sys.stderr)
+            return 2
+        kits = [samplekit.load_kit(args.sample_kits_dir, n, cfg.sr) for n in names]
+        seen: set = set()
+        unique = []
+        for t in tracks:
+            hits_midi = [h for h in load_hits_midi(t.midi, note_map=EGMD_NOTE_MAP) if h.time < args.seconds]
+            sig = tuple((round(h.time, 3), h.cls) for h in hits_midi)
+            if not hits_midi or sig in seen:
+                continue
+            seen.add(sig)
+            kit_hits[t.key] = hits_midi
+            unique.append(t)
+        tracks = unique
+        if not tracks:
+            print("トラックが無い", file=sys.stderr)
+            return 1
 
     # ずれの一覧は、採点に使わないとき（--no-label-offsets）も読む（ずれの大きかった曲と小さかった曲に分けて見るため）
     measured = read_offsets(find_index_csv(args.egmd).parent)
@@ -195,11 +240,21 @@ def main(argv: list[str] | None = None) -> int:
     sweep_pooled = {t: {c: [0, 0, 0] for c in classes} for t in sweep}  # 正解の打、推定の打、対応の付いた打
     by_type: dict[str, list[float]] = {"beat": [], "fill": []}
     diag = {c: {"fn_quiet": 0, "fn_loud": 0, "fn_masked": 0, "fn_free": 0, "fp_other": {}, "fp_none": 0, "n_ref": 0, "n_est": 0} for c in ("hihat", "cymbal", "snare")}
-    for tr in tracks:
-        x = load_audio(tr.audio, cfg.sr, 0.0, args.seconds)
+    for i_track, tr in enumerate(tracks):
+        kit_name = tr.kit or "?"  # キットごとの集計と、曲ごとの行に出す名前。鳴らした音なら、鳴らしたキット（E-GMD の録音のキットではない）
+        if kits:
+            kit = kits[i_track % len(kits)]
+            kit_name = kit.name
+            dur = min(tr.duration, args.seconds) if tr.duration > 0 else min(kit_hits[tr.key][-1].time + 2.0, args.seconds)
+            x = set_peak(samplekit.render_hits(kit, kit_hits[tr.key], int(round(dur * cfg.sr)), cfg.sr), -1.0)
+        else:
+            x = load_audio(tr.audio, cfg.sr, 0.0, args.seconds)
+        if args.squash:
+            x = squash(x, cfg.sr, 0.0)
         if level:
             x = x * input_gain(x, cfg.hop, level)
-        hits_all = [h for h in track_hits(tr) if h.time < x.size / cfg.sr]  # ずれの一覧があれば、直した時刻
+        # 正解: E-GMD の音なら、ずれの一覧で直した時刻。キットで鳴らした音なら、MIDI の時刻そのもの
+        hits_all = [h for h in (kit_hits[tr.key] if kits else track_hits(tr)) if h.time < x.size / cfg.sr]
         prob = sess.run(None, {sess.get_inputs()[0].name: log_mel(x, cfg)[None]})[0][0]
         est_all = pick_hits(prob, cfg, classes, thr)
         hits, est = _drop_quiet(hits_all, est_all, args.min_velocity)
@@ -225,19 +280,23 @@ def main(argv: list[str] | None = None) -> int:
             if s[c].n_ref and s[c].n_est:
                 pooled[c]["hit"] += int(round(s[c].recall * s[c].n_ref))
         m0_track = float(np.mean([s[c].f_measure for c in M0_CLASSES if c in s]))
-        by_kit.setdefault(tr.kit or "?", []).append(m0_track)
+        by_kit.setdefault(kit_name, []).append(m0_track)
         for kind in by_type:  # E-GMD のファイル名: …_<テンポ>_<beat か fill>_<拍子>_<キット番号>.midi
             if f"_{kind}_" in tr.key:
                 by_type[kind].append(m0_track)
         off_ms, sharp = (measured[tr.key][0] * 1000.0, measured[tr.key][1]) if tr.key in measured else (None, 0.0)
-        if off_ms is not None and sharp >= MIN_SHARPNESS:
+        if off_ms is not None and sharp >= MIN_SHARPNESS and not kits:
             by_offset["shifted" if abs(off_ms) >= 10.0 else "aligned"].append(m0_track)
-        per_track.append((m0_track, f"ずれ {'未測定' if off_ms is None else f'{off_ms:+.0f} ms（確かさ {sharp:.1f}）'}  {tr.kit or '?'}  {tr.key}"))
+        per_track.append((m0_track, f"鳴らしたキット {kit_name}  {tr.key}" if kits else
+                          f"ずれ {'未測定' if off_ms is None else f'{off_ms:+.0f} ms（確かさ {sharp:.1f}）'}  {kit_name}  {tr.key}"))
         if args.check_offset:
             offsets.append(estimate_offset(x, cfg.sr, hits, cfg))
 
     n_shifted = sum(1 for t in tracks if abs(t.offset) >= 0.005)
-    print("正解の時刻のずれ: " + ("直さない（--no-label-offsets）" if args.no_label_offsets else
+    if kits:
+        print("音: E-GMD の演奏（MIDI）を、1 打ずつの音のキット（" + "、".join(k.name for k in kits) + "）で鳴らしたもの（最大値 −1 dBFS。"
+              "同じ演奏は 1 回だけ数える。正解は、MIDI の時刻そのもの）")
+    print("正解の時刻のずれ: " + ("関係ない（鳴らした時刻が正解）" if kits else "直さない（--no-label-offsets）" if args.no_label_offsets else
                            f"{n_shifted} / {len(tracks)} 本を 5 ms 以上直した（label_offsets.csv）" if n_shifted else
                            "直していない（label_offsets.csv が無い。python analysis/egmd_offsets.py <E-GMD のフォルダ> で作る）"))
     if skipped:
@@ -249,6 +308,7 @@ def main(argv: list[str] | None = None) -> int:
               + "、".join(t.key for t in skipped[:10]) + (f" ほか {len(skipped) - 10} 本" if len(skipped) > 10 else ""))
     print(f"E-GMD {args.split} 分割 {len(tracks)} 本 × {args.seconds:.0f} 秒、しきい値 {thr}（特徴量: {cfg.n_mels} メル）"
           + (f"、velocity {args.min_velocity} 未満の打を除く" if args.min_velocity > 0 else "")
+          + ("、圧縮して最大値を 0 dBFS に（--squash）" if args.squash else "")
           + (f"、入力の音量を {level} にそろえた（{'--input-level' if args.input_level else 'モデルの json'}）" if level
              else "、入力の音量はそろえない（--input-level none。モデルの json は " + level_from_model + "）" if level_from_model else ""))
     print(f"{'種類':8s} {'P':>6s} {'R':>6s} {'F':>6s}")

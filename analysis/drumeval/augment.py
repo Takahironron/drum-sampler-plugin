@@ -109,6 +109,18 @@ def set_peak(x: np.ndarray, dbfs: float) -> np.ndarray:
     return x * (10.0 ** (dbfs / 20.0) / peak)
 
 
+# 採点の道具の「圧縮した音」（`sweep_transcription.py` の条件 `squash:<dBFS>`、`eval_egmd.py --squash`）: コンプ（比 4:1、しきい値は p95 の
+# 12 dB 下、RMS の時定数 10 ms）→ リミッター（最大値の 6 dB 下が天井）。録ったままのドラム（E-GMD、StemGMD）を、曲から分けたステムの音
+# （区分 A は、最大値と p95 の差の中央が 9 dB。この圧縮で、StemGMD の標本は 13.2 → 8.2 dB、E-GMD の標本は 16.8 → 11.8 dB になる）に寄せる。
+# 学習の増強（`augment_v7`）は、この値を使わない（範囲の中から引く）
+SQUASH = {"threshold_below_p95_db": 12.0, "ratio": 4.0, "limiter_db": 6.0}
+
+
+def squash(x: np.ndarray, sr: int, peak_dbfs: float = 0.0) -> np.ndarray:
+    """決まった強さで圧縮（`SQUASH`）してから、最大値を `peak_dbfs` にそろえる。採点の条件に使う。"""
+    return set_peak(limiter(compressor(x, sr, SQUASH["threshold_below_p95_db"], SQUASH["ratio"]), sr, SQUASH["limiter_db"]), peak_dbfs)
+
+
 def _mix_bleed(y: np.ndarray, sr: int, rng: np.random.Generator, bleed_files: list[Path]) -> np.ndarray:
     """にじみ（ドラム以外の楽器の音）を、SN 比 6〜24 dB で混ぜる。読めないファイルは飛ばす。"""
     import soundfile as sf

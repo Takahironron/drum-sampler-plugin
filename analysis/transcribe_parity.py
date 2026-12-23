@@ -54,10 +54,11 @@ LEVEL_DIR = "input_level"  # 作業フォルダの中の、この検査の置き
 LEVEL_DBFS = -15.0  # モデルの写しの json に書く値
 GAIN_TOLERANCE = 1e-12  # 掛けた倍率の差（相対）の上限
 # 対数メルの床の高さ（json の features.log_scale）の検査に使うステム: (名前, 元にする形, 音量の倍率) と、モデルの写しの json に書く値。
-# 対数メルは log(1 + log_scale × パワー)。v6 までの 1000 では、小さい音が、ほぼパワーに比例する区間に入る。1e6 は、v7 の学習で使う値
+# 対数メルは log(1 + log_scale × パワー)。v6 までの 1000 では、小さい音が、ほぼパワーに比例する区間に入る。1e8 は、v7 の学習で使う値
+# （2026-12-23 に、クラウドの試しの学習で、1000・1e6・1e8 を比べて決めた）
 SCALE_STEMS = (("wide_44100", "mono_44100", 1.0), ("wide_quiet_48000", "stereo_48000", 0.02))
 SCALE_DIR = "log_scale"
-SCALE_VALUE = 1e6
+SCALE_VALUE = 1e8
 
 
 def make_stem(name: str, seconds: float, seed: int) -> tuple[np.ndarray, int]:

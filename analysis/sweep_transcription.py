@@ -36,7 +36,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import transcription_scores  # noqa: E402
-from drumeval.augment import compressor, limiter, set_peak  # noqa: E402
+from drumeval.augment import squash  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
 from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
@@ -46,10 +46,7 @@ from stft_distance import load_mono  # noqa: E402
 DEFAULT_CONDITIONS = ("gain:0", "gain:-6", "gain:-12", "gain:-18", "peak:-9", "peak:-12", "peak:-15", "peak:-18", "peak:-21",
                       "p95:-24", "p95:-27", "p95:-30", "p95:-33")
 DEFAULT_SWEEP_AT = ("gain:0", "peak:-15", "p95:-30")
-# `squash:<dBFS>` の条件の圧縮: コンプ（比 4:1、しきい値は p95 の 12 dB 下、RMS の時定数 10 ms）→ リミッター（最大値の 6 dB 下が天井）。
-# 録ったままのドラム（E-GMD、StemGMD）を、曲から分けたステムの音（区分 A は、最大値と p95 の差の中央が 9 dB。この圧縮で、StemGMD の標本は
-# 13.2 → 8.2 dB、E-GMD の標本は 16.8 → 11.8 dB になる）に寄せる。部品は `drumeval.augment`
-SQUASH = {"threshold_below_p95_db": 12.0, "ratio": 4.0, "limiter_db": 6.0}
+# `squash:<dBFS>` の条件の圧縮（コンプ ＋ リミッター）の中身は、`drumeval.augment.SQUASH`（`eval_egmd.py --squash` と同じもの）
 
 
 def condition_gain(x: np.ndarray, hop: int, cond: str) -> float:
@@ -62,10 +59,10 @@ def condition_gain(x: np.ndarray, hop: int, cond: str) -> float:
 
 
 def condition_apply(x: np.ndarray, sr: int, hop: int, cond: str) -> np.ndarray:
-    """条件を掛けた音を返す。`squash:0` は、圧縮（下の `SQUASH`）してから、最大値を 0 dBFS にそろえる。ほかは、係数を掛けるだけ。"""
+    """条件を掛けた音を返す。`squash:0` は、圧縮（`drumeval.augment.SQUASH`）してから、最大値を 0 dBFS にそろえる。ほかは、係数を掛けるだけ。"""
     kind, sep, value = cond.partition(":")
     if kind == "squash" and sep:
-        return set_peak(limiter(compressor(x, sr, SQUASH["threshold_below_p95_db"], SQUASH["ratio"]), sr, SQUASH["limiter_db"]), float(value))
+        return squash(x, sr, float(value))
     return x * condition_gain(x, hop, cond)
 
 
