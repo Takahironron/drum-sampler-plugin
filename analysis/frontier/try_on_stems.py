@@ -8,7 +8,8 @@
 - `rerender_midi_fr0.wav`  いまの製品と同じ（比べる相手）
 - `rerender_midi_fr1.wav`  キットの形と MIDI の約束（種類ごと 24 音、時刻・種類・強さ）は、いまのまま。打の強さ、キットに入れる音、途切れた余韻、
   音の混ざりを、「鳴らした音」と「元の音」の聞こえの差が減るように直したもの
-- `rerender_midi_fr2.wav`  fr1 ＋ 同じ種類の打を、音色で別のノート（開いた／閉じたハイハット、タムの高さなど）に自動で分けたもの。音の数は同じ
+- `rerender_midi_fr2.wav`  fr1 ＋ 同じ種類の打を、音色で別のノートに自動で分けたもの（General MIDI の表にある数まで: キック 2、スネア 3、ハイハット 3、
+  タム 6、シンバル 7）。どの音を鳴らすかを、MIDI のノートでも選べる。キットの音の数は、ほぼ同じ
 - `rerender_midi_fr3.wav`  fr2 ＋ 採譜を、その曲の音に合わせ直したもの（`--adapt` を付けたとき。PyTorch と、`.onnx` の隣の `.best.pt` が要る）
 
 1 曲 1〜2 分。上書きするのは、この 4 つの名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
@@ -36,7 +37,7 @@ from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.final import fit  # noqa: E402
 from frontier.kits import build  # noqa: E402
-from frontier.notes import render_notes  # noqa: E402
+from frontier.notes import GM_NOTES, render_notes  # noqa: E402
 
 COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
@@ -54,13 +55,13 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool):
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
     hs, kit, _ = fit(x, sr, b, steps=("音", "継ぐ", "磨く"))
     yield "fr1", render_notes(hs, kit, dur)
-    hs, kit, _ = fit(x, sr, b)
+    hs, kit, _ = fit(x, sr, b, notes=GM_NOTES)
     yield "fr2", render_notes(hs, kit, dur)
     if adapt:
         from frontier.exp7_all import adapted
 
         _, b = steps(adapted(x, sr, a))
-        hs, kit, _ = fit(x, sr, b)
+        hs, kit, _ = fit(x, sr, b, notes=GM_NOTES)
         yield "fr3", render_notes(hs, kit, dur)
 
 
