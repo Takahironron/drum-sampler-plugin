@@ -40,7 +40,7 @@ from drumeval.extract import (  # noqa: E402
     SAMPLE_LEAD_SEC, _onset_lag, level_for_velocity, level_range_for, refine_onsets, render_kit, render_midi, segment_features,
     self_render_from_parts, silent_hits, velocity_for_level,
 )
-from drumeval.labels import M0_CLASSES, save_hits_midi as write_hits_midi, to_coarse  # noqa: E402
+from drumeval.labels import COARSE_CLASSES, M0_CLASSES, save_hits_midi as write_hits_midi, to_coarse  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
 
@@ -164,6 +164,38 @@ def parse_kit_size(text: str) -> dict[str, int]:
     return out
 
 
+def match_counts(score) -> tuple[int, int, int]:
+    """種類ごとの採点の結果（`ClassScore`）から、（正解の打、推定の打、対応の付いた打）。`eval_egmd.py`、`sweep_transcription.py` と同じ数え方。"""
+    hit = int(round(score.recall * score.n_ref)) if score.n_ref and score.n_est else 0
+    return int(score.n_ref), int(score.n_est), hit
+
+
+def pooled_counts(rows: list[dict]) -> dict[str, tuple[int, int, int]]:
+    """曲をまたいで足した、種類ごとの（正解の打、推定の打、対応の付いた打）。その種類を数えた曲が無ければ、入れない。"""
+    out: dict[str, list[int]] = {}
+    for r in rows:
+        for c, (n_ref, n_est, hit) in (r.get("match_counts") or {}).items():
+            a = out.setdefault(c, [0, 0, 0])
+            a[0] += n_ref
+            a[1] += n_est
+            a[2] += hit
+    return {c: (v[0], v[1], v[2]) for c, v in out.items()}
+
+
+def pooled_counts_text(rows: list[dict]) -> str:
+    """まとめの行の文: 種類ごとに「当たり／余分／取りこぼし（適合率／再現率）」。数えた種類が無ければ、空の文字列。"""
+    counts = pooled_counts(rows)
+    parts = []
+    for c in COARSE_CLASSES:
+        if c not in counts:
+            continue
+        n_ref, n_est, hit = counts[c]
+        p = hit / n_est if n_est else 0.0
+        r = hit / n_ref if n_ref else 0.0
+        parts.append(f"{c} {hit}／{n_est - hit}／{n_ref - hit}（{p:.2f}／{r:.2f}）")
+    return "、".join(parts)
+
+
 def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song_id: str | None = None, wav: Path | None = None,
                   model: str | None = None, render: bool = False, threshold: float | dict[str, float] | None = None, kit_size: str = "24",
                   choke: str = "all", start_sec: float | None = None, fit_fx: bool = False, fit_seconds: float = 20.0,
@@ -231,6 +263,10 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
         for c in M0_CLASSES:
             row[f"f_{c}"] = scores[c].f_measure
         row["m0_1"] = float(np.mean([scores[c].f_measure for c in M0_CLASSES]))
+        # 打をまとめて数えるための数（まとめの行に出す）: 種類ごとの（正解の打、推定の打、対応の付いた打）。
+        # 疑似正解の曲では、パート別ステムのある種類だけ（ステムの無い種類は、正解が無いので、推定の打を余分と数えない）
+        labeled = COARSE_CLASSES if truth_path else tuple(c for c in COARSE_CLASSES if c in parts)
+        row["match_counts"] = {c: match_counts(scores[c]) for c in labeled}
     row["parts"] = ",".join(sorted(parts)) if parts else ""
 
     # 切り出し (1): 混ざったドラムから、推定した打点で
@@ -572,13 +608,22 @@ def to_markdown(rows: list[dict], title: str) -> str:
         return "" if v is None else (f"{v:.3f}" if isinstance(v, float) else str(v))
     for r in rows:
         lines.append("| " + " | ".join(f(r.get(k)) for k in cols) + " |")
-    m0_true = [r["m0_1"] for r in rows if r.get("truth") == "正解"]
-    m0_pseudo = [r["m0_1"] for r in rows if r.get("truth", "").startswith("疑似")]
+    # 正解の曲は、時刻を直した曲（「正解（時刻を +13 ms 直した）」）も数える（2026-12-23 まで、直した曲を数えていなかった）
+    true_rows = [r for r in rows if r.get("truth", "").startswith("正解") and "m0_1" in r]
+    pseudo_rows = [r for r in rows if r.get("truth", "").startswith("疑似") and "m0_1" in r]
+    m0_true = [r["m0_1"] for r in true_rows]
+    m0_pseudo = [r["m0_1"] for r in pseudo_rows]
     lines += ["", f"- 正解付きの曲: {len(m0_true)} / {len(rows)}、疑似正解（パート別ステムの打点）付きの曲: {len(m0_pseudo)} / {len(rows)}"]
+    pooled_note = ("当たり／余分／取りこぼし。かっこは、適合率／再現率。採譜を変えた回どうしを比べるときは、距離だけでなく、"
+                   "スネアとキックの「当たり」が減っていないかも見る（距離は、余分な打が減った分を大きく数え、抜けた打を小さく数えることがある）")
     if m0_true:
         lines.append(f"- M0-1（kick/snare/hihat の F の平均）の平均: {np.mean(m0_true):.3f}（目安 0.85）")
+        if text := pooled_counts_text(true_rows):
+            lines.append(f"- 正解に対する、打をまとめた数（{len(true_rows)} 曲。{pooled_note}）: {text}")
     if m0_pseudo:
         lines.append(f"- 疑似正解に対する M0-1 の平均: {np.mean(m0_pseudo):.3f}（分離ツールのパート分けの誤りを含むので目安。M0 の判定には使わない）")
+        if text := pooled_counts_text(pseudo_rows):
+            lines.append(f"- 疑似正解に対する、打をまとめた数（{len(pseudo_rows)} 曲。パート別ステムのある種類だけ。{pooled_note}）: {text}")
         lines.append("- 疑似正解は、パート別ステムの包絡（その種類の帯域）が直前 60 ms の平均を 6 dB 以上超えた立ち上がり。大きい打（上位 5%）より 30 dB 以上小さいものは捨てる"
                      "（余韻の揺れ、他の種類の漏れ）。**2026-11-15 に作り直した**: それまではキックを約 3 倍に数え過ぎていたので、これより前の表の「正解の打」と F 値とは比べられない。"
                      "「疑似正解の打の大きさ」の右側（−20〜−30 dB）が多い種類は、漏れを打として数えている恐れがある。")
@@ -667,6 +712,7 @@ def summary(rows: list[dict]) -> dict:
     - `stft_*`、`m0_1`: 表と同じ値。
     - `part_dist_midi_<種類>`／`part_dist_c_<種類>`／`part_dist_self_<種類>`: 種類ごとの距離（MIDI だけ／方式 C／自己再現）。
     - `midi_offsets_<種類>`: 位置が 5 ms 以上ずれる打の割合。
+    - `pooled_hits`: 採譜の打を、曲をまたいで足した数（種類ごとの、正解の打 `ref`・推定の打 `est`・対応の付いた打 `hit`）。
     平均は、その値のある曲だけで取る（`counts` に曲の数）。
     """
     per_song: dict[str, dict[str, float]] = {}
@@ -681,6 +727,7 @@ def summary(rows: list[dict]) -> dict:
     return {"n_songs": len(rows), "songs": [str(r["id"]) for r in rows],
             "means": {k: float(np.mean([v[k] for v in per_song.values() if k in v])) for k in keys},
             "counts": {k: sum(1 for v in per_song.values() if k in v) for k in keys},
+            "pooled_hits": {c: {"ref": v[0], "est": v[1], "hit": v[2]} for c, v in pooled_counts(rows).items()},
             "per_song": per_song}
 
 

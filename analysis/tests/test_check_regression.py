@@ -69,3 +69,33 @@ def test_run_eval_summary_collects_per_class_values():
     assert abs(s["means"]["part_dist_midi_snare"] - 0.4) < 1e-9 and s["counts"]["part_dist_midi_snare"] == 1
     assert abs(s["means"]["midi_offsets_kick"] - 0.01) < 1e-9 and s["means"]["midi_offsets_hihat"] == 0.1
     assert s["per_song"]["c"] == {} and json.dumps(s)  # JSON に書ける
+
+
+def test_run_eval_pools_hit_counts_and_counts_corrected_truth_songs():
+    """まとめの行: 打をまとめた数（当たり・余分・取りこぼし）と、正解付きの曲の数（時刻を直した曲も数える）。"""
+    from drumeval.metrics import ClassScore
+
+    # 対応の付いた打は、再現率 × 正解の打。片方が 0 なら 0（採点は、そのとき 0 を返す）
+    assert run_eval.match_counts(ClassScore(0.8, 0.5, 0.615, 8, 5)) == (8, 5, 4)
+    assert run_eval.match_counts(ClassScore(0.0, 0.0, 0.0, 0, 3)) == (0, 3, 0)
+    assert run_eval.match_counts(ClassScore(1.0, 1.0, 1.0, 0, 0)) == (0, 0, 0)
+
+    rows = [
+        {"id": "e01", "truth": "正解", "m0_1": 0.9, "match_counts": {"kick": (10, 9, 9), "snare": (20, 22, 15)}},
+        {"id": "e02", "truth": "正解（時刻を +13 ms 直した）", "m0_1": 0.7, "match_counts": {"kick": (5, 8, 5), "snare": (0, 2, 0), "tom": (3, 0, 0)}},
+        {"id": "a01", "truth": "疑似（パート別ステム）", "m0_1": 0.5, "match_counts": {"kick": (4, 4, 2)}},
+        {"id": "x"},  # 正解の無い曲
+    ]
+    assert run_eval.pooled_counts(rows[:2]) == {"kick": (15, 17, 14), "snare": (20, 24, 15), "tom": (3, 0, 0)}
+    assert run_eval.pooled_counts([rows[3]]) == {} and run_eval.pooled_counts_text([rows[3]]) == ""
+    text = run_eval.pooled_counts_text(rows[:2])
+    assert text == "kick 14／3／1（0.82／0.93）、snare 15／9／5（0.62／0.75）、tom 0／0／3（0.00／0.00）"
+
+    md = run_eval.to_markdown(rows, "t")
+    assert "- 正解付きの曲: 2 / 4、疑似正解（パート別ステムの打点）付きの曲: 1 / 4" in md  # 時刻を直した曲も、正解付き
+    assert "の平均: 0.800（目安 0.85）" in md  # 2 曲の平均（直した曲を落とすと 0.900）
+    assert "- 正解に対する、打をまとめた数（2 曲。" in md and "kick 14／3／1（0.82／0.93）" in md
+    assert "- 疑似正解に対する、打をまとめた数（1 曲。" in md and "kick 2／2／2（0.50／0.50）" in md
+
+    s = run_eval.summary(rows)
+    assert s["pooled_hits"]["kick"] == {"ref": 19, "est": 21, "hit": 16} and json.dumps(s)

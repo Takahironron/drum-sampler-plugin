@@ -65,7 +65,7 @@ cmake --build build --config Release --target DrumSamplerPlugin_VST3 DrumSampler
 ```
 cmake -S plugin -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release --target TranscribeTest
-build\TranscribeTest_artefacts\Release\TranscribeTest.exe analysis\models\crnn_egmd_v5.onnx data\stems\a07\drum.wav out_a07
+build\TranscribeTest_artefacts\Release\TranscribeTest.exe analysis\models\crnn_egmd_v6.onnx data\stems\a07\drum.wav out_a07
 ```
 
 `out_a07\hits.csv` に打点（時刻・種類・確率）、`info.json` に各段の所要時間が出る（入力の音量をそろえたか ＝ `level_input` と、掛けた倍率 ＝ `input_gain` も）。モデルの設定は `.onnx` と同じ名前の `.json` から読む（下の「採譜モデルの `.json`」）。
@@ -75,7 +75,7 @@ build\TranscribeTest_artefacts\Release\TranscribeTest.exe analysis\models\crnn_e
 
 ```
 cmake --build build --config Release --target AnalyzeStem
-build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe data\stems\a07\drum.wav data\kits\a07_cpp --model analysis\models\crnn_egmd_v5.onnx
+build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe data\stems\a07\drum.wav data\kits\a07_cpp --model analysis\models\crnn_egmd_v6.onnx
 ```
 
 出力フォルダに `kit.json`、種類ごとの WAV、`hits.mid`、`analysis.json` ができる（プラグインが作るものと同じ）。コンソールに、各段の所要時間が出る:
@@ -154,8 +154,9 @@ DAW が読み込む形の本体を、本物の pluginval（Linux 版。https://g
 1. プラグイン（VST3 か Standalone）を立ち上げる。開いたときは「① 解析」のタブ。
 2. **採譜モデルを選ぶ**（最初の 1 回だけ）。右上の「選ぶ…」で `.onnx` を選ぶか、`.onnx` を画面に落とす。同じ名前の `.json`（対数メルの設定、種類、しきい値。あれば、入力の音量の目標 ＝ `input_level`）が隣に要る。
    場所は利用者ごとの設定ファイルに覚えるので、次からは選ばなくてよい（Windows は `%APPDATA%\DrumSamplerPlugin\DrumSamplerPlugin.settings`）。
-   モデルは、まだプラグインに同梱していない。いま手元で使うのは `analysis\models\crnn_egmd_v5.onnx`（評価用。CD 曲のステムを増強に使ったので、製品には入れない）。
-   製品には v6 以降を同梱して、この手順を無くす。
+   モデルは、まだプラグインに同梱していない。いま手元で使うのは `analysis\models\crnn_egmd_v6.onnx`（権利の明確な音だけで学習した、製品に入れられる最初のモデル。区分 A の聞き比べで v5 より良かったので、2026-12-23 に v5 から替えた。`docs/phase0/結果/2026-12-23_採譜v6_聞き比べの結果と決めたこと.md`）。
+   モデルの本体は、このリポジトリには無い（学習した PC の `analysis\models\` と、非公開の置き場 `Takahironron/drum-sampler-models`）。v5 までのモデルは、CD 曲のステムを増強に使ったので、評価用に限る。
+   製品には、v6 か、その後のモデルを同梱して、この手順を無くす。
 3. **「ステムを解析…」でドラムのステムを選ぶ**か、ファイルを画面に落とす（WAV、AIFF、FLAC、OGG。10 分まで）。ファイルの頭から最後までを解析する。
 4. 解析の間は、進み具合（段の名前、%、経過秒）と「中止」が出る。解析は裏のスレッドで走るので、音は止まらない（前のキットが鳴り続ける）。
 5. 終わると、できたキットが読み込まれて、MIDI で鳴る。打点のレーンに、解析が出した打点と、元のステムの波形が出る。知らせの行に、所要時間と打の数が出る。
@@ -312,7 +313,7 @@ build\KitRenderTest_artefacts\Release\KitRenderTest.exe data\kits\a04\kit.json o
 1. 実ステムからキットと MIDI を作る（解析の参照実装。代表音は種類ごとに 24 音）。
 
    ```
-   python analysis\analyze_stem.py data\stems\a04\drum.wav data\kits\a04 --model analysis\models\crnn_egmd_v5.onnx --start 71 --seconds 60 --preview
+   python analysis\analyze_stem.py data\stems\a04\drum.wav data\kits\a04 --model analysis\models\crnn_egmd_v6.onnx --start 71 --seconds 60 --preview
    ```
 
    `data\kits\a04\kit.json`、`kick\`、`snare\`… の WAV、`hits.mid`（打点。時刻は元のステムの先頭から、120 BPM）ができる。`--preview` を付けると、
@@ -358,7 +359,7 @@ GitHub Actions（`.github/workflows/build.yml`）で、Windows は pluginval（�
 
 段階 2（解析の C++／ONNX への移植、裏のスレッド、進み具合の表示、途中で止める）は、クラウドと CI で確かめられる所まで済んだ（`docs/phase0/結果/2026-12-06_プラグインに解析を入れる.md`）。残るのは、Takahiro の PC（Windows）と実際の DAW での確認:
 
-- 所要時間（v5 の大きさのモデルで、3 分の曲が 1 分以内か）。
+- 所要時間（v6 のモデルで、3 分の曲が 1 分以内か。v6 は、v5 と同じ大きさ）。
 - 実際の DAW の中での動き（ファイルを選ぶ窓、画面に落とす操作、プロジェクトの保存と開き直し、他のプラグインと同時に使ったときの ONNX Runtime の読み込み）。
 
 段階 3（エンジン: 種類ごとの EQ・コンプ・音量・定位、個別出力、ミックスの保存）も、クラウドと CI で確かめられる所まで済んだ（`docs/phase0/結果/2026-12-06_段階3_ミキサーと個別出力.md`）。段階 3 の判定は「pluginval、主要 DAW で動く」。pluginval は、まれに落ちていた原因（上の「pluginval」の節）を直した後、CI の Windows で、強さ 5 の 5 回と強さ 10 が通っている。残るのは、実際の DAW での確認（`docs/phase0/手元での評価の手順.md` の 8）:
@@ -377,6 +378,6 @@ GitHub Actions（`.github/workflows/build.yml`）で、Windows は pluginval（�
 - 打点の手直し（押す、なぞる、ダブルクリックで足す、消す、元に戻す）が、DAW の中で効くか（Delete のキーが届くか）。
 - MIDI を、画面から DAW のトラックへドラッグで渡せるか。そのテンポのプロジェクトの頭に置いて、打の位置がステムと重なるか。
 - プロジェクトの保存と開き直しで、直した打点と元のステムが戻るか。
-- v5 の大きさのモデルで、3 分の曲の解析が 1 分以内か。
+- v6 のモデルで、3 分の曲の解析が 1 分以内か。
 
-次は、M1 の判定（上）と、Phase 1 の残り（製品に入れる採譜モデル v6 の学習、M1 の受け入れ試験の中身）。順番は `docs/plan/Phase1作業順.md`。
+次は、M1 の判定（上。採譜モデルは v6 で）と、Phase 1 の残り（M1 の受け入れ試験の中身、次の採譜モデル v7 の学習の準備）。順番は `docs/plan/Phase1作業順.md`。
