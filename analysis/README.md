@@ -1,0 +1,156 @@
+# analysis — Phase 0 の Python 試作と採点
+
+計画書 3.7 の「解析は Python で試作し、精度を確かめてから C++／ONNX に移す」に対応する場所。
+採譜モデルや切り出しの試作もここに足す。
+
+## 準備
+
+```
+python3 -m venv .venv
+. .venv/bin/activate          # Windows は .venv\Scripts\activate
+pip install -r analysis/requirements.txt
+# 採譜モデルの学習と ONNX（任意）
+pip install --index-url https://download.pytorch.org/whl/cpu torch
+pip install -r analysis/requirements-ml.txt
+```
+
+## 採点スクリプト
+
+| スクリプト | 指標 | 使い方 |
+|---|---|---|
+| `score_transcription.py` | 採譜の F 値（M0-1） | `python analysis/score_transcription.py 正解.csv 推定.csv` |
+| `stft_distance.py` | 多重解像度 STFT 距離（M0-3、切り出しの信頼度） | `python analysis/stft_distance.py 元のステム.wav 再現.wav` |
+| `baseline_transcribe.py` | 学習モデル無しの採譜（基準値） | `python analysis/baseline_transcribe.py ステム.wav 推定.csv` |
+| `extract_kit.py` | 重ならない打の切り出し → 強さ別の層 → キット（M0-2 の材料） | `python analysis/extract_kit.py ステム.wav 打点.csv 出力先 --render 再現.wav` |
+| `fit_fx.py` | 固定の形のエフェクトチェーンの当てはめ（M0-3） | `python analysis/fit_fx.py 乾いた音.wav 目標.wav --out params.json --render 当てはめ後.wav` |
+| `pack_stems.py` | 分離したステムを受け渡し用に小さくする（モノラル 44.1 kHz FLAC、先頭 90 秒） | `python analysis/pack_stems.py 分離したWAVのフォルダ data/stems --seconds 90` |
+| `run_eval.py` | 評価用ステムの集まりに対して3指標をまとめて出す（回帰テスト）。パート別ステム（キック.wav など）があれば疑似正解で F 値の目安を出し、パート別の切り出しも試す。`--model` で ONNX の採譜モデル、`--render` で聞き比べ用 WAV、`--parts nmfd` で自前のパート分け（製品の経路）、`--parts nmfd-oracle` で疑似正解の打点から NMFD（分離の上限）、`--nmfd-no-residual` で残差の成分なし、`--nmfd-legacy` で 2026-11-15 より前の NMFD（比較用）。`--model` の `{id}` は曲 ID に置き換わる（曲ごとの微調整モデル）。表には帯域ごとの差（パートの和・自己再現・方式 C と元の差、dB）と、疑似正解の打の大きさの分布も出る。`--tag v5` で書き出す WAV の名前に印を付け、モデルを替えた結果を並べて残せる。パート別の切り出しをした曲には「MIDI だけで鳴らす」の距離と帯域の差も出る（MIDI 用のキットを、打の時刻・種類・強さだけで鳴らした音。プラグインで鳴るのはこれ。`rerender_midi.wav`、`hits_model.mid`）。代表音を 48 音にしたときの距離（`rerender_midi_k48.wav`）と、分離の確からしさ（種類別の中央値）も出る。`--parts nmfd` では、そのパートに音の無い打を除き、除いた数と、MIDI にした打点の F 値も出る。入力の音量は、モデルの `.json` の `input_level` に従う（プラグインと同じ条件。2026-12-20 から）。`--input-level peak:-15` で、json に無くても、音量をそろえてから採譜する（試し。採譜だけに効く）。`--input-level none` で、json にあっても、そろえない。`--thresholds hihat=0.7` で、種類ごとのしきい値を、json を書き換えずに試す。まとめの行に、採譜の打を曲をまたいで足した数（種類ごとの、当たり／余分／取りこぼしと、適合率／再現率。区分 A では疑似正解に対して。2026-12-23 から。`--json` の `pooled_hits` にも）。**採譜を変えた回どうしを比べるときは、距離だけでなく、スネアとキックの当たりが減っていないかも見る**（区分 A で、距離の平均は良くなったのに、聞くと逆だったことがある。`docs/phase0/結果/2026-12-23_採譜v6_聞き比べの結果と決めたこと.md` の 5） |
+| `separate_parts.py` | NMFD でドラムのステムをキック／スネア／ハイハット／シンバルに分ける（計画書 3.3 の (2)） | `python analysis/separate_parts.py ドラム.wav 打点.csv 出力先 --reference-dir パート別ステムのフォルダ` | `python analysis/run_eval.py data/stems --out data/results/2026-11-01.md` |
+| `list_itunes_library.py` | iTunes の書き出し（XML かテキスト）をジャンル別の一覧にする（区分 A の選曲用） | `python analysis/list_itunes_library.py ライブラリ.xml --out docs/phase0/itunes一覧.md` |
+| `make_eval_midi.py` | 区分 B の評価用 MIDI 曲（正解の打点・区間ラベル付き）を生成 | `python analysis/make_eval_midi.py --out analysis/eval_midi` |
+| `remap_midi_notes.py` | ドラムのノート番号をキットのパッド配置に付け替える（GM → Maschine／XO など） | `python analysis/remap_midi_notes.py song.mid out.mid --preset maschine16` |
+| `render_midi_synth.py` | song.mid を合成音で WAV にする（DAW で書き出す前の確認用） | `python analysis/render_midi_synth.py analysis/eval_midi/b01_rock/song.mid data/preview/b01_rock.wav` |
+| `fetch_egmd_sample.py` | E-GMD（CC BY 4.0）から少数のトラックだけを取る（zip 全体 90 GB を落とさず、HTTP の範囲指定で必要なファイルだけ）。正解 MIDI 付きの実ドラムの小さな評価セット。`hits.mid` は E-GMD の MIDI そのままで、`run_eval.py` は GM ドラムマップで読むので、タンバリン（54）とカウベル（56）を書くキット（Compact Lite、Dark Hybrid、Deep Daft など。`docs/phase0/結果/2026-12-18_EGMD_全体のずれ_と_正解の確かめ.md` の 5 節）を選ぶと、その打が正解から抜ける。回帰テストの 14 本には無い | `python analysis/fetch_egmd_sample.py --n 14 --out data/egmd_sample --stems-out data/egmd_stems` |
+| `fetch_stemgmd_sample.py` | StemGMD（CC BY 4.0）の評価用セッションから、パート別の単独録音（分離の本当の正解）が付いた曲を取る | `python analysis/fetch_stemgmd_sample.py --n 12 --out data/stemgmd_stems` |
+| `analyze_stem.py` | **解析の参照実装**（計画書のモジュール `Analyzer`）。ドラムのステム 1 本から、キット（`kit.json` と WAV）と打点の MIDI（`hits.mid`）を作る。採譜 → パート分け（NMFD）→ 打点の合わせ直し → 切り出し → 代表音 → 強さ。`--preview` で、そのキットを MIDI だけで鳴らした音（プラグインで鳴る音の予想）も書く | `python analysis/analyze_stem.py ドラム.wav 出力フォルダ --model analysis/models/crnn_egmd_v5.onnx --preview` |
+| `engine_parity.py` | プラグインのエンジンとミキサー（C++ の `SampleEngine` と `Mixer`）が、Python の参照実装（鳴らし方 `render_midi` と、種類ごとのチャンネル `mixer.render_mix`）と同じ音を出すかを、1 サンプル単位で確かめる（CI の build と engine-parity で毎回。Windows と Linux）。鳴らし方だけと、ミキサーの設定 3 通り（a: EQ の全部の帯・コンプ・音量・定位、b: 既定値と違う項目だけを書いた `mix.json`、c: ソロとミュート・端までの定位・極端な値） | `python analysis/engine_parity.py run キット 作業フォルダ --tool build/KitRenderTest_artefacts/Release/KitRenderTest`（`make` → `KitRenderTest … --events … [--mix …]` → `check` を続けて行う。別々にも呼べる） |
+| `transcribe_parity.py` | プラグイン側の採譜（C++: 間引き → 対数メル → ONNX Runtime → 打点を拾う）が Python の参照実装（`transcribe_onnx`）と同じ結果を出すかを確かめる（CI の transcribe-parity。6 通りのサンプリング周波数で、対数メルと確率の差 0） | `python analysis/transcribe_parity.py run 作業フォルダ --tool build/TranscribeTest_artefacts/Release/TranscribeTest` |
+| `analyze_parity.py` | プラグイン側の解析（C++: パート分け → 打点の合わせ直し → 切り出し → キット → 強さ）が Python の参照実装（`analyzer.analyze`）と同じ結果を出すかを確かめる（CI の analyze-parity。合成音 4 本。4 本目は、音の頭と終わりの間際に打を並べたもので、端の打の時刻と、キットの音に選ばれないことも確かめる。`--stems-dir data/egmd_stems` で実録音でも比べる。打の数・種類・強さは同じ、時刻と波形の差は 1e-14 以下、キットは同じ音、書き出した 24 bit の WAV も同じ値、`hits.mid` は同じバイト列、`analysis.json` も同じ） | `cmake -S plugin/Source/Analysis -B build-analysis && cmake --build build-analysis` → `python analysis/analyze_parity.py run 作業フォルダ --tool build-analysis/AnalyzeTest` |
+| `pipeline_parity.py` | プラグインの「ステムを解析」が通る経路の全体（C++ の `analyzeStem`: 音声ファイルを読む → 採譜 → パート分け → 切り出し → キット → 書き出し）が、Python の `analyze_stem.py` と同じ手順（`analyze` → `save_analysis`）と同じフォルダを作るかを確かめる（CI の transcribe-parity。合成音の 5 本: 16／24／32 bit の整数と 32 bit 浮動小数点の WAV、FLAC、ステレオ、日本語の入ったパス。`--stems-dir data/egmd_stems` で実録音でも比べる）。`time` は、3 分の合成のステムの解析の所要時間を測る（`--limit 60` で、1 分を超えたら終了コード 1。Phase 1 段階 2 の判定。結果の行に、コアの数と CPU の名前も出す。CI の計算機は、回によって速さが違う） | `python analysis/pipeline_parity.py run 作業フォルダ --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem`、`python analysis/pipeline_parity.py time 作業フォルダ --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem --limit 60` |
+| `check_regression.py` | **解析の回帰テスト**。`run_eval.py --json` の要約を、基準（`regression_baseline.json`）と比べる。クラウドでも取れる CC BY の標本（StemGMD 12 曲、E-GMD 14 本）で、MIDI だけの距離・種類ごとの距離・位置がずれる打の割合などが基準より悪くなっていないかを見る（CI の analysis-regression）。良くなったら `--update` で基準を更新する | `python analysis/check_regression.py data/results/regression_stemgmd.json stemgmd` |
+| `egmd_offsets.py` | E-GMD の正解（MIDI）と音の時刻のずれを、ファイルごとに測って `label_offsets.csv` に書く（配布物の全部 45,537 本で、18% が 10 ms 以上、3% が 50 ms 以上ずれている。test 分割は 31% と 9%）。学習と採点はこの一覧があれば自動で使う。最後の要約に、正解の時刻が確かでないので学習と採点に使わない本数が出る。`--stems` で `run_eval.py` の形のフォルダに `label_offset.txt` を書く | `python analysis/egmd_offsets.py D:\data\e-gmd-v1.0.0`、`python analysis/egmd_offsets.py --stems data/egmd_stems` |
+| `egmd_first_hits.py` | E-GMD の音の頭の打が、MIDI の時刻と、ずれを足した時刻の、どちらで鳴っているかを調べる（ずれのあるファイルでも、最初の打は MIDI の時刻のまま鳴っている。2026-12-19）。表を 3 つ出す: 最初の打の時刻とずれ（音は読まない）、頭の打が鳴っている場所、境目。先に `egmd_offsets.py` で `label_offsets.csv` を作っておく。打ごとの値は E-GMD のフォルダの `first_hits.json`。`--out` で、画面に出すものを UTF-8 のファイルにも書く。調べる道具。全部のデータで調べた結果は `docs/phase0/結果/2026-12-20_採譜v6_区分Aでの結果と頭の打の正解.md` の 4 で、正解の読み方（`drumeval.align.shifted_time`）は、それに合わせて直してある。表 3 の「境目」は、直す前に考えていた形（今の決まりは、境目ではなく、最初の打から 100 ms の直線） | `python analysis/egmd_first_hits.py D:\data\e-gmd-v1.0.0 --out data\results\first_hits.md` |
+| `make_bleed_set.py` | 学習の増強に使う「にじみ」（ドラム以外の楽器の音）を自作の合成音で作る（権利の明確な音だけ。製品に入れるモデル用） | `python analysis/make_bleed_set.py data/bleed_synth --minutes 60` |
+| `make_demo_kit.py` | 合成音からデモ用のキット（kit.json と WAV）を作る（プラグインの確認用） | `python analysis/make_demo_kit.py data/kits/demo` |
+| `train_transcriber.py` | 小さな CRNN を学習し ONNX に書き出す。合成データ（`--steps`）か E-GMD（`--egmd`）。`--finetune-stems` で実ステムの疑似ラベルに合わせる微調整（`--holdout all` で leave-one-out） | `python analysis/train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir data\stems --epochs 8 --out analysis/models/crnn_egmd_v1.onnx` |
+| `eval_egmd.py` | ONNX の採譜モデルを E-GMD の test 分割で測る（正解は MIDI）。`--split validation --write-thresholds` で、種類ごとに打をまとめた F が最も高いしきい値を選んで、モデルの `.json` に書く（学習が選んだ値は `thresholds_trained` に残る）。入力の音量は、モデルの `.json` の `input_level` に従う（しきい値も、その音量で選んで、選んだ条件を `thresholds_chosen_on` に書く）。`--input-level peak:-15`／`none` で、json と違う条件を試す（しきい値を書く回とは、一緒に使えない） | `python analysis/eval_egmd.py analysis/models/crnn_egmd_v1.onnx D:\data\e-gmd-v1.0.0` |
+| `sweep_transcription.py` | 標本のフォルダで、**採譜だけ**を、入力の音量としきい値を変えて測る（パート分けも音の書き出しもしないので、速い）。採譜モデルは音量をそろえずに対数メルを見るので、学習した音量（E-GMD: 最大値の中央が −15 dBFS）から外れると、答えが変わる。曲ごとの音量（最大値、p95）、入力の条件（そのまま、一律に下げる、最大値をそろえる、p95 をそろえる）ごとの F、しきい値ごとの F を、表にする。正解（`hits.mid`）にも、疑似正解（`hits_pseudo.csv`）にも使える | `python analysis/sweep_transcription.py <モデル.onnx> data/stems --out data/results/sweep.md` |
+| `put_model.py` | 学習した採譜モデル（`.onnx`・`.json`・`.best.pt`・`.log.txt`）を、モデルの置き場（非公開のリポジトリ `Takahironron/drum-sampler-models`）に写して、コミットして push する。学習した PC で走らせる。置き場のクローンが隣のフォルダに無ければ、最初にクローンする。評価用に限るモデル（v1〜v5、`crnn_ft_*`）は置かない。このリポジトリ（公開）には、学習したモデルをコミットしない | `python analysis/put_model.py crnn_egmd_v6` |
+| `transcribe_onnx.py` | ONNX の採譜モデルを ONNX Runtime で動かす | `python analysis/transcribe_onnx.py analysis/models/crnn_synth.onnx ステム.wav 推定.csv` |
+
+- 正解・推定の打点は CSV（`time_sec,class[,velocity]`）か MIDI（GM ドラムマップ、チャンネル10）。種類の名前は `drumeval/labels.py` の `FINE_TO_COARSE` を見る。採点では粗い5種（kick / snare / hihat / tom / cymbal）にまとめる。
+- 時刻の許容誤差は ±50 ms。M0-1 は kick / snare / hihat の F 値の単純平均。
+- STFT 距離は窓長 2048〜128 の5段で、スペクトル収束と対数振幅 L1 の和の平均。小さいほど近い。
+
+## 基準値の採譜と合成音（`drumeval/baseline.py`、`drumeval/synth.py`）
+
+- `baseline.py`: スペクトル・フラックスで打点を拾い、打点直後の低域／中域のエネルギー比でキックとスネアを分け、高域のフラックスでハイハットを拾う。公開モデルや自前の CRNN（3〜4週目）が「これより良い」ことを確かめる下限。きれいな合成音では F=1.0、にじみ（`bleed=0.3`）を足すとキック・スネアは 0.6 程度に落ちる。スネアの打では高域も立ち上がるので、スネアと同時に「ハイハット」も出してしまう（切り出しではその打が「重なり」扱いになる）。この弱点は学習モデルで直す。
+- `baseline.onsets_from_part`: パート別ステム（キックだけ、スネアだけ…）から打点を拾う。分離ツールのパート別ステムを疑似正解にするときに使う。その種類の帯域の包絡（直前 20 ms の二乗平均）が、その前 60 ms の平均を 6 dB 以上超えた瞬間を打点にし、大きい打より 30 dB 以上小さいものは捨てる。2026-11-15 に作り直した（それまでは余韻の途中と他の太鼓の漏れを数え、本当のキックの単独録音で 3 倍に数え過ぎていた。StemGMD の 12 曲で キックの F 0.52 → 0.98、スネア 0.80 → 0.88、ハイハット 0.96）。ごく弱いゴーストノートは落ちる。漏れが −20 dB と大きいステムではまだ数え過ぎる。
+- `synth.py`: 打点ラベルから合成のドラム音を描画する。採点の通しテストと、「自社の合成データで学習する」道の最小版。`bleed`（低域の雑音）と `reverb_tail`（残響）で難しさを足せる。
+
+## 切り出しとキット（`drumeval/extract.py`）
+
+- 前 0.1 秒・後 0.15 秒に他の打が無い打だけを切り出し、次の打の直前まで取る。音の終わりも「次の打」と同じに扱う（終わりまで 0.15 秒未満の打は、その種類に他に切り出せる打があれば、切り出さない。2026-12-19。下の「音の頭と終わりの打」）。上限は、混ざったドラムからは 1.5 秒、パート別の切り出しでは種類ごと（`MAX_LEN_SEC`: キック・スネア・ハイハット 1.5 秒、タム 2 秒、シンバル 4 秒。シンバルを 1.5 秒で切ると余韻のぶん高域が減る）。
+- 種類ごとにピークの大きさで層（既定 3）に分け、層の中の複数の打をラウンドロビン（既定 3）にする。打が少ない種類は層を減らす（方式 A）。
+- `build_kit_by_features`: 特徴（ピーク dB、減衰時間、スペクトル重心）の k-means で種類ごとに代表音を残し、`render_kit(..., hit_features=, hit_levels_db=, gain_match=True, choke=True)` で各打に最も近い音を選び、音量を合わせ、同じ種類の次の打で止める（方式 C）。合成音では A 0.75 → C 0.44（自己再現 0.10）。
+- 打点に強さが無ければ、打点直後 20 ms のピークを種類ごとの分布で 1〜127 に割り当てる（計画書 3.2）。
+- `--render` で同じ打点をキットで鳴らし直し、元のステムとの STFT 距離を出す。聞き比べ（M0-2）はこの2つの WAV で行う。
+- 尾の延長（次の打で切れた分）は Phase 2 の課題で、ここではやらない。
+
+## 解析の参照実装と、キットと MIDI の約束（`drumeval/analyzer.py`、`extract.py`）
+
+`analyzer.analyze(x, sr, model=…)` が、ステム 1 本からキットと打点を作る（段階 2 で C++／ONNX に移すときの基準）。`analyze_stem.py` はその CLI。
+
+1. 採譜（ONNX のモデル。`hits=` で打点を渡せばそれを使う）→ 2. NMFD でパート分け → 3. **打点の合わせ直し**（`refine_onsets`。下）→ 4. **音の無い打を除く**（`silent_hits`: その種類の大きい打より 40 dB 以上小さい打。採譜の誤検出のうち、そのパートに音が無い時刻のもの）→ 5. 切り出し → 6. **キット**（`build_kit_by_level`。下）→ 7. 強さ。
+
+**打点の合わせ直し**（`refine_onsets`）: 種類ごとに立ち上がりの形のひな形（各打の立ち上がりの強さの中央値）を作り、各打をひな形との相互相関が最大になる位置へ動かす（元の時刻から ±20 ms、隣の同じ種類の打との間隔の 0.45 倍まで）。同じ種類の打は立ち上がりの同じ位置に時刻がそろうので、どの音をどの打の時刻に置いても位置が合う。2026-11-17 に作り直した: それまでの「1 打ごとに立ち上がりを探す」方法は、正解の打点でもキックの 10% を 5 ms 以上ずらしていた（区分 A の a07 で「MIDI だけだとキックが悪い」。方式 C は打ごとに相互相関で置き直すので隠れていた）。正解の時刻との差のばらつきが 5 ms を超える打は、StemGMD でキック 11% → 1%、スネア 7% → 2%、ハイハット 9% → 5%。E-GMD でキック 4% → 1%、スネア 9% → 8%、ハイハット 15% → 8%（正解の打点から始めたとき）。音の頭と終わりの間際の打（比べる区間が音の外に出る打。頭から 50 ms 以内と、終わりの 40 ms 以内）は、音の外を無音として比べる（2026-12-19。それまでは動かさず、採譜の刻み = 約 10 ms のままだった）。合わせた打点が音の頭より前に来る打（音が、その打の途中から始まっている）は、合わせない。
+
+**キット**（`build_kit_by_level`。製品のキット）: 種類ごとに、音量の順に 24 個の区分（同じ数ずつ）に分け、各区分から「普通の音」（音色がその区分の中央に最も近く、余韻の途中で切れていない音）を 1 つずつ選ぶ。**分離の確からしさ**の低い打からは取らない。MIDI では音量だけで音を選ぶので、音色のばらつきを覆う選び方（`build_kit_by_features`。特徴の k-means の代表。方式 C 用）だと、他の音が混ざった打や余韻の切れた打が、音量の近い普通の打に当たる。MIDI だけの距離は、StemGMD 1.04／1.54 → 1.02／1.50、E-GMD 0.92／1.18 → 0.84／1.13（正解の打点／取りこぼしあり）。
+
+**分離の確からしさ**（`nmfd.hit_confidence`、0〜1）: 打点から 60 ms の間の、Wiener マスクの値の平均（そのパートの取り分で重み付け）。1 に近いほど、その時刻のその帯域はそのパートの音だけ。小さいほど他の音と重なっていて、取り出した音には他の音が混ざる。StemGMD の本当のパート別録音で、打ごとの SN 比との順位相関は 0.78（キック）〜0.92（ハイハット）。スネアと同時に鳴ったハイハットは SN 比の中央値が +2.4 dB しかなく（単独なら +9.4 dB）、そのまま代表音にすると、キットのハイハットの 31〜33% が「ほぼ別の太鼓の音」になる。0.8（とその種類の中央値の小さい方）未満の打を候補から外すと 1〜3% に減る（`extract.confident_segments`）。重なった打も、打点（MIDI）と強さには残る。計画書の「信頼度表示」（Phase 2）の材料にもなる（`kit.json` の各音の `confidence`、`analysis.json` の `confidence_median`）。
+
+**音の頭と終わりの打**（2026-12-19。キットの音の候補にしない打も、打点（MIDI）と強さには残る）:
+
+- **音の終わりで切れた打は、キットの音の候補にしない**: 音の終わりを「次の打」と同じに扱い、終わりまで 0.15 秒未満の打は切り出さない（`select_isolated_hits` の `duration`）。その種類に、それしか切り出せる打が無いときだけ、使う。
+- **位置を合わせられなかった打も、候補にしない**（`aligned_segments`。`refine_onsets` の `stats["corr"]` が None の打）: 音の頭で切れている打と、立ち上がりの無い打（立ち上がりの強さが、その種類の中央値の 1% 未満）。時刻が採譜の刻みのままなので、切り出した音の頭から立ち上がりまでの長さが、他の音とそろわない。その種類に、合わせた打の音が 1 つも無いとき（打が 4 つ未満の種類など）は、外さない。
+- **頭の打は、無音を足して切り出す**: 打点が音の頭から 2 ms 以内の打（ループを小節の頭で切ったもの）は、切り出すときに、足りない分を無音で埋める（立ち上がりが、他の音と同じ「頭から 2 ms」に来る。それまでは、頭の 1 ms のフェードインが立ち上がりに掛かっていた）。
+- きっかけ: StemGMD の標本の 1 曲で、曲の終わりで切れたキックの断片（41 ms）がキットの音に選ばれ、大きいキック 6 打に使われていた（その曲のキックの距離 0.354 → 0.198）。60 秒だけ解析するときは、終わりで切れる打が必ずある。正解の打点での MIDI だけの距離は、StemGMD の 12 曲で 1.007 → 0.988（キック 0.279 → 0.254）、E-GMD の 14 本で 0.848 → 0.845（キック 0.254 → 0.244）。記録は `docs/phase0/結果/2026-12-19_採譜v6_生音の標本と入力の音量.md` の 7。
+- 見分けられないもの: 音が打の途中から始まるステムで、切れ方が深いとき（立ち上がりの鋭い音、または数 ms 以上切れた低い音）は、立ち上がりの欠けた音が候補に入ることがある。
+- 評価の道具の方式 C（`render_kit` の `align`）も、頭から 2 ms 以内の打を鳴らす（置く位置が音の頭より前に出る分を捨てる。`render_midi` と同じ）。2026-12-19 まで、その打を丸ごと飛ばしていた（頭の打の時刻を合わせ直すようにしたら、方式 C のキックの距離だけが、1 曲で 0.1 ほど大きく出て、気付いた）。
+
+**キットと MIDI の約束**（プラグインの `SampleEngine` と同じ。変えるときは両方を変える）:
+
+- **強さ ↔ 音量**: MIDI の強さ 1〜127 は、種類ごとの打のピークの範囲（`kit.json` の `level_range_db`: [下限, 上限]）に dB で線形に対応する（`velocity_for_level`／`level_for_velocity`）。上限はその曲のその種類の最も大きい打、下限は「上限 − 30 dB」と最も小さい打の小さい方（`level_range_for`）。
+- **音の選び方**: その種類の代表音のうち、ピークが目標に最も近い音。残りの差は音量で合わせる（持ち上げるのは +12 dB まで。下げる側は制限しない）。同じ強さなら同じ音（ラウンドロビンはしない。±0.5 dB の幅で回しても距離が 0.12〜0.17 増える）。
+- **位置**: 各音は立ち上がりの 2 ms 前から始まる（`lead_sec`。打点が音の頭から 2 ms 以内の打は、足りない分を無音で埋めてある）。`render_midi` は打点の 2 ms 前から置く。プラグインは打点から鳴らし始め、2 ms を遅れとしてホストに伝える（ホストが補正して、立ち上がりが打点に重なる）。
+- **チョーク**: シンバル以外は、同じ種類の次の打の立ち上がりから 5 ms で前の音を止める。
+- `render_midi(hits, kit)` が、この約束で MIDI だけからキットを鳴らす参照実装。`render_kit(..., hit_features=…)`（方式 C）は打ごとに元の音の特徴で音を選ぶので、MIDI に無い情報を使っている。**プラグインで実際に鳴るのは `render_midi` の音。**
+- C++ のエンジンと `render_midi` は 1 サンプル単位で一致する（差の最大 5e-7。`engine_parity.py`）。
+
+**種類ごとのチャンネル**（`drumeval/mixer.py`。プラグインの `Mixer` と同じ。変えるときは両方を変える）: プラグインは、鳴った音を種類（kick、snare、hihat、tom、cymbal）ごとに EQ → コンプ → 音量 → 定位 に通して、左右に出す（Phase 1 の段階 3）。
+
+- `StripSettings` が 1 つのチャンネルの設定（項目の名前と既定値は、プラグインの `kit::StripSettings` と `mix.json` と同じ）。`render_mix(hits, kit, mix)` が、`render_midi` と同じ鳴らし方で種類ごとの音を作り、それぞれのチャンネルを通して、ステレオで返す。既定の設定（`default_mix()`）なら、左右とも `render_midi` と同じ音。
+- EQ: ローカット（12 dB/oct。20 Hz 以下なら通さない）、低域と高域のシェルフ、中域のピーク。係数は Audio EQ Cookbook（Robert Bristow-Johnson）の式。増減が 0 dB の帯は、何もしないのと同じ。
+- コンプ: 1 サンプルごとの大きさ（dB）がしきい値を超えた分を比で下げる（折れ目は 6 dB の幅でなだらか）。下げる量を、アタックとリリースの時定数でならす。先読みは無い。その後にメイクアップ。
+- 定位: 中央で左右とも 1 倍、端で片方が √2 倍（足した強さが一定）。ソロのチャンネルが 1 つでもあれば、ソロのチャンネルだけを鳴らす。ミュートはソロより強い。
+- 設定のファイルは `mix.json`（キットのフォルダ、`kit.json` の隣。`save_mix`／`load_mix`）。種類の名前 → 項目の表で、書いていない項目は既定値。プラグインの「キットに保存」「キットから読む」と同じ形。
+- C++ の `Mixer` と `render_mix` は、設定が止まっているときに 1 サンプル単位で一致する（3 通りの設定で、差の最大 5e-7。`engine_parity.py`）。鳴っている途中で設定を動かしたときの音（20 ms かけて動かす）は、Python の側には無い（プラグインの `PluginMixTest` が、段にならないことを確かめる）。
+
+## パート分け（`drumeval/nmfd.py`）
+
+- NMFD（非負値行列因子分解の畳み込み版）。採譜の打点で活性を縛る: 各打に「窓」（打点の少し前から、同じ種類の次の打の手前まで。上限はキック 1 秒、スネア・タム 1.5 秒、ハイハット 1 秒、シンバル 4 秒）を作り、活性は窓の中だけ許す。窓の中は自由なので、余韻も、同じ種類の取りこぼした打も、そのパートが受ける。KL ダイバージェンスの乗法更新を 40 回まわし、Wiener マスクで分ける。パートと残差の和は元に等しい。
+- 残差の成分は、どのパートでも説明できない音（窓の外の取りこぼした打、打点の無いパーカッション、にじみ）を受ける。残差の活性には軽い罰（`residual_penalty` 0.5）を掛け、ドラムで説明できる残響や余韻まで残差が取らないようにする。ハイハットとシンバルのひな形には低域（300 Hz／200 Hz 未満）を持たせず、取りこぼしたキックがこれらのパートへ流れ込むのを防ぐ。タムの打が 4 つ以上あればタムのパートも作る（`parts_for_hits`）。
+- **2026-11-15 に直した不具合**: それまでは「打点からの距離で 1 → 0 に下がる係数」を更新のたびに活性へ掛けていた。係数は打点のフレームでもハイハット 0.83・キック 0.93 で、40 回で累積するので、打点の後の音（余韻、残響）がパートから消えて残差に落ち、再現が「こもる」「痩せる」。正解の打点でも自己再現の距離が 2.6 あった（直した後 0.2）。比較用に従来の設定を残してある（`NMFDConfig(**LEGACY)`、`run_eval.py --nmfd-legacy`）。
+- 計算は行列積にまとめてある（40 秒の音で数秒）。`compute_masks`／`apply_masks` でマスクを取り出せば、別の信号（本当のパート、にじみ）がどのパートへ行くかを測れる。
+- 測り方: クラウドでも手元でも、`fetch_stemgmd_sample.py`（本当のパートがある。SN 比）と `fetch_egmd_sample.py`（タム・シンバル・電子系のキットがある。再現の距離と帯域の差）の標本に `run_eval.py --parts nmfd-oracle` を掛ける。区分 A では SpectraLayers のパート別ステムが SN 比の基準になるが、分け方の違い（ハットとシンバル）で大きく負になることがあり、目安にとどまる。数字は `docs/phase0/結果/2026-11-15_段階1の聞き比べ_と_NMFDの修正.md`。
+- 学習モデルを使わないので権利が明確で軽い。弱いのは、スネアと同時に鳴るハイハット（スペクトルが重なる）とライドシンバル。質が足りなければ StemGMD で学習するモデル（計画書 3.3 の (1)）へ。
+
+## エフェクトの当てはめ（`drumeval/fx.py`）
+
+- チェーンは固定: 入力ゲイン → EQ（ローシェルフ 100 Hz、ピーキング、ハイシェルフ 5 kHz）→ リバーブ（RT60、高域の減衰、混ぜる量）。コンプ・歪み・ゲートはまだ無い。
+- **これは Phase 0 の試作のチェーンで、プラグインのチェーン（`drumeval/mixer.py`: 種類ごとに EQ → コンプ → 音量 → 定位）とは別。** Phase 2 で当てはめをプラグインに入れるときは、`mixer.py` のチェーンを目標にする（当てはめた設定が、そのままプラグインのパラメータと `mix.json` になる）。リバーブは、プラグインの側にまだ無い。
+- 初期値は解析的に出す（帯域ごとの長期スペクトルの差 → EQ とゲイン、目標の尾の減衰 → RT60）。そこから scipy の Powell 法（勾配なし）で多重解像度 STFT 距離を小さくする。
+- 合成テスト（既知のパラメータを掛けた音を目標にする）では、距離が 4.8 → 0.2 まで下がり、パラメータも正解に近づく（`tests/test_fx.py`）。実ステムでは「乾いた音」の基準が要るので、`extract_kit.py --render` の再現や内蔵ライブラリの音を乾いた音として使う。
+- PyTorch の微分可能な版（計画書 3.5 の手順 3）は、実ステムでこの形が効くと分かってから書く。
+
+## 採譜モデル（`drumeval/features.py`、`model.py`、`infer.py`）
+
+- 特徴量は対数メル（22.05 kHz、窓 1024、ホップ 220 ≒ 10 ms、64 バンド）。numpy だけで書き、C++ に同じ計算を移せるようにしている。
+- モデルは小さな CRNN（畳み込み2段 → 双方向 GRU → 各フレーム・各種類の確率）。打点はしきい値と局所最大で拾う。
+- `train_transcriber.py` は、合成データ（`synth.py` の乱数パターン。道具立ての確認用）か E-GMD（`drumeval/egmd.py`。実データ、CC BY 4.0、5 種: kick/snare/hihat/tom/cymbal）で学習し、ONNX に書き出して ONNX Runtime と PyTorch の出力が一致することを確かめる。E-GMD の増強は音量・EQ・にじみ（ドラム以外のステムを混ぜる）・雑音・飽和・残響。手順は `docs/phase0/E-GMD学習の手順.md`。`--finetune-stems data/stems --init-from <.pt> --holdout all` で、`run_eval.py` が書いた疑似正解（`hits_pseudo.csv`）で E-GMD のモデルを短く学習し直す（`drumeval/stems.py`。パートの無い種類は損失から外す。曲ごとの leave-one-out で前後の F を表にする）。CD 曲のステムで学習したモデルは評価用に限る（R3）。疑似正解は 2026-11-15 に作り直したので、それより前の `hits_pseudo.csv` で微調整したモデル（`crnn_ft_v5_*`、`crnn_ft_v5m_*`）はキックを数え過ぎる。微調整をやり直すときは、先に `run_eval.py` を 1 回走らせて疑似正解を書き直す。`--mix-init`（初期値との混合）は試した結果、採らない。
+- **E-GMD の正解の時刻のずれ**（`drumeval/align.py`、`egmd_offsets.py`）: E-GMD の配布物は、正解の MIDI と音がファイルごとに一定量ずれているものがある（全部の 45,537 本: 10 ms 以上 18%、30 ms 以上 8%、50 ms 以上 3%、最大 245 ms。2026-12-18。test 分割は 31% と 9%）。`label_offset` が、音の立ち上がりの強さと打点の列の相互相関からファイルごとのずれを測る。`egmd.read_index` は `label_offsets.csv` があれば `Track.offset` に入れ、`egmd.track_hits` が直した時刻の打点を返す（学習の `EGMDChunks`、検証、`eval_egmd.py` が使う）。ずれは演奏と録音のまとまり（キット 1〜44 と 51〜58。`egmd.recording_group`）で決まるので、`egmd.check_offsets` が同じまとまりの他のキットと突き合わせ、正解の時刻が確かでないもの（測れない、山がはっきりしない、範囲の端、まとまりの中で値が割れている、中央値と 10 ms より食い違う）に `Track.offset_note`（理由）を付ける。学習と採点は、理由の付いたものを使わない（2026-12-18 から）。E-GMD の MIDI は、パッドが鳴らす音に合わせてノート番号を書き換えてあり、タンバリン（54）とカウベル（56）がある。`egmd.track_hits` は `egmd.EGMD_NOTE_MAP`（`GM_DRUM_MAP` に 54 → ハイハット、56 → シンバルを足したもの）で読む（2026-12-18 から）。v5 までのモデルは直さないラベルで学習した。v5 の M0-1（test の 60 本）は、直さない正解で 0.773、直した正解で 0.819。`train_transcriber.py` は、学習と検証に使うトラックにずれを測っていないものがあると始めない（`--no-label-offsets` で直さずに学習する）。`eval_egmd.py` は、曲ごとの平均（打の無い曲を 1 と数える）のほかに、打をまとめた値と、ずれの大きさで分けた M0-1 を出す。 **ずれは、ファイルの頭の打には、全部は当てはまらない**（`align.shifted_time`。2026-12-20 から）: ずれがあるのは、最初の打が頭から 100 ms 以内にある演奏だけ。ファイルの最初の打は、MIDI の時刻のまま鳴っていて、最初の打から約 100 ms より後の打が、ずれの通りに動いている。その間の打は、ずれの一部だけ動いている（頭の 100 ms が、ずれの分だけ縮むか伸びた形）。`track_hits`（学習と `eval_egmd.py`）と `stems.truth_hits_in_window`（`run_eval.py` が `label_offset.txt` を足すところ）は、最初の打を動かさず、最初の打から 100 ms かけて、ずれを 0 から全部まで直線で足す。音で時刻を読んだ 75 打との差は、平均 3 ms、最大 15 ms（2026-12-19 までの「全部の打に足す」では、平均 10 ms、最大 78 ms。最初の打は、ずれの分だけ間違っていた）。なぜこうなっているかは、分かっていない。全部のデータ（2,089 まとまり）と音での確かめは、`docs/phase0/結果/2026-12-20_採譜v6_区分Aでの結果と頭の打の正解.md` の 4。
+- **にじみ**（`drumeval/bleed.py`、`make_bleed_set.py`）: 学習の増強でドラムの音に小さく混ぜる、ドラム以外の楽器の音。v6 からは自作の合成音だけを使う（v5 は区分 A の CD 曲のステムを使ったので評価用）。
+- 学習したモデル（`models/*.onnx`）は原則コミットしない。例外として、合成データで学習した小さな `crnn_synth_v0.onnx`（657 KB）は手元での比較用にコミットしてある。
+
+## テスト
+
+```
+cd analysis && python -m pytest -q tests
+```
+
+合成データで指標の動き（完全一致で 1、許容誤差の外で 0、EQ を変えると距離が増える、など）と、ラベル → 合成音 → 基準値の採譜 → 採点 の通し、切り出し → キット → 再生、エフェクトの当てはめ、学習 → ONNX → ONNX Runtime を確かめる。torch が無ければ学習のテストは飛ばす。解析の参照実装（ステム → キットと MIDI → 鳴らし直し）と、エンジンの一致の検査そのものも確かめる。種類ごとのチャンネル（`tests/test_mixer.py`）は、EQ の周波数特性（係数から計算した値と、実際に通した音）、コンプの静的な曲線とアタック・リリース、定位、ミュートとソロ、`mix.json` の読み書きを確かめる。一致の検査そのもの（`tests/test_engine_parity.py`）は、検査に使う設定が全部の項目をどこかの種類で既定値から動かしていることと、音量の 0.1 dB の違い・1 サンプルのずれ・左右の入れ替え・無音・モノラルを検査が落とすことを確かめる。
+
+## 評価用の MIDI 曲（`eval_midi/`）
+
+`make_eval_midi.py` で生成した 7 曲（ドラム ch 10 ＋ベース＋コード＋リード、`hits.csv` と `sections.csv` 付き）。自作の内容なのでコミットしてある。`data/stems/` にコピーし、DAW の VST で書き出して SpectraLayers で分離した `drums.wav` を足すと、正解付きの評価用ステムになる（手順は各フォルダの README）。
+
+## データの置き場（コミットしない）
+
+```
+data/
+  stems/<曲ID>/drums.wav | .flac  分離済みのドラムのステム
+  stems/<曲ID>/hits.csv | .mid    打点の正解（あれば）
+  stems/<曲ID>/sections.csv       区間のラベル（start_sec,end_sec,label）
+```
+
+曲ID と出どころは `docs/phase0/評価用ステム一覧.md` に書く。

@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""標本のフォルダで、採譜だけを、入力の音量としきい値を変えて測る（パート分けも音の書き出しもしないので、速い）。
+
+採譜モデルは、音量をそろえずに対数メルを見る。E-GMD（学習に使った音）は小さく録ってあり（最大値の中央が −15 dBFS、
+約 10 ms ごとの RMS の上から 5% の値の中央が −30 dBFS）、学習の増強は −12〜+6 dB。音の大きいステムでは、音量を下げてから
+採譜した方が合うことがある（2026-12-19。`docs/phase0/結果/2026-12-19_採譜v6_生音の標本と入力の音量.md`）。この道具は、手元の
+ステムで、その効き方を表にする::
+
+    python sweep_transcription.py models/crnn_egmd_v6.onnx data/stems --out data/results/2026-12-19_v6_sweep.md
+
+- 標本は `run_eval.py` と同じ形（`<曲ID>/drums.wav` と、正解 `hits.mid`／`hits.csv` か、疑似正解 `hits_pseudo.csv`）。
+  疑似正解は、`run_eval.py` が、パート別ステムのある曲のフォルダに書く。疑似正解の曲では、パート別ステムのある種類だけを数える。
+- 区間も `run_eval.py` と同じ（`start.txt` か疑似正解の CSV に書いてある位置から、最大 `--max-seconds` 秒）。
+- 数え方は `eval_egmd.py` と同じ: 打をまとめた値（全部の曲の打を足して数える）を主に見る。曲ごとの平均も出す。
+
+出す表:
+1. 曲ごとの音量（最大値、p95 ＝ 約 10 ms ごとの RMS の上から 5% の値）と、M0-1（そのまま／音量をそろえたとき）。
+2. 入力の条件ごとの F（モデルのしきい値）。条件は、そのまま、一律に下げる（`gain:-12`）、最大値をそろえる（`peak:-15`）、
+   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。
+3. しきい値ごとの F（`--sweep-at` の条件ごと。既定は、そのまま・`peak:-15`・`p95:-30`）。
+
+入力の音量をそろえる処理は、モデルの `.json` の `input_level`（最大値をそろえる。`drumeval.infer`）で、プラグインにも入っている
+（2026-12-20）。この道具は、条件を自分で並べて比べるので、json の値には従わない（json の値は、結果の頭に書く）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from datetime import date
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from drumeval import transcription_scores  # noqa: E402
+from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
+from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
+from drumeval.labels import M0_CLASSES  # noqa: E402
+from drumeval.stems import read_stem_songs  # noqa: E402
+from stft_distance import load_mono  # noqa: E402
+
+DEFAULT_CONDITIONS = ("gain:0", "gain:-6", "gain:-12", "gain:-18", "peak:-9", "peak:-12", "peak:-15", "peak:-18", "peak:-21",
+                      "p95:-24", "p95:-27", "p95:-30", "p95:-33")
+DEFAULT_SWEEP_AT = ("gain:0", "peak:-15", "p95:-30")
+
+
+def condition_gain(x: np.ndarray, hop: int, cond: str) -> float:
+    """条件（`gain:-12`、`peak:-15`、`p95:-30`）から、音に掛ける係数を出す。形が違えば ValueError。"""
+    kind, sep, value = cond.partition(":")
+    if kind == "gain" and sep:
+        return 10.0 ** (float(value) / 20.0)
+    parse_input_level(cond)
+    return input_gain(x, hop, cond)
+
+
+def condition_name(cond: str) -> str:
+    kind, _, value = cond.partition(":")
+    if kind == "gain":
+        return "そのまま" if float(value) == 0.0 else f"{float(value):+g} dB"
+    return cond
+
+
+class Tally:
+    """種類ごとに、打をまとめた数（正解、推定、対応の付いた打）と、曲ごとの F を持つ。"""
+
+    def __init__(self, classes: tuple[str, ...]):
+        self.classes = classes
+        self.pooled = {c: [0, 0, 0] for c in classes}
+        self.per_song: list[dict[str, float]] = []  # 曲ごとの {種類: F}（ラベルのある種類だけ）
+
+    def add(self, ref, est, labeled: tuple[str, ...]) -> None:
+        st = transcription_scores(ref, est, self.classes)
+        f = {}
+        for c in self.classes:
+            if c not in labeled:
+                continue
+            f[c] = st[c].f_measure
+            self.pooled[c][0] += st[c].n_ref
+            self.pooled[c][1] += st[c].n_est
+            if st[c].n_ref and st[c].n_est:
+                self.pooled[c][2] += int(round(st[c].recall * st[c].n_ref))
+        self.per_song.append(f)
+
+    def prf(self, c: str) -> tuple[float, float, float]:
+        n_ref, n_est, n_hit = self.pooled[c]
+        p = n_hit / n_est if n_est else 0.0
+        r = n_hit / n_ref if n_ref else 0.0
+        return p, r, (2 * p * r / (p + r) if p + r else 0.0)
+
+    def m0_pooled(self) -> float:
+        return float(np.mean([self.prf(c)[2] for c in M0_CLASSES if c in self.classes]))
+
+    def m0_per_song(self) -> list[float]:
+        return [float(np.mean([f[c] for c in M0_CLASSES if c in f])) if any(c in f for c in M0_CLASSES) else float("nan") for f in self.per_song]
+
+    def cells(self) -> list[str]:
+        out = []
+        for c in self.classes:
+            p, r, f = self.prf(c)
+            out.append(f"{f:.3f}（{p:.2f}／{r:.2f}）" if self.pooled[c][0] or self.pooled[c][1] else "—")
+        return out
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("model", help="ONNX の採譜モデル（同じ名前の .json が隣に要る）")
+    ap.add_argument("stems_dir", help="標本のフォルダ（run_eval.py と同じ形）")
+    ap.add_argument("--out", default=None, help="Markdown の出力先。省略時は標準出力")
+    ap.add_argument("--max-seconds", type=float, default=60.0, help="1 曲で使う長さ（秒）")
+    ap.add_argument("--only", default=None, help="曲 ID をコンマ区切りで指定すると、その曲だけ測る（例: a01,a07）")
+    ap.add_argument("--conditions", default=",".join(DEFAULT_CONDITIONS),
+                    help="表 2 の入力の条件（コンマ区切り）。gain:-12 = 一律に 12 dB 下げる、peak:-15 = 最大値を −15 dBFS に、p95:-30 = p95 を −30 dBFS に")
+    ap.add_argument("--sweep-at", default=",".join(DEFAULT_SWEEP_AT), help="表 3（しきい値ごとの F）を出す入力の条件（コンマ区切り）")
+    args = ap.parse_args(argv)
+
+    conditions = [c.strip() for c in args.conditions.split(",") if c.strip()]
+    sweep_at = [c.strip() for c in args.sweep_at.split(",") if c.strip()]
+    if "gain:0" not in conditions:
+        conditions.insert(0, "gain:0")  # 「そのまま」は、いつも出す（比べる相手）
+    try:
+        for c in (*conditions, *sweep_at):
+            condition_gain(np.ones(4), 2, c)
+    except ValueError as e:
+        print(f"条件の書き方が違う: {e}", file=sys.stderr)
+        return 2
+    stems_dir = Path(args.stems_dir)
+    if not stems_dir.is_dir():
+        print(f"フォルダが無い: {stems_dir.resolve()}", file=sys.stderr)
+        return 1
+    ids = [w.strip() for w in args.only.split(",") if w.strip()] if args.only else None
+    songs = read_stem_songs(stems_dir, ids, max_seconds=args.max_seconds)
+    if not songs:
+        print(f"正解（hits.mid／hits.csv）か疑似正解（hits_pseudo.csv）のある曲が無い: {stems_dir.resolve()}\n"
+              "  疑似正解は、python analysis/run_eval.py <フォルダ> を 1 回走らせると、パート別ステムのある曲のフォルダに書かれる", file=sys.stderr)
+        return 1
+
+    ort = import_onnxruntime()
+    cfg, classes, thr = load_meta(args.model)
+    thr_of = (lambda c: thr.get(c, 0.5)) if isinstance(thr, dict) else (lambda c: thr)
+    sess = ort.InferenceSession(str(args.model), providers=["CPUExecutionProvider"])
+    in_name = sess.get_inputs()[0].name
+
+    audio: list[np.ndarray] = []
+    for s in songs:
+        print(f"{s.song_id} ...", file=sys.stderr)
+        x_full, sr = load_mono(str(s.audio), None)
+        x = x_full[int(s.start * sr):][: int(s.seconds * sr)]
+        audio.append(np.asarray(resample_to(x, sr, cfg.sr), dtype=np.float64))
+
+    def probabilities(cond: str) -> list[np.ndarray]:
+        return [sess.run(None, {in_name: log_mel(x * condition_gain(x, cfg.hop, cond), cfg)[None]})[0][0] for x in audio]
+
+    def tally(probs: list[np.ndarray], threshold) -> Tally:
+        t = Tally(classes)
+        for s, prob in zip(songs, probs):
+            t.add(s.hits, [h for h in pick_hits(prob, cfg, classes, threshold) if h.time < s.seconds], s.labeled)
+        return t
+
+    probs: dict[str, list[np.ndarray]] = {}
+    for cond in dict.fromkeys((*conditions, *sweep_at)):
+        print(f"入力 {condition_name(cond)} ...", file=sys.stderr)
+        probs[cond] = probabilities(cond)
+    at_model = {cond: tally(probs[cond], thr) for cond in conditions}
+
+    n_true = sum(1 for s in songs if s.truth == "hits")
+    lines = [f"# 採譜だけを、入力の音量としきい値を変えて測った結果（{date.today().isoformat()}）", ""]
+    model_level = model_input_level(args.model)
+    lines += [f"- モデル: `{Path(args.model).stem}`、しきい値 " + "／".join(f"{c} {thr_of(c):g}" for c in classes)
+              + (f"、入力の音量（モデルの json。プラグインが使う条件）は `{model_level}`" if model_level
+                 else "、入力の音量は、そろえない（モデルの json に input_level が無い。プラグインが使う条件は「そのまま」）"),
+              f"- 標本: `{stems_dir}` の {len(songs)} 曲（正解のある曲 {n_true}、疑似正解の曲 {len(songs) - n_true}）。1 曲 最大 {args.max_seconds:g} 秒",
+              "- F は、打をまとめた値（かっこは、適合率／再現率）。M0-1 は、キック・スネア・ハイハットの F の平均。疑似正解の曲では、パート別ステムのある種類だけを数える",
+              "- 音量は、モデルが見る音（モノラル、" + f"{cfg.sr:,} Hz）で測る。p95 は、約 10 ms ごとの RMS の、上から 5% の値",
+              "- 学習に使った E-GMD の音は、最大値の中央が −15 dBFS、p95 の中央が −30 dBFS（test の 37 本で測った値）", ""]
+
+    # 1. 曲ごとの音量
+    show = [c for c in ("gain:0", "peak:-15", "p95:-30") if c in at_model]
+    per_song = {c: at_model[c].m0_per_song() for c in show}
+    lines += ["## 1. 曲ごとの音量と M0-1", "",
+              "| 曲 | 正解 | 最大値（dBFS） | p95（dBFS） | RMS（dBFS） | " + " | ".join(f"M0-1（{condition_name(c)}）" for c in show) + " |",
+              "|---|---|---|---|---|" + "---|" * len(show)]
+    peaks, p95s = [], []
+    for i, (s, x) in enumerate(zip(songs, audio)):
+        peak, p95 = level_db(x, cfg.hop, "peak"), level_db(x, cfg.hop, "p95")
+        rms = 10.0 * np.log10(max(float(np.mean(x**2)), 1e-30))
+        peaks.append(peak)
+        p95s.append(p95)
+        lines.append(f"| {s.song_id} | {'正解' if s.truth == 'hits' else '疑似正解'} | {peak:.1f} | {p95:.1f} | {rms:.1f} | "
+                     + " | ".join(f"{per_song[c][i]:.3f}" for c in show) + " |")
+    lines += ["", f"- 最大値の中央 {np.median(peaks):.1f} dBFS（{min(peaks):.1f}〜{max(peaks):.1f}）、p95 の中央 {np.median(p95s):.1f} dBFS（{min(p95s):.1f}〜{max(p95s):.1f}）", ""]
+
+    # 2. 入力の条件ごとの F
+    lines += ["## 2. 入力の音量ごとの F（モデルのしきい値）", "",
+              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 |", "|---|" + "---|" * (len(classes) + 2)]
+    for cond in conditions:
+        t = at_model[cond]
+        lines.append(f"| {condition_name(cond)} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} | {np.nanmean(t.m0_per_song()):.3f} |")
+    lines += ["", "- 数えた正解の打: " + "、".join(f"{c} {at_model['gain:0'].pooled[c][0]}" for c in classes), ""]
+
+    # 3. しきい値ごとの F
+    lines += ["## 3. しきい値ごとの F", ""]
+    for cond in sweep_at:
+        lines += [f"### 入力: {condition_name(cond)}", "", "| しきい値 | " + " | ".join(classes) + " | M0-1 |", "|---|" + "---|" * (len(classes) + 1)]
+        best = {c: (-1.0, 0.0) for c in classes}
+        for th in THRESHOLD_GRID:
+            t = tally(probs[cond], th)
+            lines.append(f"| {th:g} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} |")
+            for c in classes:
+                f = t.prf(c)[2]
+                if f > best[c][0]:
+                    best[c] = (f, th)
+        t = tally(probs[cond], thr)
+        lines.append("| モデルの値 | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} |")
+        lines += ["", "- F が最も高いしきい値: " + "、".join(f"{c} {best[c][1]:g}（{best[c][0]:.3f}）" for c in classes), ""]
+
+    text = "\n".join(lines) + "\n"
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.out).write_text(text, encoding="utf-8")
+        print(f"書き出した: {args.out}", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

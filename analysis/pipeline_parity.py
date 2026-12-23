@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""プラグイン側の解析の全体（C++: 音声ファイルを読む → 採譜 → パート分け → 切り出し → キット → 書き出し）が、Python の参照実装
+（`analyze_stem.py` と同じ `drumeval.analyzer.analyze` → `save_analysis`）と同じフォルダを作るかを確かめる。
+
+採譜だけ（`transcribe_parity.py`）と、採譜の後の段だけ（`analyze_parity.py`）は別に確かめてある。ここは、プラグインが実際に通る
+経路（`plugin/Source/StemAnalysis.cpp` の `analyzeStem`）を端から端まで通す: 音声ファイルの読み方（16／24 bit の整数、ステレオ）、
+モデルの json、採譜の打点の受け渡し、結果のフォルダ（`kit.json` と WAV、`hits.mid`、`analysis.json`）。
+CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
+
+使い方::
+
+    python pipeline_parity.py make  作業フォルダ [--model models/crnn_synth_v0.onnx]     # 検査用のステムと、Python の結果を書く
+    AnalyzeStem 作業フォルダ/日本語のフォルダ/<ファイル> 作業フォルダ/日本語のフォルダ/cpp_<名前> --model <model.onnx>     # ステムごとに
+    python pipeline_parity.py check 作業フォルダ        # 比べる（違えば終了コード 1）
+    python pipeline_parity.py run   作業フォルダ --tool <AnalyzeStem の実行ファイル>     # 上の 3 つを続けて行う
+    python pipeline_parity.py time  作業フォルダ --tool <AnalyzeStem の実行ファイル> [--seconds 180] [--limit 60]     # 所要時間を測る
+
+- 検査用のステムは合成音の 6 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
+  32 kHz モノラルの 32 bit の整数（ここまで WAV）、44.1 kHz ステレオの 16 bit の FLAC。
+  整数の形式も、Python（libsndfile）と C++（JUCE で整数のまま読んで 2^31 で割る）は同じ値を読む。
+  6 本目は、小さい音（−32 dBFS）のステムで、json に `input_level` を足したモデルの写しで解析する（採譜の前に入力の音量をそろえる経路。
+  2026-12-20。キットの音は、元の音量のまま切り出される）。
+- ステムと結果は、名前に日本語の入ったフォルダに置く（Windows で、日本語のパスをそのまま扱えることも確かめる）。
+- `--stems-dir data/egmd_stems`（`drums.wav` のあるフォルダの集まり）を付けると、本物の録音でも比べる
+  （`--max-stems` 本、頭から `--stem-seconds` 秒）。
+- 比べるもの: `kit.json`（選んだ音の元の時刻、ピーク、特徴、強さの範囲）、24 bit の WAV、`hits.mid`（バイト列）、`analysis.json`。
+- Python と C++ の ONNX Runtime の版が違うと、確率の最後の桁が変わって、しきい値の際の打が食い違うことがある（CI は同じ版にそろえる）。
+- `time` は、長い合成のステム（既定は 3 分）を C++ のプログラムだけで解析して、所要時間（プログラムの起動から終了まで）を出す。
+  `--limit` 秒を超えたら終了コード 1（Phase 1 段階 2 の判定「3 分の曲を 1 分以内で解析」。CI は Windows と Linux で毎回測る）。
+  同梱の合成音のモデルは 3 種類（キック・スネア・ハイハット）なので、5 種類のモデルより、パート分けの計算が軽い。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from analyze_parity import compare_kit_folders, compare_result_files  # noqa: E402
+from drumeval.analyzer import analyze, save_analysis  # noqa: E402
+from drumeval.infer import transcribe_onnx  # noqa: E402
+from stft_distance import load_mono  # noqa: E402
+from transcribe_parity import DEFAULT_MODEL, level_model, make_stem  # noqa: E402
+
+SUBFOLDER = "日本語のフォルダ"  # ステムと結果を置く所（日本語のパスを通す）
+# (種類_周波数, 形式, 秒, ファイルの種類)。32 bit の整数は、単精度を経由する読み方だと下の桁が落ちる形式
+SYNTH_STEMS = (("mono_44100", "PCM_16", 16.0, "wav"), ("stereo_48000", "PCM_24", 12.0, "wav"), ("mono_22050", "FLOAT", 10.0, "wav"),
+               ("mono_32000", "PCM_32", 8.0, "wav"), ("stereo_44100", "PCM_16", 8.0, "flac"))
+# 入力の音量をそろえる経路のステム: (名前, 元にする形, 形式, 秒, ファイルの種類, 音量の倍率)。モデルは、json に input_level を足した写し
+LEVEL_STEM = ("quiet_mono_44100", "mono_44100", "PCM_24", 8.0, "wav", 0.05)
+
+
+def python_reference(wav: Path, model: Path, out_dir: Path) -> dict:
+    """`analyze_stem.py` と同じ手順（音声ファイルを読む → analyze → save_analysis）。"""
+    t0 = time.perf_counter()
+    x, sr = load_mono(str(wav), None)
+    a = analyze(x, sr, model=model)
+    meta = save_analysis(a, out_dir)
+    return {"seconds": a.duration, "sr": sr, "hits": len(a.hits), "kit": sum(meta["kit"].values()), "elapsed": time.perf_counter() - t0}
+
+
+def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_stems: int, stem_seconds: float) -> int:
+    import soundfile as sf
+
+    folder = work / SUBFOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    stems: list[dict] = []
+    for i, (name, subtype, seconds, ext) in enumerate(SYNTH_STEMS):
+        x, sr = make_stem(name, seconds, seed + 10 * i + 5)
+        sf.write(folder / f"{name}.{ext}", x, sr, subtype=subtype)
+        stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1])})
+    # 小さい音のステムを、json に input_level のあるモデルの写しで解析する（音量をそろえないと、採譜の答えが変わるステム）
+    name, base, subtype, seconds, ext, scale = LEVEL_STEM
+    x, sr = make_stem(base, seconds, seed + 95)
+    sf.write(folder / f"{name}.{ext}", scale * x, sr, subtype=subtype)
+    levelled = level_model(work, model)
+    quiet, _ = load_mono(str(folder / f"{name}.{ext}"), None)
+    if [(h.cls, h.time) for h in transcribe_onnx(quiet, sr, levelled)] == [(h.cls, h.time) for h in transcribe_onnx(quiet, sr, model)]:
+        print(f"{name}: 音量をそろえても、採譜の打点が変わらない（検査になっていない）")
+        return 1
+    stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1]), "model": str(levelled)})
+    if stems_dir is not None:  # 本物の録音（評価用のステムのフォルダ）。頭から切って、元と同じ形式で書く
+        for d in sorted(p for p in stems_dir.iterdir() if (p / "drums.wav").exists())[:max_stems]:
+            subtype = sf.info(str(d / "drums.wav")).subtype
+            subtype = subtype if subtype in ("PCM_16", "PCM_24", "FLOAT") else "PCM_24"
+            x, sr = sf.read(str(d / "drums.wav"), dtype="float64", always_2d=True)
+            x = x[: int(stem_seconds * sr)]
+            sf.write(folder / f"{d.name}.wav", x, sr, subtype=subtype)
+            stems.append({"name": d.name, "file": f"{d.name}.wav", "subtype": subtype, "channels": int(x.shape[1])})
+    for stem in stems:
+        info = python_reference(folder / stem["file"], Path(stem.get("model") or model), folder / f"python_{stem['name']}")
+        stem.update(info)
+        print(f"書き出した: {stem['file']}（{info['seconds']:.1f} 秒、{info['sr']} Hz、{stem['channels']} ch、{stem['subtype']}）、"
+              f"Python: 打 {info['hits']}、キットの音 {info['kit']}、所要 {info['elapsed']:.1f} 秒")
+    (work / "pipeline_stems.json").write_text(json.dumps({"model": str(model), "stems": stems}, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
+def compare(work: Path, stem: dict) -> tuple[bool, str]:
+    name = stem["name"]
+    py_dir, cpp_dir = work / SUBFOLDER / f"python_{name}", work / SUBFOLDER / f"cpp_{name}"
+    lines = [f"{stem['file']}: {stem['seconds']:.1f} 秒、{stem['sr']} Hz、{stem['channels']} ch、{stem['subtype']}"
+             + ("、入力の音量をそろえるモデル（json の input_level）" if stem.get("model") else "")]
+    problems: list[str] = []
+    for found, line in (compare_kit_folders(py_dir, cpp_dir), compare_result_files(py_dir, cpp_dir)):
+        problems += found
+        if line:
+            lines.append("    " + line)
+    if (cpp_dir / "analysis.json").exists():
+        got = json.loads((cpp_dir / "analysis.json").read_text(encoding="utf-8"))
+        want = json.loads((py_dir / "analysis.json").read_text(encoding="utf-8"))
+        lines.append("    打の数: " + " ".join(f"{c} {n}" for c, n in want["hits"].items())
+                     + f"  所要: C++ {sum(got.get('timings_sec', {}).values()):.1f} 秒／Python {sum(want['timings_sec'].values()):.1f} 秒")
+    if problems:
+        lines.append("    ← " + "、".join(problems))
+    return not problems, "\n".join(lines)
+
+
+def cmd_check(work: Path) -> int:
+    ok = True
+    for stem in json.loads((work / "pipeline_stems.json").read_text(encoding="utf-8"))["stems"]:
+        good, text = compare(work, stem)
+        print(text)
+        ok &= good
+    print("一致" if ok else "不一致")
+    return 0 if ok else 1
+
+
+def cmd_run(work: Path, model: Path, tool: Path, seed: int, stems_dir: Path | None, max_stems: int, stem_seconds: float, threads: int) -> int:
+    """make → C++ のプログラム → check を続けて行う。"""
+    import subprocess
+
+    if cmd_make(work, model, seed, stems_dir, max_stems, stem_seconds) != 0:
+        return 1
+    folder = work / SUBFOLDER
+    for stem in json.loads((work / "pipeline_stems.json").read_text(encoding="utf-8"))["stems"]:
+        name = stem["name"]
+        cmd = [str(tool), str(folder / stem["file"]), str(folder / f"cpp_{name}"), "--model", str(stem.get("model") or model)]
+        if threads > 0:
+            cmd += ["--threads", str(threads)]
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            print(f"{tool.name} が失敗した（{name}、終了コード {r.returncode}）")
+            return 1
+    return cmd_check(work)
+
+
+def cpu_name() -> str:
+    """この計算機の CPU の名前（所要時間を読むときの手掛かり。CI の計算機は、回によって CPU が違う）。取れなければ空。"""
+    import platform
+
+    try:
+        if sys.platform == "win32":
+            import winreg
+
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                return str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+        if sys.platform == "darwin":
+            import subprocess
+
+            return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True).stdout.strip()
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.lower().startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    except Exception:  # 名前が取れなくても、計測は続ける
+        pass
+    return platform.processor()
+
+
+def cmd_time(work: Path, model: Path, tool: Path, seed: int, seconds: float, limit: float, threads: int) -> int:
+    """長い合成のステムを C++ のプログラムで解析して、所要時間を出す。`limit` 秒（0 より大きいとき）を超えたら 1 を返す。"""
+    import os
+    import shutil
+    import subprocess
+
+    import soundfile as sf
+
+    folder = work / SUBFOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    wav, out_dir = folder / "long.wav", folder / "cpp_long"
+    x, sr = make_stem("mono_44100", seconds, seed + 7)
+    sf.write(wav, x, sr, subtype="PCM_16")
+    shutil.rmtree(out_dir, ignore_errors=True)
+    cmd = [str(tool), str(wav), str(out_dir), "--model", str(model)]
+    if threads > 0:
+        cmd += ["--threads", str(threads)]
+    t0 = time.perf_counter()
+    r = subprocess.run(cmd)
+    elapsed = time.perf_counter() - t0
+    if r.returncode != 0:
+        print(f"{tool.name} が失敗した（終了コード {r.returncode}）")
+        return 1
+    hits = json.loads((out_dir / "analysis.json").read_text(encoding="utf-8"))["hits"]
+    cpu = cpu_name()
+    print(f"{x.shape[0] / sr:.0f} 秒のステム（{sr} Hz、打 {sum(hits.values())}: " + " ".join(f"{c} {n}" for c, n in hits.items())
+          + f"）の解析: {elapsed:.1f} 秒（プログラムの起動から終了まで。この計算機のコアの数 {os.cpu_count()}"
+          + (f"、CPU {cpu}" if cpu else "") + (f"、スレッド {threads}" if threads > 0 else "") + "）")
+    if limit > 0 and elapsed > limit:
+        print(f"上限の {limit:.0f} 秒を超えた")
+        return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("command", choices=("make", "check", "run", "time"))
+    ap.add_argument("work_dir", help="検査用のステムと、Python・C++ の結果を置くフォルダ")
+    ap.add_argument("--model", default=str(DEFAULT_MODEL), help="ONNX の採譜モデル（同じ名前の .json が要る）")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--tool", default=None, help="AnalyzeStem の実行ファイル（run、time）")
+    ap.add_argument("--threads", type=int, default=0, help="AnalyzeStem のスレッドの数（run、time。0 ならコアの数）")
+    ap.add_argument("--seconds", type=float, default=180.0, help="所要時間を測るステムの長さ（time）")
+    ap.add_argument("--limit", type=float, default=0.0, help="所要時間の上限（秒。time。超えたら終了コード 1。0 なら測るだけ）")
+    ap.add_argument("--stems-dir", default=None, help="本物の録音でも比べるときの、評価用のステムのフォルダ（例: data/egmd_stems）")
+    ap.add_argument("--max-stems", type=int, default=2)
+    ap.add_argument("--stem-seconds", type=float, default=30.0)
+    args = ap.parse_args(argv)
+    work = Path(args.work_dir)
+    stems_dir = Path(args.stems_dir) if args.stems_dir else None
+    if args.command == "make":
+        return cmd_make(work, Path(args.model), args.seed, stems_dir, args.max_stems, args.stem_seconds)
+    if args.command in ("run", "time") and not args.tool:
+        ap.error(f"{args.command} には --tool が要る")
+    if args.command == "run":
+        return cmd_run(work, Path(args.model), Path(args.tool), args.seed, stems_dir, args.max_stems, args.stem_seconds, args.threads)
+    if args.command == "time":
+        return cmd_time(work, Path(args.model), Path(args.tool), args.seed, args.seconds, args.limit, args.threads)
+    return cmd_check(work)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
