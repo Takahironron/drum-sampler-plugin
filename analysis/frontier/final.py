@@ -72,12 +72,16 @@ def polished(R: EarRenderer, kit: Kit, strengths=(1.0, 0.5)) -> dict[tuple[str, 
     return out
 
 
-def fit(x: np.ndarray, sr: int, b, steps=STEPS, onset: float = 1.0, total: int = 24, seed: int = 0, stages: dict | None = None):
-    """`kits.build` の結果 → (打, キット, 記録)。`stages` に辞書を渡すと、段ごとの（打, キット, 秒）も入れる。"""
+def fit(x: np.ndarray, sr: int, b, steps=STEPS, onset: float = 1.0, total: int = 24, seed: int = 0, stages: dict | None = None,
+        notes: dict[str, int] | None = None):
+    """`kits.build` の結果 → (打, キット, 記録)。`stages` に辞書を渡すと、段ごとの（打, キット, 秒）も入れる。
+
+    `notes`（種類 → 数）を渡すと、奏法の数を音のまとまりで決めずに、必ずその数に分ける。
+    """
     t0 = time.time()
     if "奏法" in steps:
-        names, info = split_segments(b.segments, sr, seed=seed)
-        kit = ordered(build_kit_by_notes(b.segments, names, sr, total))
+        names, info = split_segments(b.segments, sr, notes, seed=seed, force=notes is not None)
+        kit = ordered(build_kit_by_notes(b.segments, names, sr, total, 4 if notes is None else 2))
     else:
         names, info, kit = [s.cls for s in b.segments], {}, ordered(b.kit)
     segs = [type(s)(**{**s.__dict__, "cls": names[i]}) for i, s in enumerate(b.segments)]

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """実験 1-4: 物差しは、人の耳の点と合うか。分離したドラムのステムに人が点を付けた公開データ（2025 Metrics Bake-off。50 曲）で確かめる。
 
-データ（評価にだけ使う。リポジトリには入れない）:
+データ（評価にだけ使う。リポジトリには入れない。取ってくるのは fetch_bakeoff.py）:
   評定と 3 つの分離器の音: Jaffe & Burgoyne 2025, https://zenodo.org/records/15843081（README は CC BY-NC-SA 4.0、Zenodo の欄は CC BY 4.0）
   本物のドラムと IRM1（理想のマスク）: SiSEC18-MUS 30s Excerpts, https://zenodo.org/records/1256003
 
@@ -49,8 +49,7 @@ def files() -> dict[tuple[str, str], Path]:
         if m is None or "drums" not in norm(p.name):
             continue
         t = next((r.stem for r in (ROOT / "ref").glob("*.wav") if any(r.stem in q for q in parts)), None)
-        if t:
-            out[t, m] = p
+        out[t or norm(p.parent.name), m] = p  # 本物のドラムを取っていなければ（fetch_bakeoff.py --only-songs）、フォルダの名前で
     return out
 
 

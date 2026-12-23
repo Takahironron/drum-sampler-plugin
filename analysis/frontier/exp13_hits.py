@@ -20,15 +20,17 @@ from frontier.common import WORK, base_analysis, list_song_dirs, load_song, pmap
 from frontier.earrender import EarRenderer, Item  # noqa: E402
 from frontier.exp4_threshold import match, probabilities  # noqa: E402
 from frontier.exp6_refit import STAY, agreement, pairs, refit_levels  # noqa: E402
-from frontier.kits import measure  # noqa: E402
+from frontier.kits import build, measure  # noqa: E402
 
 import numpy as np  # noqa: E402
 
+from drumeval.analyzer import analyze  # noqa: E402
 from drumeval.extract import level_for_velocity, render_midi  # noqa: E402
 from drumeval.features import pick_hits  # noqa: E402
-from drumeval.labels import COARSE_CLASSES  # noqa: E402
+from drumeval.labels import COARSE_CLASSES, Hit  # noqa: E402
 
 LEVELS = (-6.0, -3.0, -1.5, 0.0, 1.5, 3.0, 6.0)
+RESPLIT = os.environ.get("FRONTIER_RESPLIT", "1") == "1"
 
 
 def logit(p: float) -> float:
@@ -38,6 +40,8 @@ def logit(p: float) -> float:
 def candidates(x, sr, a, prob, cfg, classes, thr, lam: float, low: float = 0.05) -> list[Item]:
     """1 回目の打（鳴っている）と、弱い候補（鳴っていない）。`cost` は、採譜の確率から来る罰。候補の強さは、分けたパートの、その時刻のピーク。"""
     out = []
+    usual = {c: [float(np.quantile(v, q)) for q in (0.1, 0.3, 0.5, 0.7, 0.9)] for c in a.kit.parts
+             if (v := [level_for_velocity(h.velocity, a.kit.level_range[c]) for h in a.hits if h.cls == c])}
     near = lambda c, i, r: float(np.clip(prob[max(i - r, 0) : i + r + 1, c].max(), 1e-3, 1 - 1e-3))  # noqa: E731
     for h in a.hits:
         c = classes.index(h.cls)
@@ -50,9 +54,12 @@ def candidates(x, sr, a, prob, cfg, classes, thr, lam: float, low: float = 0.05)
         q = a.parts[h.cls][max(int((h.time - 0.005) * sr), 0) : int((h.time + 0.04) * sr)]
         lv = 20 * np.log10(np.max(np.abs(q)) + 1e-9) if q.size else -120.0
         lo, hi = a.kit.level_range[h.cls]
-        if lv < hi - 45:
+        if h.cls not in usual:
             continue
-        out.append(Item(h.cls, h.time, float(np.clip(lv, lo, hi)), False, lam * (logit(thr[h.cls]) - logit(near(classes.index(h.cls), int(round(h.time * cfg.frame_rate)), 1)))))
+        it = Item(h.cls, h.time, float(np.clip(lv, lo, hi)), False, lam * (logit(thr[h.cls]) - logit(near(classes.index(h.cls), int(round(h.time * cfg.frame_rate)), 1))))
+        # 1 回目に見つからなかった打の音は、別のパートか残差に入っている。測った大きさだけでなく、その種類のふつうの強さも試す
+        it.info["強さ"] = sorted({it.level, *usual[h.cls]})
+        out.append(it)
     return out
 
 
@@ -73,8 +80,10 @@ def decide(R: EarRenderer, items: list[Item], passes: int = 3, swap: bool = True
         n = 0
         for it in every:
             s0 = it.info["s0"]
-            opts = [(False, it.level)] + [(True, float(np.clip((it.level if it.on else s0) + d, s0 - 9.0, s0 + 9.0))) for d in LEVELS]
-            _, _, g = R.try_options(it, opts, lambda v, s0=s0: STAY * ((v - s0) / 6.0) ** 2)
+            opts = [(False, it.level)] + ([(True, float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0))) for d in LEVELS] if it.on else [(True, v) for v in it.info.get("強さ", [it.level])])
+            _, _, g = R.try_options(it, opts, None if "強さ" in it.info else lambda v, s0=s0: STAY * ((v - s0) / 6.0) ** 2)
+            if it.on and "強さ" in it.info:
+                it.info["s0"] = it.level  # 足した打は、決まった強さを、はじめの強さとみなす
             n += g > 0
         if swap:
             for it in every:
@@ -85,8 +94,7 @@ def decide(R: EarRenderer, items: list[Item], passes: int = 3, swap: bool = True
                         continue
                     before, keep = value(R, [it, ot]), (it.level, ot.level)
                     R.apply(it, False, it.level)
-                    s0 = ot.info["s0"]
-                    R.try_options(ot, [(True, float(np.clip(s0 + d, s0 - 9.0, s0 + 9.0))) for d in LEVELS], lambda v, s0=s0: STAY * ((v - s0) / 6.0) ** 2)
+                    R.try_options(ot, [(True, v) for v in ot.info.get("強さ", [ot.level])])
                     if ot.on and value(R, [it, ot]) < before - 1e-7:
                         n += 1
                         continue
@@ -97,6 +105,18 @@ def decide(R: EarRenderer, items: list[Item], passes: int = 3, swap: bool = True
         if n < 0.02 * len(every):
             break
     return {"足した": sum(i.on and not first[id(i)] for i in every), "消した": sum(first[id(i)] and not i.on for i in every)}
+
+
+def revise(x, sr, a, model, lam: float = 3e-4) -> list[Hit]:
+    """1 回目の解析 `a` → 打の足し引きと入れ替えをした打点（強さは無し。パート分けからやり直して使う）。"""
+    prob, cfg, classes, thr = probabilities(x, sr, model)
+    R = EarRenderer(x, a.kit, sr, onset=1.0)
+    R.load(candidates(x, sr, a, prob, cfg, classes, thr, lam))
+    R.onset = 0.0
+    refit_levels(R)
+    R.onset, R.grid = 1.0, None
+    decide(R, [i for l in R.items.values() for i in l])
+    return [Hit(h.time, h.cls, None) for h in R.result()[0]]
 
 
 def one(arg):
@@ -131,8 +151,25 @@ def one(arg):
             R.grid = None
             info = decide(R, [i for l in R.items.values() for i in l], swap=swap)
         refit_levels(R)
-        put(name, *R.result(), info, time.time() - t0)
+        hs, kit = R.result()
+        put(name, hs, kit, info, time.time() - t0)
+        if lam is not None and RESPLIT:  # 決めた打で、パート分けからやり直す（足した打の音が、自分のパートに入る）
+            b = again(s.x, s.sr, hs)
+            Q = EarRenderer(s.x, b.kit, s.sr, onset=1.0)
+            Q.load([Item(h.cls, h.time, level_for_velocity(h.velocity, b.kit.level_range[h.cls])) for h in b.hits if h.cls in b.kit.level_range])
+            Q.onset = 0.0
+            refit_levels(Q)
+            Q.onset = 1.0
+            refit_levels(Q)
+            put(name + "→分け直し", *Q.result(), info, time.time() - t0)
     return corpus, s.id, rows
+
+
+def again(x, sr, hits):
+    """打点を決め直した後の、パート分けからキットまで。"""
+    raw = [Hit(h.time, h.cls, None) for h in hits]
+    a = analyze(x, sr, hits=raw)
+    return build(a.parts, a.sep_stats, raw, sr)
 
 
 def table(res) -> None:
@@ -145,7 +182,7 @@ def table(res) -> None:
             cells = " ".join(f"{q[:2]} {2 * v[2] / (v[0] + v[1]):.3f}({v[2] / max(v[1], 1):.2f}/{v[2] / v[0]:.2f})" if v[0] >= 20 else f"{q[:2]} 余分{int(v[1] - v[2])}" for q, v in zip(COARSE_CLASSES, n))
             f = [2 * sum(r[k]["数"][q][2] for q in COARSE_CLASSES) / sum(r[k]["数"][q][0] + r[k]["数"][q][1] for q in COARSE_CLASSES) for r in rs]
             f0 = [2 * sum(r["今"]["数"][q][2] for q in COARSE_CLASSES) / sum(r["今"]["数"][q][0] + r["今"]["数"][q][1] for q in COARSE_CLASSES) for r in rs]
-            print(f"{k:10s} 全打 F {2 * t[2] / (t[0] + t[1]):.3f}（良い曲 {sum(p > q + 1e-9 for p, q in zip(f, f0))}・悪い曲 {sum(p < q - 1e-9 for p, q in zip(f, f0))}） {cells} | "
+            print(f"{k:16s} 全打 F {2 * t[2] / (t[0] + t[1]):.3f}（良い曲 {sum(p > q + 1e-9 for p, q in zip(f, f0))}・悪い曲 {sum(p < q - 1e-9 for p, q in zip(f, f0))}） {cells} | "
                   + " ".join(f"{m} {np.mean([r[k][m] for r in rs]):.4f}" for m in ("耳", "聞こえ", "抜け", "余分", "stft"))
                   + (f" | 足した {np.mean([r[k]['足した'] for r in rs]):.1f} 消した {np.mean([r[k]['消した'] for r in rs]):.1f}" if "足した" in rs[0][k] else "") + f" | 強さの順位相関 {agreement(rs, k)} | {np.mean([r[k]['秒'] for r in rs]):.0f} 秒", flush=True)
 

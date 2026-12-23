@@ -19,6 +19,8 @@ from .percept import EarConfig, band_centers, excitation, frame_sec, specific_lo
 
 WINDOWS = ((0.0, 0.02), (0.02, 0.05), (0.05, 0.10), (0.10, 0.17), (0.17, 0.30))
 MAX_NOTES = {"kick": 2, "snare": 3, "hihat": 3, "tom": 4, "cymbal": 4}
+# General MIDI の打楽器の表にある、種類ごとのノートの数: 35・36／37・38・40／42・44・46／41・43・45・47・48・50／49・51・52・53・55・57・59
+GM_NOTES = {"kick": 2, "snare": 3, "hihat": 3, "tom": 6, "cymbal": 7}
 
 
 def timbre(audio: np.ndarray, sr: int, cfg: EarConfig = EarConfig()) -> np.ndarray:
@@ -74,9 +76,14 @@ def _silhouette(X: np.ndarray, lab: np.ndarray) -> float:
 
 
 def split_segments(segments: list[Segment], sr: int, max_notes: dict[str, int] | None = None, min_score: float = 0.25, min_size: int = 4,
-                   seed: int = 0) -> tuple[dict[int, str], dict]:
-    """切り出した音を、種類ごとに奏法へ分ける。返り値: (音の番号（`segments` の順）→ 名前, 種類ごとの記録)。"""
+                   seed: int = 0, force: bool = False) -> tuple[dict[int, str], dict]:
+    """切り出した音を、種類ごとに奏法へ分ける。返り値: (音の番号（`segments` の順）→ 名前, 種類ごとの記録)。
+
+    分ける数は、まとまりの良さ（シルエット係数）で決める。`force` なら、まとまりに関わらず `max_notes` の数に分ける（音の数が足りなければ、その分だけ少なく）。
+    """
     limit = {**MAX_NOTES, **(max_notes or {})}
+    if force:
+        min_score, min_size = -2.0, 2
     names: dict[int, str] = {}
     info: dict[str, dict] = {}
     rng = np.random.default_rng(seed)
@@ -100,7 +107,8 @@ def split_segments(segments: list[Segment], sr: int, max_notes: dict[str, int] |
         z = lv - lv.mean()
         best = (min_score, 1, np.zeros(len(X), int), X)
         score = {}
-        for k in range(2, min(limit[c], len(X) // min_size) + 1):
+        top = min(limit[c], len(X) // min_size)
+        for k in range(top if force else 2, top + 1):
             Y = X
             lab, _ = _kmeans(X, k, rng)
             for _ in range(3):
@@ -117,7 +125,7 @@ def split_segments(segments: list[Segment], sr: int, max_notes: dict[str, int] |
                 lab = new
                 if done:
                     break
-            if np.min(np.bincount(lab, minlength=k)) < min_size:
+            if np.min(np.bincount(lab, minlength=k)) < (1 if force else min_size):
                 continue
             score[k] = _silhouette(Y, lab)
             if score[k] > best[0]:
@@ -137,8 +145,8 @@ def split_segments(segments: list[Segment], sr: int, max_notes: dict[str, int] |
     return names, info
 
 
-def build_kit_by_notes(segments: list[Segment], names: dict[int, str], sr: int, total: int = 24) -> Kit:
-    """奏法ごとの列を持つキット。種類ごとの音の数の合計は `total`（打の数に比例して分ける。1 列に最低 4 音）。"""
+def build_kit_by_notes(segments: list[Segment], names: dict[int, str], sr: int, total: int = 24, least: int = 4) -> Kit:
+    """奏法ごとの列を持つキット。種類ごとの音の数の合計は `total`（打の数に比例して分ける。1 列に最低 `least` 音）。"""
     parts, norm, ranges = {}, {}, {}
     count: dict[str, int] = {}
     for n in names.values():
@@ -146,7 +154,7 @@ def build_kit_by_notes(segments: list[Segment], names: dict[int, str], sr: int, 
     for n in count:
         c = base_class(n)
         k = sum(v for m, v in count.items() if base_class(m) == c)
-        size = total if n == c else max(int(round(total * count[n] / k)), 4)
+        size = total if n == c else max(int(round(total * count[n] / k)), least)
         segs = [s for i, s in enumerate(segments) if names[i] == n]
         kit = build_kit_by_level(segs, sr, n_per_class=size)
         if c in kit.parts:

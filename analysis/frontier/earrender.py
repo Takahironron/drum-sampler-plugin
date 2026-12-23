@@ -40,8 +40,10 @@ class Item:
 class EarRenderer:
     """`onset` は、差に足す「立ち上がりの抜け＋余分」の重み（0 なら大きさの差だけ。1 なら `percept.compare` の 聞こえ＋抜け＋余分 と同じ形）。"""
 
-    def __init__(self, x: np.ndarray, kit: Kit, sr: int, cfg: EarConfig = EarConfig(), max_sec: float = 2.0, window_sec: float = 1.0, onset: float = 0.0):
+    def __init__(self, x: np.ndarray, kit: Kit, sr: int, cfg: EarConfig = EarConfig(), max_sec: float = 2.0, window_sec: float = 1.0, onset: float = 0.0,
+                 common: bool = False):
         self.cfg, self.sr, self.kit, self.dt = cfg, sr, kit, frame_sec(cfg, sr)
+        self.common = common  # 奏法に分けたノートの、強さの範囲を種類で共通にする（同じ強さが、どのノートでも同じ大きさを指す）
         self.x = np.asarray(x, dtype=np.float64)
         self.ref = reference_gain(x, sr, cfg)
         nx = specific_loudness(temporal_window(excitation(x, sr, cfg) * self.ref, cfg), sr, cfg)
@@ -101,11 +103,14 @@ class EarRenderer:
         """前後の `smooth_sec` で均す（音の外は 0）。"""
         return correlate1d(n, self.smooth[::-1], axis=1, mode="constant", cval=0.0, origin=self.pad - self.smooth.size // 2)
 
+    def seat(self, it: Item) -> tuple[int, float]:
+        """その打で鳴る音の番号（`pools` の中）と、目標のピーク（dB）。プラグインの約束では、強さに一番近いピークの音。"""
+        return int(np.argsort(np.abs(self.pools[it.cls] - it.level), kind="stable")[0]), it.level
+
     def contribution(self, it: Item, stop: float | None) -> tuple[int, np.ndarray]:
         """打 1 つ分のパワー [帯域, コマ] と、始まりのコマ。`stop` は同じ種類の次の打の時刻（そこで止める）。"""
-        pk = self.pools[it.cls]
-        j = int(np.argsort(np.abs(pk - it.level), kind="stable")[0])
-        g = 10.0 ** (min(it.level - pk[j], MAX_BOOST_DB) / 10.0)
+        j, level = self.seat(it)
+        g = 10.0 ** (min(level - self.pools[it.cls][j], MAX_BOOST_DB) / 10.0)
         u = (it.time - SAMPLE_LEAD_SEC) / self.dt * SUB
         u = int(round(u))
         f0, o = u // SUB, u % SUB
@@ -144,15 +149,21 @@ class EarRenderer:
         刻みは 0.24 dB ほどだが、音量の近い音が並ぶキットでは、書き出すときのその丸めで、選ばれる音が入れ替わる。丸めた後の値で比べておけば、
         書き出した MIDI を鳴らした音が、ここで計算した音と同じになる。
         """
-        self.grid = dict(self.kit.level_range)
-        for c in self.pools:
-            lv = [i.level for lst in self.items.values() for i in lst if i.on and i.cls == c]
-            if lv:
-                self.grid[c] = level_range_for(lv)
+        self.grid = self._ranges()
         for lst in self.items.values():
             for i in lst:
                 i.level = self._on_grid(i.cls, i.level)
         self._rebuild()
+
+    def _ranges(self) -> dict[str, tuple[float, float]]:
+        """いまの打の強さが入る、ノートごとの範囲。"""
+        out = dict(self.kit.level_range)
+        key = base_class if self.common else (lambda c: c)
+        for c in self.pools:
+            lv = [i.level for lst in self.items.values() for i in lst if i.on and key(i.cls) == key(c)]
+            if lv:
+                out[c] = level_range_for(lv)
+        return out
 
     def _on_grid(self, cls: str, level: float) -> float:
         if self.grid is None:
@@ -238,13 +249,7 @@ class EarRenderer:
 
     def result(self) -> tuple[list[Hit], Kit]:
         """いまの打を MIDI の強さに直したものと、強さの範囲（`level_range`）をそれに合わせ直したキット（音は同じ）。"""
-        ranges = dict(self.kit.level_range)
+        ranges = {**self.kit.level_range, **(self.grid if self.grid is not None else self._ranges())}
         every = [i for lst in self.items.values() for i in lst if i.on]
-        for c in self.pools:
-            lv = [i.level for i in every if i.cls == c]
-            if self.grid is not None:
-                ranges[c] = self.grid[c]
-            elif lv:
-                ranges[c] = level_range_for(lv)
         out = [Hit(i.time, i.cls, velocity_for_level(i.level, ranges[i.cls])) for i in every]
         return sorted(out, key=lambda h: h.time), Kit(self.kit.sr, self.kit.parts, self.kit.feat_norm, ranges)
