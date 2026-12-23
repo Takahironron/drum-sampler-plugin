@@ -279,6 +279,25 @@ def test_table_stays_consistent_while_hits_are_added_and_removed(song):
     assert np.max(np.abs(E - R.E)) < 1e-9 * R.E.max()
 
 
+def test_note_left_without_hits_can_still_be_chosen():
+    """MIDI の刻みに乗せる時点で打が 1 つも無いノートがあっても、止まらずに、後から選び直せる。"""
+    low, high = _tone(400, 0.05, 0.5), _tone(4000, 0.05, 0.5)
+    kit = _kit({"hihat~0": [low], "hihat~1": [high]})
+    kit = Kit(kit.sr, kit.parts, kit.feat_norm, {})  # 奏法に分けたキットは、強さの範囲を持たずに始まる
+    hits = [Hit(0.2 + 0.4 * k, "hihat~1", 100) for k in range(4)]
+    lv = 20 * np.log10(np.max(np.abs(high)))
+    ranged = Kit(kit.sr, kit.parts, kit.feat_norm, dict.fromkeys(kit.parts, level_range_for([lv])))
+    x = render_notes(hits, ranged, 2.0)
+    R = EarRenderer(x, kit, SR)
+    R.load([Item("hihat~0", h.time, lv) for h in hits])
+    R.snap()
+    assert set(R.grid) == set(kit.parts)
+    refit_levels(R, notes=True)
+    assert [i.cls for i in R.items["hihat"]] == ["hihat~1"] * 4
+    hs, k = R.result()
+    assert compare(x, render_notes(hs, k, 2.0), SR)["loudness"] < 0.02
+
+
 def test_written_midi_plays_what_the_search_chose():
     """音量の近い音が並ぶキットでも、選び直しの結果を MIDI とキットに書き出して読み直した音が、探した時の音と同じ（MIDI の刻みで選ばれる音が入れ替わらない）。"""
     kit = _kit({"kick": [_tone(50 + 6 * j, 0.06 + 0.01 * j, 0.3, amp=0.5 * 10 ** (0.03 * j / 20), seed=j) for j in range(8)]})

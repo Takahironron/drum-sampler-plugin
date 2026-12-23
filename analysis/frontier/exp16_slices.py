@@ -19,6 +19,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -117,6 +118,15 @@ def one(arg):
     return name, rows, corpus
 
 
+def safe(arg):
+    """1 曲の失敗で、ほかの曲の結果まで失わないように。"""
+    try:
+        return one(arg)
+    except Exception:
+        print(f"失敗: {arg}\n{traceback.format_exc()}", flush=True)
+        return None
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sets", default="real")
@@ -127,7 +137,7 @@ if __name__ == "__main__":
     for c in a.sets.split(","):
         F = [str(p) for (t, m), p in sorted(files().items()) if m == METHOD] if c == "real" else [str(d) for _, d in list_song_dirs((c,))]
         jobs += [(c, f) for f in (F[:: max(len(F) // a.limit, 1)][: a.limit] if a.limit else F)]
-    res = pmap(one, jobs)
+    res = [r for r in pmap(safe, jobs) if r is not None]
     (WORK / "results" / f"{a.out}.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
     for c in dict.fromkeys(r[2] for r in res):
         rs = [r for r in res if r[2] == c]

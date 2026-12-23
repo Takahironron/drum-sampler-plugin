@@ -163,6 +163,8 @@ class EarRenderer:
             lv = [i.level for lst in self.items.values() for i in lst if i.on and key(i.cls) == key(c)]
             if lv:
                 out[c] = level_range_for(lv)
+            elif c not in out:  # 打が 1 つも残っていないノート（全部が、ほかのノートへ移った後など）。また選べるように、音のピークから決める
+                out[c] = level_range_for([float(p) for p in self.pools[c]])
         return out
 
     def _on_grid(self, cls: str, level: float) -> float:
