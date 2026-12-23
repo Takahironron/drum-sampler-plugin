@@ -5,11 +5,12 @@
 
 出力フォルダの中:
     now/    いまの解析のまま（analyze_stem.py と同じもの）
-    refit/  打の強さ、キットに入れる音、余韻、音の混ざりを、「鳴らした音」と「元の音」の聞こえの差が減るように直したもの
-どちらも kit.json・hits.mid・analysis.json・preview_midi.wav。プラグインの「kit.json を読む」で開き、「再現」を聞き比べる。
-キットと MIDI の約束（種類ごと 24 音、時刻・種類・強さ）は変わらない。打点の時刻と種類も同じ。
+    refit/  打の強さと、強さの段ごとに「どの音を鳴らすか」の表と、キットに入れる音を、「鳴らした音」と「元の音」の聞こえの差が減るように直したもの
+どれも kit.json・hits.mid・analysis.json・preview_midi.wav。プラグインの「kit.json を読む」で開き、「再現」を聞き比べる。
+キットと MIDI の約束（1 種類に 1 ノート、強さに一番近い大きさの音が鳴る）は変わらない。打点の時刻と種類も同じ。段の表は、大きさを合わせた音の写しとして
+書くので、WAV の数は増える（種類ごとに 24 → 100 前後）。
 
-時間: 3 分の曲で数分（最適化していない Python、1 コア）。`--only-levels` なら、強さだけを直す（一番効く段だけ。速い）。
+時間: 3 分の曲で数分（最適化していない Python、1 コア）。`--only-levels` なら、強さだけを直す（一番効く段だけ。速い。WAV の数も 24 のまま）。
 """
 
 from __future__ import annotations
@@ -29,8 +30,9 @@ from drumeval.analyzer import Analysis, analyze, save_analysis  # noqa: E402
 from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 from frontier.compare_renders import measure  # noqa: E402
-from frontier.final import fit  # noqa: E402
+from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
+from frontier.spread import fit_spread, improve_sounds, items_of  # noqa: E402
 from frontier.try_on_stems import level_to  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -56,11 +58,16 @@ def main() -> int:
     now.model = str(a.model)
     t1 = time.time()
     b = build(now.parts, now.sep_stats, raw, sr)
-    hs, kit, info = fit(x, sr, b, steps=() if a.only_levels else ("音", "継ぐ", "磨く"))
+    if a.only_levels:
+        hs, kit, _ = fit(x, sr, b, steps=())
+    else:
+        k0 = ordered(b.kit)
+        R = improve_sounds(fit_spread(x, sr, k0, items_of(b.hits, k0)), b.segments)
+        hs, kit = R.result()[0], R.expanded()
     t2 = time.time()
     done = Analysis(sr, now.duration, hs, [None] * len(hs), kit, {}, {**now.timings, "鳴らした音で直す": t2 - t1}, now.model, now.n_dropped)
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"解析 {t1 - t0:.0f} 秒、直し {t2 - t1:.0f} 秒（{x.size / sr:.0f} 秒の音、{len(hs)} 打）" + (f"。入れ替えた音 {info.get('入れ替え', 0)}、磨いた音 {info.get('磨いた', 0)}" if not a.only_levels else ""))
+    print(f"解析 {t1 - t0:.0f} 秒、直し {t2 - t1:.0f} 秒（{x.size / sr:.0f} 秒の音、{len(hs)} 打）")
     for name, r in (("now", now), ("refit", done)):
         save_analysis(r, a.out_dir / name, offset_sec=a.start)
         y = render_midi(r.hits, r.kit, duration=r.duration)

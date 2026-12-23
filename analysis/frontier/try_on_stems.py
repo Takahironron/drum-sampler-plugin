@@ -8,12 +8,17 @@
 - `rerender_midi_fr0.wav`  いまの製品と同じ（比べる相手）
 - `rerender_midi_fr1.wav`  **強さだけ**を直したもの。キットの音も形も、いまのまま。打ごとの MIDI の強さを、「鳴らした音」と「元の音」の聞こえの差が
   減るように、選び直す（強さで、鳴る音も替わる）
-- `rerender_midi_fr2.wav`  fr1 ＋ **キットに入れる音**も直したもの（音の選び直し、途切れた余韻、音の混ざり）。形は、いまのまま（種類ごと 24 音）
-- `rerender_midi_fr3.wav`  fr2 ＋ **ノートを増やした**もの。同じ種類の打を、音色で別のノートに自動で分ける（General MIDI の表にある数まで: キック 2、
-  スネア 3、ハイハット 3、タム 6、シンバル 7）。どの音を鳴らすかを、MIDI のノートでも選べる。キットの音の数は、ほぼ同じ
+- `rerender_midi_fr1t.wav`  fr1 ＋ **強さの段ごとに、どの音を鳴らすかの表**を持たせたもの。キットの音もノートも、いまのまま（種類ごと 24 音、1 ノート）。いまは
+  「一番近い大きさの音」が鳴る所を、曲の打に合わせた表で決める
+- `rerender_midi_fr2t.wav`  fr1t ＋ **キットに入れる 24 音そのもの**も直したもの（別の打の音との入れ替え、音の混ざりの直し）。ノートは、いまのまま
 - `rerender_midi_fr1s.wav`  fr1 と同じ MIDI で、**キットの音をステレオで切り出した**もの（曲のフォルダのドラムの WAV がステレオのときだけ）。いまの製品は、
   キットの音がモノラルで、真ん中から鳴る。比べる元は、同じ区間をステレオのまま切った `original_cut_stereo.wav`（これも書く）
-- `rerender_midi_fr4.wav`  fr3 ＋ 採譜を、その曲の音に合わせ直したもの（`--adapt` を付けたとき。PyTorch と、`.onnx` の隣の `.best.pt` が要る）
+
+`--notes` を付けると、段の表を使わない 2 つ（聞き比べのページ 1 と同じもの）も書く:
+- `rerender_midi_fr2.wav`  fr1 ＋ キットに入れる音も直したもの（音の選び直し、途切れた余韻、音の混ざり）
+- `rerender_midi_fr3.wav`  fr2 ＋ **ノートを増やした**もの。同じ種類の打を、音色で別のノートに自動で分ける（General MIDI の表にある数まで: キック 2、
+  スネア 3、ハイハット 3、タム 6、シンバル 7）。どの音を鳴らすかを、MIDI のノートでも選べる。キットの音の数は、ほぼ同じ
+`--adapt` を付けると、`rerender_midi_fr4.wav`（fr3 ＋ 採譜を、その曲の音に合わせ直したもの。PyTorch と、`.onnx` の隣の `.best.pt` が要る）も書く。
 
 1 曲 1〜2 分。上書きするのは、ここに挙げた名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
 """
@@ -39,9 +44,10 @@ from drumeval.labels import Hit  # noqa: E402
 from drumeval.stems import find_stem  # noqa: E402
 from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
-from frontier.final import fit  # noqa: E402
+from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
 from frontier.notes import GM_NOTES, render_notes  # noqa: E402
+from frontier.spread import fit_spread, improve_sounds, items_of  # noqa: E402
 from frontier.stereo import joined, split, stereo_kits  # noqa: E402
 
 COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
@@ -64,8 +70,8 @@ def stereo_cut(song: Path, x: np.ndarray, sr: int) -> np.ndarray | None:
     return X if np.max(np.abs(X[:, 0] - X[:, 1])) > 1e-3 * np.max(np.abs(X)) else None
 
 
-def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | None = None):
-    """(名前, 鳴らした音) を順に返す。`X` は、同じ区間のステレオの元（無ければ None）。"""
+def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | None = None, more: bool = False):
+    """(名前, 鳴らした音) を順に返す。`X` は、同じ区間のステレオの元（無ければ None）。`more` なら、fr2 と fr3 も。"""
     dur = x.size / sr
 
     def steps(raw: list[Hit]):
@@ -75,16 +81,20 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
     raw = transcribe_onnx(x, sr, model)
     a, b = steps(raw)
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
-    stages: dict = {}
-    hs, kit, _ = fit(x, sr, b, steps=("音", "継ぐ", "磨く"), stages=stages)
-    yield "fr1", render_notes(*stages["強さ"][:2], dur)
+    hs1, kit1, _ = fit(x, sr, b, steps=())
+    yield "fr1", render_notes(hs1, kit1, dur)
+    k0 = ordered(b.kit)
+    R = fit_spread(x, sr, k0, items_of(b.hits, k0))
+    yield "fr1t", render_midi(R.result()[0], R.expanded(), duration=dur)
+    improve_sounds(R, b.segments)
+    yield "fr2t", render_midi(R.result()[0], R.expanded(), duration=dur)
     if X is not None:
-        hs1, kit1 = stages["強さ"][:2]
         _, _, sides = split(X, sr, raw)
         yield "fr1s", np.stack([render_notes(hs1, k, dur) for k in stereo_kits(kit1, sides, b.hits, sr)], axis=1)
-    yield "fr2", render_notes(hs, kit, dur)
-    hs, kit, _ = fit(x, sr, b, notes=GM_NOTES)
-    yield "fr3", render_notes(hs, kit, dur)
+    if more:
+        for name, kw in (("fr2", {"steps": ("音", "継ぐ", "磨く")}), ("fr3", {"notes": GM_NOTES})):
+            hs, kit, _ = fit(x, sr, b, **kw)
+            yield name, render_notes(hs, kit, dur)
     if adapt:
         from frontier.exp7_all import adapted
 
@@ -105,6 +115,7 @@ def main() -> int:
     ap.add_argument("stems", type=Path)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--songs", default="", help="a01,a03 のように、曲を絞る")
+    ap.add_argument("--notes", action="store_true", help="段の表を使わない形（fr2）と、ノートを増やした形（fr3）も書く")
     ap.add_argument("--adapt", action="store_true")
     ap.add_argument("--out", type=Path, default=None, help="表を書く Markdown")
     a = ap.parse_args()
@@ -125,7 +136,7 @@ def main() -> int:
         if X is not None:
             sf.write(d / "original_cut_stereo.wav", X.astype(np.float32), sr)
         mono = {}
-        for name, y in renders(x, sr, a.model, a.adapt, X):
+        for name, y in renders(x, sr, a.model, a.adapt, X, a.notes):
             sf.write(d / f"rerender_midi_{name}.wav", level_to(x, y, sr), sr)
             if y.ndim == 2:  # ステレオは、左右をつないで、別に測る（モノラルにした音は fr1 と同じ）
                 both = lambda v: measure(joined(X, sr), joined(v, sr), sr)["ear"]  # noqa: E731

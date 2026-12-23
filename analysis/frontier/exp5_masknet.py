@@ -2,10 +2,11 @@
 """実験 5（3/3）: 網で仕上げたパート分けを、学習に使っていないキットの曲で測る（StemGMD の 12 曲。正解の打点）。
 
     python frontier/exp5_masknet.py base net net+fine            # StemGMD（分けた音の SN 比と、鳴らした音の距離）
-    python frontier/exp5_masknet.py --real base net              # 本物の曲を分離したドラム 50 曲（打点は採譜 v6。網は fold 0 のもの）
+    python frontier/exp5_masknet.py --real 25 base net           # 本物の曲を分離したドラム（打点は採譜 v6。網は fold 0 のもの。数は、間を空けて選ぶ曲の数）
 
 「直した後」は、どの分け方でも、同じ直し（`final.fit` の、いまの形式のままの全部の段）を掛けた後の距離。
 fold 0 の網は bluebird・detroit・heavy・portland・roots の音で学習したので、残りの 5 キットの曲に使う。fold 1 は、その逆。
+片方の網しか無ければ、その網で測れる曲だけを測る。
 """
 import os
 import sys
@@ -85,14 +86,22 @@ def one(arg):
 
 
 if __name__ == "__main__":
-    real = "--real" in sys.argv
-    tags = [t for t in sys.argv[1:] if t != "--real"] or ["base", "net", "net+fine"]
+    args = sys.argv[1:]
+    real = "--real" in args
+    n_real = next((int(t) for t in args if t.isdigit()), 50)
+    tags = [t for t in args if t != "--real" and not t.isdigit()] or ["base", "net", "net+fine"]
     if real:
         from frontier.exp1_bakeoff import files
 
-        res = pmap(one_real, [(t, "real", str(p)) for t in tags for (_, m), p in sorted(files().items()) if m == "htdemucs_ft"])
+        F = [str(p) for (_, m), p in sorted(files().items()) if m == "htdemucs_ft"]
+        F = F[:: max(len(F) // n_real, 1)][:n_real]
+        res = pmap(one_real, [(t, "real", p) for t in tags for p in F])
+        print(f"本物の曲 {len(F)} 曲")
     else:
-        res = pmap(one, [(t, c, d) for t in tags for c, d in list_song_dirs(("stemgmd",))])
+        nets = {t.removesuffix("+fine") for t in tags} - {"base"}
+        songs = [(c, d) for c, d in list_song_dirs(("stemgmd",)) if all((WORK / "masknet" / f"{n}_fold{fold_for(load_song(c, d, 1.0).id)}.pt").exists() for n in nets)]
+        res = pmap(one, [(t, c, d) for t in tags for c, d in songs])
+        print(f"{len(songs)} 曲: {'、'.join(sorted({r[1] for r in res}))}")
         print(f"{'':12s}" + " 曲の SN 比 " + "".join(f"{c:>8s}" for c in COARSE_CLASSES) + " | 単独の打" + "".join(f"{c:>8s}" for c in COARSE_CLASSES)
               + " | 重なった打" + "".join(f"{c:>8s}" for c in COARSE_CLASSES) + " | 秒/曲")
         for n in tags:

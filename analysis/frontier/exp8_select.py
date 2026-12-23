@@ -44,7 +44,7 @@ def seat_use(R: EarRenderer, c: str) -> dict[int, list[tuple[Item, float | None]
     use: dict[int, list[tuple[Item, float | None]]] = {}
     for k, it in enumerate(on):
         if it.cls == c:
-            j = int(np.argsort(np.abs(R.pools[c] - it.level), kind="stable")[0])
+            j = R.seat(it)[0]
             use.setdefault(j, []).append((it, on[k + 1].time if k + 1 < len(on) else None))
     return use
 

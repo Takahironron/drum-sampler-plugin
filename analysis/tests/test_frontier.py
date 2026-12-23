@@ -25,6 +25,7 @@ from frontier.kits import Built, build, masks_to_parts  # noqa: E402
 from frontier.notes import build_kit_by_notes, render_notes, split_segments  # noqa: E402
 from frontier.percept import compare  # noqa: E402
 from frontier.polish import polish  # noqa: E402
+from frontier.spread import fit_spread  # noqa: E402
 from frontier.stereo import fit_gains, note_sounds, pan_and_gain, separate_stereo, split, stereo_kits  # noqa: E402
 
 SR = 22050
@@ -278,6 +279,32 @@ def test_table_stays_consistent_while_hits_are_added_and_removed(song):
     E = R.E.copy()
     R._rebuild()
     assert np.max(np.abs(E - R.E)) < 1e-9 * R.E.max()
+
+
+def test_velocity_table_reaches_a_sound_that_nearest_level_never_plays():
+    """大きさが同じ 2 つの音のうち、片方は、いまの約束（一番近い大きさの音）では一度も鳴らない。段の表なら、打ごとに選べて、約束のままの写しで鳴る。"""
+    short, long = _tone(3000, 0.015, 0.18), _tone(3000, 0.12, 0.18, seed=3)
+    long = long * np.max(np.abs(short)) / np.max(np.abs(long))
+    kit = _kit({"hihat": [short, long]})
+    kinds = [0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0]
+    x = np.zeros(int(4.4 * SR))
+    for i, k in enumerate(kinds):
+        n = int(round((0.1 + 0.2 * i) * SR)) - int(round(0.002 * SR))
+        x[n : n + short.size] += (short, long)[k]
+    pk = float(20 * np.log10(np.max(np.abs(short))))
+    items = [Item("hihat", 0.1 + 0.2 * i, pk) for i in range(len(kinds))]
+    R = fit_spread(x, SR, kit, items)
+    hs, k2 = R.result()[0], R.expanded()
+    only = render_midi([Hit(i.time, "hihat", 127) for i in items], kit, duration=4.4)
+    assert compare(x, render_midi(hs, k2, duration=4.4), SR)["loudness"] < 0.35 * compare(x, only, SR)["loudness"]
+    # 写しのキットは、127 段のどこでも、表の通りの音と大きさで鳴る
+    pool = sorted(((a, q) for a, q, _ in kit.all_samples("hihat")), key=lambda t: t[1])
+    for v in (1, 40, 100, 118, 121, 124, 126, 127):
+        y = render_midi([Hit(0.1, "hihat", v)], k2, duration=0.5)
+        a, q = pool[R.table["hihat"][v - 1]]
+        want = a * 10 ** ((level_for_velocity(v, k2.level_range["hihat"]) - q) / 20)
+        n = int(round(0.1 * SR)) - int(round(0.002 * SR))
+        np.testing.assert_allclose(y[n : n + a.size], want, atol=1e-9)
 
 
 def test_note_left_without_hits_can_still_be_chosen():

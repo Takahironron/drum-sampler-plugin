@@ -62,7 +62,7 @@ def polish(R: EarRenderer, iterations: int = 12, beta: float = 0.5, prior: float
         on = [i for i in lst if i.on]
         for k, it in enumerate(on):
             c = it.cls
-            j = int(np.argsort(np.abs(R.pools[c] - it.level), kind="stable")[0])
+            j = R.seat(it)[0]
             use.setdefault((c, j), []).append(R.contribution(it, on[k + 1].time if k + 1 < len(on) else None))
     A = {key: np.ones((target.shape[0], max(P.shape[1] for _, P in v))) for key, v in use.items()}
     floor = 1e-6 * float(target.max())

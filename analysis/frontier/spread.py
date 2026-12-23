@@ -1,0 +1,199 @@
+"""強さの段ごとに「どの音を鳴らすか」の表を持つ（実験 22。実験用）。
+
+いまの約束では、MIDI の強さ（127 段）が、鳴らす大きさと「24 音のどれが鳴るか」の両方を決める。鳴るのは、目標の大きさに一番近い音なので、隣り合う
+何段かは同じ音を鳴らし、大きさのそろった曲では、どの強さでも鳴らない音も出る。大きさは 1 段で 0.24 dB しか変わらないので、隣り合う段が別の音を
+鳴らしてもよい。段ごとの表を曲の打に合わせて作れば、大きさはほとんど変えずに、音を選べる。
+
+ノートの番号と MIDI の形は変わらない（1 つの種類に 1 つのノート、強さが上がれば必ず大きくなる）。同じ音を、段の大きさに合わせた写しとして、
+いくつもの段に置いたキット（`Spread.expanded`）を書き出せば、いまのエンジンのままでも鳴る。
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from drumeval.extract import SAMPLE_LEAD_SEC, Kit, Layer, level_for_velocity, velocity_for_level
+
+from .earrender import EarRenderer, Item, base_class
+
+SLOTS = 127
+REACH_DB = 3.0  # 音を、もとの大きさから、どこまで動かした段に置いてよいか
+
+
+class Spread(EarRenderer):
+    """段ごとに鳴らす音の表（`table[ノート][強さ − 1]` ＝ `pools` の番号）を持つ `EarRenderer`。段の幅は、はじめの強さの範囲のまま動かさない。"""
+
+    def __init__(self, x, kit: Kit, sr: int, reach_db: float = REACH_DB, start: str = "nearest", **kw):
+        super().__init__(x, kit, sr, **kw)
+        self.reach_db = reach_db
+        self.grid = {c: tuple(kit.level_range[c]) for c in self.pools}
+        self.levels = {c: np.array([level_for_velocity(v, self.grid[c]) for v in range(1, SLOTS + 1)]) for c in self.pools}
+        self.table = {c: (self.nearest if start == "nearest" else self.even)(c) for c in self.pools}
+
+    def allowed(self, c: str, k: int) -> np.ndarray:
+        """段 k に置いてよい音（大きさの近いもの。無ければ、一番近い 1 つ）。"""
+        d = np.abs(self.pools[c] - self.levels[c][k])
+        return np.flatnonzero(d <= max(self.reach_db, d.min() + 1e-9))
+
+    def nearest(self, c: str) -> np.ndarray:
+        """いまの約束と同じ表。"""
+        return np.array([int(np.argsort(np.abs(self.pools[c] - v), kind="stable")[0]) for v in self.levels[c]])
+
+    def even(self, c: str) -> np.ndarray:
+        """打を見ずに作る表: 置いてよい音のうち、しばらく使っていないものを順に置く。"""
+        last, out = np.full(self.pools[c].size, 10**6), np.zeros(SLOTS, int)
+        for k in range(SLOTS - 1, -1, -1):
+            a = self.allowed(c, k)
+            d = np.abs(self.pools[c][a] - self.levels[c][k])
+            j = a[np.lexsort((d, -np.minimum(last[a], 10**6)))[0]]
+            last += 1
+            last[j] = 0
+            out[k] = j
+        return out
+
+    def seat(self, it: Item) -> tuple[int, float]:
+        j = it.info.get("j")
+        return (int(self.table[it.cls][velocity_for_level(it.level, self.grid[it.cls]) - 1]) if j is None else j), it.level
+
+    def load(self, items: list[Item]) -> None:
+        for i in items:
+            if i.cls in self.grid:
+                i.info.setdefault("s0", i.level)
+                i.level = self._on_grid(i.cls, i.level)
+        super().load(items)
+
+    def every(self) -> list[Item]:
+        return sorted((i for l in self.items.values() for i in l), key=lambda i: i.time)
+
+    def sweep(self, stay: float = 1e-4, notes: bool = False, near: int = 8) -> int:
+        """1 打ずつ、近くの段（±`near` 段の全部と、もう少し離れた所）を試して、差の小さいものにする。"""
+        n = 0
+        for it in self.every():
+            lo, hi = self.grid[it.cls]
+            step, s0 = (hi - lo) / 126.0, it.info["s0"]
+            opts = [(True, float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0))) for d in [k * step for k in range(-near, near + 1) if k] + [-6.0, -4.0, -3.0, 3.0, 4.0, 6.0]]
+            if notes:
+                opts += [(True, it.level + k * step, c) for c in self.pools if base_class(c) == base_class(it.cls) and c != it.cls for k in (-2, -1, 0, 1, 2)]
+            n += self.try_options(it, opts, lambda v, s0=s0: stay * ((v - s0) / 6.0) ** 2)[2] > 0
+        return n
+
+    def costs(self, it: Item, options: list[tuple[int, float]]) -> np.ndarray | None:
+        """その打を (音, 大きさ) のそれぞれで鳴らしたときの、近くの差。"""
+        _, nxt = self._neighbours(it)
+        stop = nxt.time if nxt else None
+        f0 = int(round((it.time - SAMPLE_LEAD_SEC) / self.dt))
+        a, b = max(f0 - 1, 0), min(f0 + self.window, self.T)
+        if b - a < 4:
+            return None
+        lo, hi = max(a - self.reach, 0), min(b + self.reach, self.T)
+        base = self.E[:, lo:hi].copy()
+        self._add(base, lo, *self.contribution(it, stop), -1.0)
+        out = []
+        for j, level in options:
+            E = base.copy()
+            self._add(E, lo, *self.contribution(Item(it.cls, it.time, level, info={"j": int(j)}), stop), 1.0)
+            out.append(self.distance(a, b, E))
+        return np.array(out)
+
+    def fit_table(self, c: str, width_db: float = 1.5, sweeps: int = 3) -> int:
+        """ノート c の表を、打の求めに合わせて置き直す。
+
+        打ごとに、いまの大きさのまま、どの音が合うか（`costs`）を測り、「どの打も、近くの段で合う音を選べる」ように、段を 1 つずつ置き換える。
+        """
+        items = [i for i in self.items[base_class(c)] if i.cls == c]
+        J = self.pools[c].size
+        if len(items) < 2 or J < 2:
+            return 0
+        rows, bend = [], []
+        for it in items:
+            js = np.flatnonzero(np.abs(self.pools[c] - it.level) <= self.reach_db + width_db)
+            now = self.seat(it)[0]
+            js = np.unique(np.append(js, now))
+            v = self.costs(it, [(j, it.level) for j in js] + [(now, it.level - 1.0), (now, it.level + 1.0)])
+            if v is None:
+                continue
+            row = np.full(J, np.inf)
+            row[js] = v[:-2]
+            rows.append((it.level, row))
+            bend.append((v[-1] + v[-2]) / 2 - row[now])
+        if len(rows) < 2:
+            return 0
+        C = np.stack([r for _, r in rows])
+        d = self.levels[c][None] - np.array([l for l, _ in rows])[:, None]
+        pen = np.where(np.abs(d) <= width_db, max(float(np.median(bend)), 1e-7) * d**2, np.inf)
+        T = self.table[c].copy()
+        cost, moved = C[:, T] + pen, 0
+        for _ in range(sweeps):
+            n = 0
+            for k in range(SLOTS):
+                keep = cost[:, k].copy()
+                cost[:, k] = np.inf
+                others = np.minimum(cost.min(axis=1), 1e3)
+                a = self.allowed(c, k)
+                tot = np.minimum(others[:, None], C[:, a] + pen[:, k : k + 1]).sum(axis=0)
+                b, cur = int(np.argmin(tot)), float(np.minimum(others, keep).sum())
+                if tot[b] < cur - 1e-9:
+                    T[k], n = a[b], n + 1
+                cost[:, k] = C[:, T[k]] + pen[:, k]
+            moved += n
+            if n == 0:
+                break
+        self.table[c] = T
+        self._rebuild()
+        return moved
+
+    def expanded(self) -> Kit:
+        """段の表を、いまの約束（目標に一番近いピークの音が鳴る）だけで表したキット。段の大きさに合わせた写しを置く。
+
+        同じ音が続く段は、その両端にだけ置けば足りる（間の段からは、どちらかの端が一番近い）。
+        """
+        kit, parts = self.kit, {}
+        for c in self.pools:
+            pool = sorted(((s, p) for s, p, _ in kit.all_samples(c)), key=lambda t: t[1])
+            T, L = self.table[c], self.levels[c]
+            ks = [k for k in range(SLOTS) if k in (0, SLOTS - 1) or T[k] != T[k - 1] or T[k] != T[k + 1]]
+            parts[c] = [Layer(0, 127, [pool[T[k]][0] * 10 ** ((L[k] - pool[T[k]][1]) / 20) for k in ks], [0.0] * len(ks), [float(L[k]) for k in ks],
+                              [[] for _ in ks], [None] * len(ks))]
+        return Kit(kit.sr, parts, kit.feat_norm, {**kit.level_range, **self.grid})
+
+
+def items_of(hits, kit: Kit) -> list[Item]:
+    return [Item(h.cls, h.time, level_for_velocity(h.velocity, kit.level_range[h.cls])) for h in hits if h.cls in kit.level_range]
+
+
+def fit_spread(x, sr, kit: Kit, items: list[Item], rounds: int = 2, notes: bool = False, reach_db: float = REACH_DB, start: str = "nearest") -> Spread:
+    """強さを選び直し、段の表も、打の求めに合わせて置き直す（強さと交互に `rounds` 回）。
+
+    `start` は、はじめの表: "nearest" ＝ いまの約束と同じ（目標に一番近い音）、"even" ＝ 打を見ずに、大きさの近い音を順に散らす。
+    """
+    R = Spread(x, kit, sr, reach_db=reach_db, start=start, onset=1.0)
+    R.load(items)
+    for w in (0.0, 1.0):  # まず大きさだけで、次に立ち上がりも（`final.fit` と同じ）
+        R.onset = w
+        for _ in range(2):
+            if R.sweep(notes=notes) < 0.02 * max(len(items), 1):
+                break
+    for _ in range(rounds):
+        n = sum(R.fit_table(c) for c in R.pools)
+        R.sweep(notes=notes)
+        if n == 0:
+            break
+    return R
+
+
+def improve_sounds(R: Spread, segments, seed: int = 0, rounds: int = 2, polish: bool = True) -> Spread:
+    """段の表の上で、キットに入れる 24 音そのものも直す: 別の打の音との入れ替え（`exp8_select.choose`）と、磨き（`polish`）。どれも、差が減るときだけ。"""
+    from .exp8_select import choose
+    from .final import adopt, polished
+
+    rng = np.random.default_rng(seed)
+    for _ in range(rounds):
+        R.kit, n = choose(R, R.kit, segments, rng)
+        n += sum(R.fit_table(c) for c in R.pools)
+        R.sweep()
+        if n == 0:
+            break
+    for _ in range(2 if polish else 0):
+        R.kit, _ = adopt(R, R.kit, polished(R, R.kit))
+        R.sweep()
+    return R
