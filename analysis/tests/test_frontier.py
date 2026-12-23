@@ -193,6 +193,17 @@ def test_blind_page_hides_the_answer_and_reads_it_back(tmp_path, song):
     assert r.returncode == 0 and f"good が近い {n}、bad が近い 0" in r.stdout and f"| 聞こえ | {n} | {n} |" in r.stdout
     (tmp_path / "other.json").write_text(json.dumps({**ans, "id": "ほかのフォルダ"}), encoding="utf-8")
     assert run("read", out, tmp_path / "other.json").returncode == 1
+    # 1 つのファイルにした形: 音がページに入り、終わりの画面の「答えの文字」で答え合わせができる。組を混ぜたら、組ごとに数える
+    sf.write(d / "rerender_midi_best.wav", x, SR, subtype="FLOAT")
+    one = tmp_path / "one"
+    r = run("make", tmp_path / "stems", "good", "bad", "--also", "best:bad", "--single", "--out", one, "--per-song", 1, "--seconds", 1)
+    assert r.returncode == 0, r.stderr
+    page, key = (one / "index.html").read_text(encoding="utf-8"), json.loads((one / "key.json").read_text(encoding="utf-8"))
+    assert page.count("data:audio/flac;base64,") == 6 and not (one / "clips").exists() and "best" not in page
+    code = key["id"] + ":" + ",".join(("y" if t["x"] == "bad" else "x") + "2" + ("a" if t["pair"][0] == "best" else "") for t in key["trials"])
+    r = run("read", one, code)
+    assert r.returncode == 0 and "good が近い 1、bad が近い 0" in r.stdout and "best が近い 1、bad が近い 0" in r.stdout
+    assert "| 打が抜けている | 0 | 1 |" in r.stdout  # best を選んだ問で、選ばなかった bad に付けた印
 
 
 def test_notes_unsplit_is_the_same_sound_as_the_product(song):
@@ -321,3 +332,17 @@ def test_final_only_takes_steps_that_reduce_the_distance():
     count = lambda k, c: sum(len(l.samples) for q, ls in k.parts.items() if q.split("~")[0] == c for l in ls)  # noqa: E731
     assert {c: count(kit, c) for c in kinds} == {c: count(b.kit, c) for c in kinds}
     assert compare(x, render_notes(hs, kit, 9.0), SR)["loudness"] < 0.5 * compare(x, render_midi(b.hits, b.kit, duration=9.0), SR)["loudness"]
+
+
+def test_offsets_cross_check_finds_the_far_one_and_the_ones_to_bring_back():
+    """公開のずれの表との突き合わせ: 決まった分のかたより（測り方の違い）は数えず、離れている 1 本と、外したうち公開の値と合うものを拾う。"""
+    from frontier.compare_offsets import report
+
+    keys = [f"drummer1/session1/{i}_rock_120_beat_4-4_1.midi" for i in range(6)]
+    own = {k: (0.010 * i + 0.0013, 5.0) for i, k in enumerate(keys)}
+    own[keys[4]] = (0.239, 5.0)  # 1 周期ずれた山を選んだもの
+    own[keys[5]] = (0.0513, 0.5)  # 山がはっきりしないので、外すもの
+    public = {k: (0.010 * i, "group") for i, k in enumerate(keys)}
+    text = report(own, public)
+    assert "両方で使える 5 本" in text and "中央 +1.3 ms" in text and "10 ms より離れているもの 1 本" in text and keys[4] in text
+    assert "公開の一覧に値があるもの 1 本（うち、自分たちの値も 10 ms 以内で合うもの 1 本）" in text
