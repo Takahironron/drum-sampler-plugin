@@ -156,10 +156,11 @@ def load_net(path: Path) -> MaskNet:
     return net.eval()
 
 
-def refine(x: np.ndarray, sr: int, hits, net: MaskNet, fine: bool = False) -> dict[str, np.ndarray]:
-    """曲 1 本を分ける。`fine` なら、NMFD の周波数の細かい形を残し、帯域ごとの割合だけを網の答えに合わせる。"""
-    from drumeval.nmfd import _istft, compute_masks, config_for, parts_for_hits
+def refine(x: np.ndarray, sr: int, hits, net: MaskNet, fine: bool = False, share: float = 0.0) -> tuple[dict[str, np.ndarray], dict]:
+    """曲 1 本を分ける。`fine` なら、NMFD の周波数の細かい形を残し、帯域ごとの割合だけを網の答えに合わせる。返り値: (パートの音, 確からしさの材料)。"""
+    from drumeval.nmfd import compute_masks, config_for, parts_for_hits
 
+    from .kits import masks_to_parts
     from .masknet_data import BAND, CLASSES, HOP, N_BANDS, N_FFT, SR, band_sum, features
 
     assert sr == SR
@@ -188,7 +189,9 @@ def refine(x: np.ndarray, sr: int, hits, net: MaskNet, fine: bool = False) -> di
         hi = np.clip(np.searchsorted(cen, k), 1, N_BANDS - 1)
         w = np.clip((k - cen[hi - 1]) / (cen[hi] - cen[hi - 1]), 0.0, 1.0)[None, :, None]
         full = m[:, hi - 1] * (1 - w) + m[:, hi] * w
-    return {c: _istft(X * full[i], cfg, x.size) for i, c in enumerate(CLASSES)}
+    keep = [i for i, c in enumerate(CLASSES) if c in names]  # 打の無い種類は、残差に足す（製品の NMFD と同じ種類だけを返す）
+    full[-1] += sum((full[i] for i in range(5) if i not in keep), np.zeros_like(full[0]))
+    return masks_to_parts(X, full[keep], [CLASSES[i] for i in keep], cfg, x.size, share)
 
 
 if __name__ == "__main__":

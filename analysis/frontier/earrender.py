@@ -114,8 +114,11 @@ class EarRenderer:
         nxt = [i for i in on if i.time > it.time]
         return (prev[-1] if prev else None), (nxt[0] if nxt else None)
 
-    def try_options(self, it: Item, options: list[tuple[bool, float]]) -> tuple[bool, float, float]:
-        """`options`（鳴らすか, 強さ）のうち、差 ＋ 罰が最も小さいものにする。返り値: (鳴らすか, 強さ, 減った量)。"""
+    def try_options(self, it: Item, options: list[tuple[bool, float]], penalty=None) -> tuple[bool, float, float]:
+        """`options`（鳴らすか, 強さ）のうち、差 ＋ 罰が最も小さいものにする。返り値: (鳴らすか, 強さ, 減った量)。
+
+        `penalty(強さ)` は、強さごとの罰（元の強さから離れるほど大きい罰など）。
+        """
         prev, nxt = self._neighbours(it)
         choke = it.cls in CHOKE_CLASSES
         f0 = int(round((it.time - SAMPLE_LEAD_SEC) / self.dt))
@@ -140,7 +143,7 @@ class EarRenderer:
                 self._add(E, lo, *self.contribution(q, stop_next), 1.0)
             if tail_on is not None:
                 self._add(E, lo, *(tail_on if on else tail_off), 1.0)
-            v = self.distance(a, b, E) + (it.cost if on else 0.0)
+            v = self.distance(a, b, E) + (it.cost if on else 0.0) + (penalty(level) if penalty is not None and on else 0.0)
             if on == it.on and level == it.level:
                 now = v
             if best is None or v < best[0] - 1e-12:

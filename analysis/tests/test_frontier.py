@@ -158,3 +158,35 @@ def test_build_is_the_same_procedure_as_the_product():
     b = build(a.parts, a.sep_stats, hits, SR)
     assert [(h.time, h.cls, h.velocity) for h in b.hits] == [(h.time, h.cls, h.velocity) for h in a.hits]
     assert np.array_equal(render_midi(b.hits, b.kit, duration=a.duration), preview(a))
+
+
+def test_blind_page_hides_the_answer_and_reads_it_back(tmp_path, song):
+    """目隠しのページ: どちらがどちらかはページに書かれず、鍵のファイルで答え合わせができる。答えは、そのフォルダのものだけを受け取る。"""
+    import json
+    import subprocess
+
+    import soundfile as sf
+
+    x = song[2]
+    d = tmp_path / "stems" / "a01"
+    d.mkdir(parents=True)
+    late = np.concatenate([np.zeros(int(0.03 * SR)), x])[: x.size]
+    for name, y in (("original_cut", x), ("rerender_midi_good", 0.5 * x), ("rerender_midi_bad", 0.5 * late)):
+        sf.write(d / f"{name}.wav", y, SR, subtype="FLOAT")
+    tool = Path(__file__).resolve().parents[1] / "frontier" / "blind_page.py"
+    out = tmp_path / "listen"
+    run = lambda *a: subprocess.run([sys.executable, str(tool), *map(str, a)], capture_output=True, text=True, encoding="utf-8")  # noqa: E731
+    r = run("make", tmp_path / "stems", "good", "bad", "--out", out, "--per-song", 2, "--seconds", 1)
+    assert r.returncode == 0, r.stderr
+    page, key = (out / "index.html").read_text(encoding="utf-8"), json.loads((out / "key.json").read_text(encoding="utf-8"))
+    assert "good" not in page and "a01" not in page and len(key["trials"]) >= 1
+    for t in key["trials"]:
+        assert {t["x"], t["y"]} == {"good", "bad"}
+        assert t["measures"]["good"]["loudness"] < 0.01 < t["measures"]["bad"]["loudness"]  # 音量の違いは数えず、ずれは数える
+    ans = {"id": key["id"], "answers": {str(k): {"pick": "x" if t["x"] == "good" else "y", "sure": 2} for k, t in enumerate(key["trials"])}}
+    (tmp_path / "answers.json").write_text(json.dumps(ans), encoding="utf-8")
+    r = run("read", out, tmp_path / "answers.json")
+    n = len(key["trials"])
+    assert r.returncode == 0 and f"good が近い {n}、bad が近い 0" in r.stdout and f"| 聞こえ | {n} | {n} |" in r.stdout
+    (tmp_path / "other.json").write_text(json.dumps({**ans, "id": "ほかのフォルダ"}), encoding="utf-8")
+    assert run("read", out, tmp_path / "other.json").returncode == 1

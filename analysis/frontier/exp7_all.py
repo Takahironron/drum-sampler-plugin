@@ -11,12 +11,13 @@ import argparse
 import json
 import sys
 import time
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, base_analysis, list_song_dirs, load_song, pmap  # noqa: E402
 from frontier.earrender import EarRenderer, Item  # noqa: E402
-from frontier.exp2_kit import split  # noqa: E402
+from frontier.exp2_kit import add_bleed, split  # noqa: E402
 from frontier.exp3_graft import graft  # noqa: E402
 from frontier.exp4_threshold import match  # noqa: E402
 from frontier.exp6_refit import refit_levels  # noqa: E402
@@ -37,38 +38,42 @@ def refit(x, sr, hits, kit):
     return R.result()
 
 
-def adapted_hits(s, a):
-    from frontier.exp4_adapt import adapt, hidden, network, pick_hits, sigmoid
+def adapted(x, sr, a) -> list[Hit]:
+    """1 回目の解析 `a` のキットで、採譜の最後の層を合わせ直し、もう一度採譜した打点（時刻と種類）。"""
+    from drumeval.features import pick_hits
+    from frontier.exp4_adapt import adapt, hidden, network, sigmoid
 
     _, cfg, classes, thr = network()
-    W, _, t = adapt(a, s.sr, ADAPT[0])
-    H = hidden(s.x, s.sr)
-    return [Hit(h.time, h.cls, None) for h in pick_hits(sigmoid(np.concatenate([H, np.ones((H.shape[0], 1))], axis=1) @ W.T), cfg, classes, t if ADAPT[1] else thr)]
+    W, _, t = adapt(a, sr, ADAPT[0])
+    H = hidden(x, sr)
+    est = pick_hits(sigmoid(np.concatenate([H, np.ones((H.shape[0], 1))], axis=1) @ W.T), cfg, classes, t if ADAPT[1] else thr)
+    return [Hit(h.time, h.cls, None) for h in est]
 
 
 ADAPT = (300.0, True)  # 罰の強さ、しきい値も選び直すか
 
 
 def one(arg):
-    corpus, d, modes, steps = arg
+    corpus, d, modes, steps, bleed = arg
     s = load_song(corpus, d)
+    x = s.x if bleed is None else add_bleed(s.x, s.sr, bleed, zlib.crc32(s.id.encode()))  # 解析に渡す音。比べる相手は、にじみの無い元の音
     rows = {}
     for mode in modes:
         a = base_analysis(s, "oracle" if mode == "oracle" else "v6")
-        hits = s.truth if mode == "oracle" else adapted_hits(s, a) if mode == "adapt" else [Hit(h.time, h.cls, None) for h in a.hits]
+        hits = s.truth if mode == "oracle" else adapted(x, s.sr, a) if mode == "adapt" else [Hit(h.time, h.cls, None) for h in a.hits]
         built = {}
         for st in steps:
             t0 = time.time()
             sh = "s" in st
             if sh not in built:
-                sep, stats = split(s.x, s.sr, hits, "base+share1" if sh else "base", a.parts)
+                sep, stats = split(x, s.sr, hits, "base+share1" if sh else "base", a.parts)
                 built[sh] = build(sep, stats, hits, s.sr)
             b = built[sh]
             hs, kit = b.hits, b.kit
             if "g" in st:
                 kit, _ = graft(kit, b.segments, s.sr, np.random.default_rng(0))
             if "r" in st:
-                hs, kit = refit(s.x, s.sr, hs, kit)
+                hs, kit = refit(x, s.sr, hs, kit)
             r = measure(s.x, render_midi(hs, kit, duration=s.duration), s.sr)
             hr, _ = match(s.truth, hs)
             r["数"] = {c: [sum(h.cls == c for h in s.truth), sum(h.cls == c for h in hs), sum(s.truth[i].cls == c for i in hr)] for c in COARSE_CLASSES}
@@ -100,11 +105,12 @@ if __name__ == "__main__":
     ap.add_argument("--modes", default="oracle,v6")
     ap.add_argument("--steps", default=",".join(STEPS))
     ap.add_argument("--corpora", default="stemgmd,egmdci")
+    ap.add_argument("--bleed", type=float, default=None, help="合成のにじみを、この大きさ（dB。元の音の RMS に対して）で足した音を解析する")
     ap.add_argument("--out", default="exp7_all.json")
     a = ap.parse_args()
     t0 = time.time()
     corpora = tuple(a.corpora.split(","))
-    res = pmap(one, [(c, d, a.modes.split(","), a.steps.split(",")) for c, d in list_song_dirs(corpora)])
+    res = pmap(one, [(c, d, a.modes.split(","), a.steps.split(","), a.bleed) for c, d in list_song_dirs(corpora)])
     (WORK / "results" / a.out).write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
     table(res, corpora)
     print(f"{time.time() - t0:.0f} 秒")

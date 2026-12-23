@@ -28,16 +28,20 @@ from drumeval.labels import COARSE_CLASSES, Hit  # noqa: E402
 STEPS = (-6.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0)
 
 
-def refit_levels(R: EarRenderer, passes: int = 3, stay: float = 0.0) -> int:
-    """強さの直し。`stay` は、元の強さから離れる罰（6 dB で `stay` × その打の大きさの目安）。"""
+STAY = 1e-4  # はじめの強さから離れる罰（0 だと、打の強さが、正解の MIDI の強さから離れる種類が出る）
+
+
+def refit_levels(R: EarRenderer, passes: int = 3, stay: float = STAY) -> int:
+    """強さの直し。`stay` は、はじめの強さ（測ったピーク）から離れる罰: 6 dB で `stay`、離れた幅の 2 乗に比例（差と同じ単位 ＝ 元の大きさの和に対する割合）。"""
     items = sorted((i for l in R.items.values() for i in l if i.on), key=lambda i: i.time)
     start = {id(i): i.level for i in items}
     moved = 0
     for _ in range(passes):
         n = 0
         for it in items:
-            opts = [(True, it.level)] + [(True, float(np.clip(it.level + d, start[id(it)] - 9.0, start[id(it)] + 9.0))) for d in STEPS if d]
-            _, _, gain = R.try_options(it, opts)
+            s0 = start[id(it)]
+            opts = [(True, float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0))) for d in STEPS if d]
+            _, _, gain = R.try_options(it, opts, None if stay == 0 else lambda v, s0=s0: stay * ((v - s0) / 6.0) ** 2)
             n += gain > 0
         moved += n
         if n < 0.02 * len(items):
@@ -97,6 +101,9 @@ def agreement(rs, k) -> str:
     return " ".join(out)
 
 
+STAYS = (0.0, 1e-4, 3e-4)
+
+
 def one(arg):
     corpus, d, lams = arg
     s = load_song(corpus, d)
@@ -116,23 +123,28 @@ def one(arg):
         assert np.max(np.abs(preview(a) - render_midi(a.hits, a.kit, duration=s.duration))) == 0
         t0 = time.time()
         R = EarRenderer(s.x, a.kit, s.sr)
-        items = [Item(h.cls, h.time, level_for_velocity(h.velocity, a.kit.level_range[h.cls])) for h in a.hits if h.cls in a.kit.parts]
-        R.load(items)
-        rows[f"{mode}:近似の差"] = R.distance()
-        refit_levels(R)
-        put(f"{mode}+強さ", *R.result(), time.time() - t0)
+        ready = time.time() - t0
+        for stay in STAYS:
+            t0 = time.time()
+            R.load([Item(h.cls, h.time, level_for_velocity(h.velocity, a.kit.level_range[h.cls])) for h in a.hits if h.cls in a.kit.parts])
+            if stay == STAYS[0]:
+                rows[f"{mode}:近似の差"] = R.distance()
+            refit_levels(R, stay=stay)
+            put(f"{mode}+強さ:{stay:g}", *R.result(), ready + time.time() - t0)
         if mode == "v6":
             for lam in lams:
                 t0 = time.time()
                 items = candidates(s, a, R, lam)
                 R.load(items)
                 every = sorted(items, key=lambda i: i.time)
+                start = {id(i): i.level for i in every}
                 for _ in range(3):
                     n = 0
                     for it in every:
-                        lv = [it.level + d for d in (-4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0)]
-                        opts = [(it.on, it.level), (not it.on, it.level)] + [(True, v) for v in lv if v != it.level]
-                        _, _, g = R.try_options(it, opts)
+                        s0 = start[id(it)]
+                        lv = [float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0)) for d in (-4.0, -2.0, -1.0, 0.0, 1.0, 2.0, 4.0)]
+                        opts = [(not it.on, it.level)] + [(True, v) for v in lv]
+                        _, _, g = R.try_options(it, opts, lambda v, s0=s0: STAY * ((v - s0) / 6.0) ** 2)
                         n += g > 0
                     if n < 0.02 * len(every):
                         break

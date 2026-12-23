@@ -10,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, base_analysis, list_song_dirs, load_song, pmap  # noqa: E402
 from frontier.exp2_nmfd import hit_snrs, snr  # noqa: E402
+from frontier.kits import build, measure, play  # noqa: E402
 from frontier.masknet_data import FOLDS  # noqa: E402
 
 import numpy as np  # noqa: E402
@@ -35,12 +36,14 @@ def one(arg):
     a = base_analysis(s, "oracle")
     t0 = time.time()
     if tag == "base":
-        sep = {c: p for c, p in a.parts.items()}
+        sep, stats = dict(a.parts), a.sep_stats
     else:
         name, fine = tag.removesuffix("+fine"), tag.endswith("+fine")
-        sep = refine(s.x, s.sr, a.hits, load_net(WORK / "masknet" / f"{name}_fold{fold_for(s.id)}.pt"), fine)
+        sep, stats = refine(s.x, s.sr, a.hits, load_net(WORK / "masknet" / f"{name}_fold{fold_for(s.id)}.pt"), fine)
     dt = time.time() - t0
-    return tag, s.id, {c: snr(p, sep[c]) for c, p in s.parts.items() if c in sep and np.sqrt(np.mean(p**2)) > 1e-4}, hit_snrs(s, sep, a.hits), dt
+    b = build(sep, stats, s.truth, s.sr)  # 分けた音からキットまで作り、MIDI だけで鳴らして比べる
+    kit = measure(s.x, play(b, s.duration), s.sr)
+    return tag, s.id, {c: snr(p, sep[c]) for c, p in s.parts.items() if c in sep and np.sqrt(np.mean(p**2)) > 1e-4}, hit_snrs(s, sep, a.hits), dt, kit
 
 
 if __name__ == "__main__":
@@ -55,3 +58,9 @@ if __name__ == "__main__":
         print(f"{n:12s}{'':11s}" + "".join(f"{np.mean([r[2][c] for r in rs if c in r[2]]):8.2f}" for c in COARSE_CLASSES) + " |" + " " * 8
               + "".join(f"{g(c, False):8.2f}" for c in COARSE_CLASSES) + " |" + " " * 10 + "".join(f"{g(c, True):8.2f}" for c in COARSE_CLASSES)
               + f" | {np.mean([r[4] for r in rs]):.1f}", flush=True)
+    print("キットを作って MIDI だけで鳴らした音")
+    first = {r[1]: r[5]["聞こえ"] for r in res if r[0] == tags[0]}
+    for n in tags:
+        rs = [r for r in res if r[0] == n]
+        print(f"{n:12s} " + "  ".join(f"{m} {np.mean([r[5][m] for r in rs]):.4f}" for m in rs[0][5])
+              + f"  {tags[0]} より良い曲 {sum(r[5]['聞こえ'] < first[r[1]] - 1e-9 for r in rs)}/{len(rs)}")
