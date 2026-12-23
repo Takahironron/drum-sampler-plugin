@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import numpy as np
+from scipy.fft import irfft, rfft
 from scipy.ndimage import gaussian_filter1d
 
 from drumeval.extract import Kit, Layer
@@ -27,7 +28,7 @@ def apply_gain(a: np.ndarray, sr: int, G: np.ndarray, fc: np.ndarray, dt: float)
     x = np.concatenate([np.zeros(N_FFT), a, np.zeros(N_FFT)])
     n = (x.size - N_FFT) // HOP + 1
     fr = np.lib.stride_tricks.sliding_window_view(x, N_FFT)[::HOP][:n]
-    Z = np.fft.rfft(fr * win, axis=1)
+    Z = rfft(fr * win, axis=1)
     t = (np.arange(n) * HOP + N_FFT / 2 - N_FFT) / sr / dt
     k = np.clip(t, 0, G.shape[1] - 1)
     k0 = np.floor(k).astype(int)
@@ -40,7 +41,7 @@ def apply_gain(a: np.ndarray, sr: int, G: np.ndarray, fc: np.ndarray, dt: float)
     g = g[j].T * (1 - u) + g[j + 1].T * u  # [コマ, 周波数]
     y = np.zeros(x.size + N_FFT)
     w = np.zeros(x.size + N_FFT)
-    out = np.fft.irfft(Z * g, N_FFT, axis=1) * win
+    out = irfft(Z * g, N_FFT, axis=1) * win
     for m in range(n):
         y[m * HOP : m * HOP + N_FFT] += out[m]
         w[m * HOP : m * HOP + N_FFT] += win**2
@@ -48,10 +49,11 @@ def apply_gain(a: np.ndarray, sr: int, G: np.ndarray, fc: np.ndarray, dt: float)
 
 
 def polish(R: EarRenderer, iterations: int = 12, beta: float = 0.5, prior: float = 1.0, max_db: float = 9.0, min_db: float = -15.0,
-           mask: np.ndarray | None = None) -> tuple[Kit, dict]:
+           mask: np.ndarray | None = None, background: np.ndarray | None = None) -> tuple[Kit, dict]:
     """`R`（打を読み込んだもの）の、いまのキットの音を磨き直す。返り値: (新しいキット（各音のピークは前と同じ）, 倍率の表)。
 
     `mask`（コマごとの真偽）を渡すと、その区間だけで倍率を求める（別の区間で確かめるため）。
+    `background`（波形）は、どの打のものでもない音（パート分けの残差）。渡すと、その分をキットの音に吸い込まない。
     """
     target = temporal_window(excitation(R.x, R.sr, R.cfg) * R.ref, R.cfg)
     w_t = np.ones(R.T) if mask is None else mask.astype(float)
@@ -64,8 +66,12 @@ def polish(R: EarRenderer, iterations: int = 12, beta: float = 0.5, prior: float
             use.setdefault((c, j), []).append(R.contribution(it, on[k + 1].time if k + 1 < len(on) else None))
     A = {key: np.ones((target.shape[0], max(P.shape[1] for _, P in v))) for key, v in use.items()}
     floor = 1e-6 * float(target.max())
+    back = 0.0
+    if background is not None:
+        back = temporal_window(excitation(background[: R.x.size], R.sr, R.cfg) * R.ref, R.cfg)
+        back = np.pad(back, ((0, 0), (0, max(R.T - back.shape[1], 0))))[:, : R.T]
     for _ in range(iterations):
-        E = np.full((target.shape[0], R.T), floor)
+        E = np.full((target.shape[0], R.T), floor) + back
         for key, v in use.items():
             for f0, P in v:
                 a, b = max(f0, 0), min(f0 + P.shape[1], R.T)

@@ -6,11 +6,12 @@
 各曲のフォルダの `original_cut.wav`（`run_eval.py --render` が書いた、60 秒ほどの元の音）を解析し、MIDI だけで鳴らした音を、同じフォルダに書く:
 
 - `rerender_midi_fr0.wav`  いまの製品と同じ（比べる相手）
-- `rerender_midi_fr1.wav`  打の強さを、聞こえの差が減るように選び直したもの
-- `rerender_midi_fr2.wav`  fr1 ＋ 途切れた余韻を、同じ種類のもっと長い打から継いだもの
+- `rerender_midi_fr1.wav`  キットの形と MIDI の約束（種類ごと 24 音、時刻・種類・強さ）は、いまのまま。打の強さ、キットに入れる音、途切れた余韻、
+  音の混ざりを、「鳴らした音」と「元の音」の聞こえの差が減るように直したもの
+- `rerender_midi_fr2.wav`  fr1 ＋ 同じ種類の打を、音色で別のノート（開いた／閉じたハイハット、タムの高さなど）に自動で分けたもの。音の数は同じ
 - `rerender_midi_fr3.wav`  fr2 ＋ 採譜を、その曲の音に合わせ直したもの（`--adapt` を付けたとき。PyTorch と、`.onnx` の隣の `.best.pt` が要る）
 
-どれも、キットの形（種類ごと 24 音）と MIDI の約束（時刻・種類・強さ）は、いまの製品と同じ。1 曲 20〜40 秒。上書きするのは、この 4 つの名前のファイルだけ。
+1 曲 1〜2 分。上書きするのは、この 4 つの名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
 """
 
 from __future__ import annotations
@@ -31,10 +32,11 @@ from drumeval.analyzer import analyze  # noqa: E402
 from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 from drumeval.labels import Hit  # noqa: E402
+from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
-from frontier.exp3_graft import graft  # noqa: E402
-from frontier.exp7_all import refit  # noqa: E402
+from frontier.final import fit  # noqa: E402
 from frontier.kits import build  # noqa: E402
+from frontier.notes import render_notes  # noqa: E402
 
 COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
@@ -45,21 +47,26 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool):
 
     def steps(raw: list[Hit]):
         a = analyze(x, sr, hits=raw)
-        b = build(a.parts, a.sep_stats, raw, sr)
-        return a, b
+        return a, build(a.parts, a.sep_stats, raw, sr)
 
     raw = transcribe_onnx(x, sr, model)
     a, b = steps(raw)
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
-    yield "fr1", render_midi(*refit(x, sr, b.hits, b.kit), duration=dur)
-    kit, _ = graft(b.kit, b.segments, sr, np.random.default_rng(0))
-    yield "fr2", render_midi(*refit(x, sr, b.hits, kit), duration=dur)
+    hs, kit, _ = fit(x, sr, b, steps=("音", "継ぐ", "磨く"))
+    yield "fr1", render_notes(hs, kit, dur)
+    hs, kit, _ = fit(x, sr, b)
+    yield "fr2", render_notes(hs, kit, dur)
     if adapt:
         from frontier.exp7_all import adapted
 
         _, b = steps(adapted(x, sr, a))
-        kit, _ = graft(b.kit, b.segments, sr, np.random.default_rng(0))
-        yield "fr3", render_midi(*refit(x, sr, b.hits, kit), duration=dur)
+        hs, kit, _ = fit(x, sr, b)
+        yield "fr3", render_notes(hs, kit, dur)
+
+
+def level_to(x: np.ndarray, y: np.ndarray, sr: int) -> np.ndarray:
+    """`y` の音量を `x` にそろえる（物差しと同じ決め方）。最大値が 1 を超えるなら、その分だけ下げる。"""
+    return (y * min(gain_to(x, y, sr), 0.99 / (np.max(np.abs(y)) + 1e-9))).astype(np.float32)
 
 
 def main() -> int:
@@ -85,7 +92,7 @@ def main() -> int:
         x, sr = read(d / "original_cut.wav")
         table[d.name] = {}
         for name, y in renders(x, sr, a.model, a.adapt):
-            sf.write(d / f"rerender_midi_{name}.wav", (y / (np.max(np.abs(y)) + 1e-9) * 0.9).astype(np.float32), sr)
+            sf.write(d / f"rerender_midi_{name}.wav", level_to(x, y, sr), sr)
             table[d.name][name] = measure(x, y, sr)
         print(f"{d.name}: " + "  ".join(f"{n} {r['ear']:.3f}" for n, r in table[d.name].items()) + f"（耳 ＝ 聞こえ＋抜け＋余分。{time.time() - t0:.0f} 秒）", flush=True)
     names = list(next(iter(table.values())))

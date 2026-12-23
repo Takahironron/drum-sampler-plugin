@@ -46,13 +46,14 @@ def graft(kit: Kit, segments, sr: int, rng, rounds: int = 3, tries: int = 8, ski
     parts, info = {}, {"cut": 0, "grafted": 0, "none": 0}
     for cls, layers in kit.parts.items():
         pool = confident_segments([s for s in segments if s.cls == cls])
-        limit = max_len_for(cls)
+        base = cls.split("~")[0]  # 奏法に分けたノート（"hihat~1"）は、もとの種類の決まりに従う
+        limit = max_len_for(base)
         parts[cls] = []
         for l in layers:
             new = Layer(l.vel_lo, l.vel_hi, [], list(l.source_times), list(l.peaks_db), list(l.features), list(l.confidences))
             for smp in l.samples:
                 a = smp
-                was_cut = cls not in skip and tail_level_db(a, sr) >= TAIL_CUT_DB and a.size < limit * sr - int(0.05 * sr)
+                was_cut = base not in skip and tail_level_db(a, sr) >= TAIL_CUT_DB and a.size < limit * sr - int(0.05 * sr)
                 info["cut"] += was_cut
                 done = 0
                 for _ in range(rounds if was_cut else 0):

@@ -14,22 +14,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, base_analysis, list_song_dirs, load_song, pmap  # noqa: E402
-from frontier.earrender import SUB, EarRenderer, Item, base_class  # noqa: E402
+from frontier.earrender import EarRenderer, Item, base_class  # noqa: E402
 from frontier.exp6_refit import refit_levels  # noqa: E402
 from frontier.kits import build, measure  # noqa: E402
-from frontier.percept import excitation, temporal_window  # noqa: E402
 
 import numpy as np  # noqa: E402
 
 from drumeval.extract import Kit, Layer, confident_segments, level_for_velocity, render_midi  # noqa: E402
 from drumeval.labels import Hit  # noqa: E402
-
-
-def pattern(R: EarRenderer, audio: np.ndarray, max_sec: float = 2.0) -> list[np.ndarray]:
-    """`EarRenderer` の中と同じ、音 1 つの帯域ごとのパワーの型（位置のずらし `SUB` 通り）。"""
-    hop = int(round(R.dt * R.sr))
-    s = audio[: int(max_sec * R.sr)]
-    return [temporal_window(excitation(np.concatenate([np.zeros(o * hop // SUB), s, np.zeros(hop * 8)]), R.sr, R.cfg), R.cfg) * R.ref for o in range(SUB)]
 
 
 def spans(R: EarRenderer, places: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -39,11 +31,53 @@ def spans(R: EarRenderer, places: list[tuple[int, int]]) -> list[tuple[int, int]
         a, b = max(a - 1, 0), min(a + n + 1, R.T)
         if b - a < 2:
             continue
-        if out and a <= out[-1][1] + 2 * R.pad + 2:
+        if out and a <= out[-1][1] + 2 * R.reach:
             out[-1][1] = max(out[-1][1], b)
         else:
             out.append([a, b])
     return [(a, b) for a, b in out]
+
+
+def seat_use(R: EarRenderer, c: str) -> dict[int, list[tuple[Item, float | None]]]:
+    """席の番号（音量の順）→ その席の音が鳴る打（打, 同じ種類の次の打の時刻）。"""
+    on = [i for i in R.items.get(base_class(c), []) if i.on]
+    use: dict[int, list[tuple[Item, float | None]]] = {}
+    for k, it in enumerate(on):
+        if it.cls == c:
+            j = int(np.argsort(np.abs(R.pools[c] - it.level), kind="stable")[0])
+            use.setdefault(j, []).append((it, on[k + 1].time if k + 1 < len(on) else None))
+    return use
+
+
+def swap_gain(R: EarRenderer, c: str, j: int, hits, before, pat: list[np.ndarray]) -> float:
+    """席 (c, j) の音の型を `pat` に替えると、その音が鳴る全部の場所で、差がどれだけ減るか。`before` は、いまの型での各打の分。"""
+    keep, R.pat[c][j] = R.pat[c][j], pat
+    after = [R.contribution(it, stop) for it, stop in hits]
+    R.pat[c][j] = keep
+    gain = 0.0
+    for a, b in spans(R, [(f0, max(P.shape[1], Q.shape[1])) for (f0, P), (_, Q) in zip(before, after)]):
+        lo, hi = max(a - R.reach, 0), min(b + R.reach, R.T)
+        E = R.E[:, lo:hi].copy()
+        for (f0, P), (f1, Q) in zip(before, after):
+            R._add(E, lo, f0, P, -1.0)
+            R._add(E, lo, f1, Q, 1.0)
+        gain += R.distance(a, b) - R.distance(a, b, E)
+    return gain
+
+
+def swap(R: EarRenderer, c: str, j: int, hits, before, pat: list[np.ndarray]) -> None:
+    """席 (c, j) の音の型を `pat` に替えて、全体の表も直す。"""
+    for f0, P in before:
+        R._add(R.E, 0, f0, P, -1.0)
+    R.pat[c][j] = pat
+    for it, stop in hits:
+        R._add(R.E, 0, *R.contribution(it, stop), 1.0)
+
+
+def in_order(old: Layer) -> Layer:
+    """音量の順に並べた写し（席の番号と、`EarRenderer` の並びをそろえる）。"""
+    order = sorted(range(len(old.samples)), key=lambda j: old.peaks_db[j])
+    return Layer(old.vel_lo, old.vel_hi, *([getattr(old, f)[j] for j in order] for f in ("samples", "source_times", "peaks_db", "features", "confidences")))
 
 
 def choose(R: EarRenderer, kit: Kit, segments, rng: np.random.Generator, tries: int = 10, near_db: float = 3.0) -> tuple[Kit, int]:
@@ -51,21 +85,11 @@ def choose(R: EarRenderer, kit: Kit, segments, rng: np.random.Generator, tries: 
     parts, swapped = {}, 0
     for c, layers in kit.parts.items():
         assert len(layers) == 1
-        old = layers[0]
-        order = sorted(range(len(old.samples)), key=lambda j: old.peaks_db[j])
-        new = Layer(old.vel_lo, old.vel_hi, [old.samples[j] for j in order], [old.source_times[j] for j in order], [old.peaks_db[j] for j in order],
-                    [old.features[j] for j in order], [old.confidences[j] for j in order])
+        new = in_order(layers[0])
         pool = [s for s in confident_segments([s for s in segments if s.cls == c]) if s.audio.size > int(0.02 * R.sr)]
         peak = np.array([20 * np.log10(np.max(np.abs(s.audio)) + 1e-9) for s in pool])
         cache: dict[int, list[np.ndarray]] = {}
-        on = [i for i in R.items.get(base_class(c), []) if i.on]
-        use: dict[int, list[tuple[Item, float | None]]] = {}
-        for k, it in enumerate(on):
-            if it.cls != c:
-                continue
-            j = int(np.argsort(np.abs(R.pools[c] - it.level), kind="stable")[0])
-            use.setdefault(j, []).append((it, on[k + 1].time if k + 1 < len(on) else None))
-        for j, hits in use.items():
+        for j, hits in seat_use(R, c).items():
             p = R.pools[c][j]
             taken = {round(t, 6) for t in new.source_times}
             near = [i for i in np.flatnonzero(np.abs(peak - p) <= near_db) if round(pool[i].time, 6) not in taken]
@@ -73,36 +97,18 @@ def choose(R: EarRenderer, kit: Kit, segments, rng: np.random.Generator, tries: 
             rest = [i for i in near if i not in own]
             rng.shuffle(own)
             rng.shuffle(rest)
-            cand = (own + rest)[:tries]
-            if not cand:
-                continue
             before = [R.contribution(it, stop) for it, stop in hits]
-            keep = R.pat[c][j]
             best = (1e-7, None, None)
-            for i in cand:
+            for i in (own + rest)[:tries]:
                 g = 10 ** ((p - peak[i]) / 20)
                 if i not in cache:
-                    cache[i] = pattern(R, pool[i].audio)
-                R.pat[c][j] = [P * g * g for P in cache[i]]
-                after = [R.contribution(it, stop) for it, stop in hits]
-                gain = 0.0
-                for a, b in spans(R, [(f0, max(P.shape[1], Q.shape[1])) for (f0, P), (_, Q) in zip(before, after)]):
-                    lo, hi = max(a - R.pad - 1, 0), min(b + R.pad + 1, R.T)
-                    E = R.E[:, lo:hi].copy()
-                    for (f0, P), (f1, Q) in zip(before, after):
-                        R._add(E, lo, f0, P, -1.0)
-                        R._add(E, lo, f1, Q, 1.0)
-                    gain += R.distance(a, b) - R.distance(a, b, E)
+                    cache[i] = R.pattern(pool[i].audio)
+                gain = swap_gain(R, c, j, hits, before, [P * g * g for P in cache[i]])
                 if gain > best[0]:
                     best = (gain, i, g)
-            R.pat[c][j] = keep
             if best[1] is not None:
                 i, g = best[1], best[2]
-                for f0, P in before:
-                    R._add(R.E, 0, f0, P, -1.0)
-                R.pat[c][j] = [P * g * g for P in cache[i]]
-                for it, stop in hits:
-                    R._add(R.E, 0, *R.contribution(it, stop), 1.0)
+                swap(R, c, j, hits, before, [P * g * g for P in cache[i]])
                 new.samples[j], new.source_times[j], new.confidences[j] = pool[i].audio * g, pool[i].time, pool[i].confidence
                 swapped += 1
         parts[c] = [new]

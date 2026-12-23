@@ -251,3 +251,73 @@ def test_fit_notes_and_choose_bring_back_the_right_sounds():
     d = R.distance()
     R.load([i for l in R.items.values() for i in l])
     assert abs(R.distance() - d) < 1e-9
+
+
+def test_table_stays_consistent_while_hits_are_added_and_removed(song):
+    """打を消す・足す・戻すを繰り返しても、途中の表は、最初から作り直した表と同じ（止め合いの、前の打の余韻も含めて）。"""
+    kit, hits, x = song
+    R = EarRenderer(x, kit, SR, onset=1.0)
+    R.load(_items(hits, kit))
+    a, b = R.items["kick"][1], R.items["snare"][3]
+    R.apply(a, False, a.level)
+    R.apply(b, True, b.level - 5.0)
+    R.apply(a, True, a.level - 2.0)
+    R.apply(R.items["kick"][4], False, 0.0)
+    E = R.E.copy()
+    R._rebuild()
+    assert np.max(np.abs(E - R.E)) < 1e-9 * R.E.max()
+
+
+def test_written_midi_plays_what_the_search_chose():
+    """音量の近い音が並ぶキットでも、選び直しの結果を MIDI とキットに書き出して読み直した音が、探した時の音と同じ（MIDI の刻みで選ばれる音が入れ替わらない）。"""
+    kit = _kit({"kick": [_tone(50 + 6 * j, 0.06 + 0.01 * j, 0.3, amp=0.5 * 10 ** (0.03 * j / 20), seed=j) for j in range(8)]})
+    rng = np.random.default_rng(0)
+    pool = sorted(((s, p) for s, p, _ in kit.all_samples("kick")), key=lambda t: t[1])
+    pick = [int(rng.integers(8)) for _ in range(10)]
+    x = np.zeros(int(4.5 * SR))
+    for i, j in enumerate(pick):
+        at = int((0.2 + 0.4 * i - 0.002) * SR)
+        x[at : at + pool[j][0].size] += pool[j][0]
+    R = EarRenderer(x, kit, SR, onset=1.0)
+    R.load([Item("kick", 0.2 + 0.4 * i, pool[0][1]) for i in range(len(pick))])
+    refit_levels(R)
+    found = R.distance()
+    hs, k = R.result()
+    Q = EarRenderer(x, k, SR, onset=1.0)
+    Q.load(_items(hs, k))
+    assert Q.distance() == pytest.approx(found, abs=1e-6)
+    chosen = lambda r: [int(np.argsort(np.abs(r.pools["kick"] - i.level), kind="stable")[0]) for i in r.items["kick"]]  # noqa: E731
+    assert chosen(Q) == chosen(R)
+
+
+def test_final_only_takes_steps_that_reduce_the_distance():
+    """まとめた形: どの段でも、自分の基準の差が増えない。出てくるキットは、音の数が今と同じ。"""
+    from frontier.final import fit
+
+    kinds = {"kick": [_tone(60, 0.08, 0.35), _tone(60, 0.08, 0.35, amp=0.2, seed=3)], "snare": [_tone(200, 0.05, 0.3, seed=1), _tone(330, 0.09, 0.3, seed=2)]}
+    rng = np.random.default_rng(1)
+    hits, x, segs = [], np.zeros(int(9.0 * SR)), []
+    for i in range(20):
+        c = "kick" if i % 2 == 0 else "snare"
+        a = kinds[c][int(rng.integers(2))] * float(rng.uniform(0.5, 1.0))
+        t = 0.2 + 0.42 * i
+        at = int((t - 0.002) * SR)
+        x[at : at + a.size] += a[: x.size - at]
+        hits.append(Hit(t, c, None))
+    parts = {c: np.zeros_like(x) for c in kinds}
+    for i, h in enumerate(hits):
+        at = int((h.time - 0.002) * SR)
+        parts[h.cls][at : at + int(0.35 * SR)] = x[at : at + int(0.35 * SR)]
+    b = build(parts, None, hits, SR)
+    b.hits = [Hit(h.time, h.cls, int(np.clip(h.velocity + rng.integers(-30, 30), 1, 127))) for h in b.hits]  # 強さを崩してから始める
+    stages: dict = {}
+    hs, kit, _ = fit(x, SR, b, stages=stages)
+    now = []
+    for h, k, _ in stages.values():
+        R = EarRenderer(x, k, SR, onset=1.0)
+        R.load(_items(h, k))
+        now.append(R.distance())
+    assert all(q <= p + 1e-3 for p, q in zip(now, now[1:]))
+    count = lambda k, c: sum(len(l.samples) for q, ls in k.parts.items() if q.split("~")[0] == c for l in ls)  # noqa: E731
+    assert {c: count(kit, c) for c in kinds} == {c: count(b.kit, c) for c in kinds}
+    assert compare(x, render_notes(hs, kit, 9.0), SR)["loudness"] < 0.5 * compare(x, render_midi(b.hits, b.kit, duration=9.0), SR)["loudness"]

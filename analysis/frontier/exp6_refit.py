@@ -28,6 +28,7 @@ from drumeval.labels import COARSE_CLASSES, Hit  # noqa: E402
 STEPS = (-6.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 6.0)
 
 
+FINE = (-0.5, -0.25, 0.25, 0.5)  # 刻み 1〜2 つ分。音量の近い音が並ぶキットでは、これで別の音に替わる
 STAY = 1e-4  # はじめの強さから離れる罰（0 だと、打の強さが、正解の MIDI の強さから離れる種類が出る）
 
 
@@ -35,20 +36,39 @@ STAY = 1e-4  # はじめの強さから離れる罰（0 だと、打の強さが
 FIRM = {"kick": 1e-3, "snare": 1e-3, "tom": 1e-3, "hihat": 1e-4, "cymbal": 1e-4}
 
 
-def refit_levels(R: EarRenderer, passes: int = 3, stay: float | dict[str, float] = STAY, only: set[str] | None = None) -> int:
-    """強さの直し。`stay` は、はじめの強さ（測ったピーク）から離れる罰: 6 dB で `stay`、離れた幅の 2 乗に比例（差と同じ単位 ＝ 元の大きさの和に対する割合）。
-    種類ごとの表でもよい。`only` を渡すと、その種類だけ選び直す。"""
+def refit_levels(R: EarRenderer, passes: int = 3, stay: float | dict[str, float] = STAY, only: set[str] | None = None, notes: bool = False) -> int:
+    """強さの直し（`notes` なら、奏法に分けたノートも一緒に選び直す）。1 打ずつ、いくつかの強さを試して、差の小さいものにする。
+
+    `stay` は、はじめの強さ（測ったピーク）から離れる罰: 6 dB で `stay`、離れた幅の 2 乗に比例（差と同じ単位 ＝ 元の大きさの和に対する割合）。
+    種類ごとの表でもよい。`only` を渡すと、その種類だけ選び直す。最後に、MIDI の強さの刻みに乗せて（`EarRenderer.snap`）、その上で 1 周仕上げる。
+    """
     items = sorted((i for l in R.items.values() for i in l if i.on and (only is None or base_class(i.cls) in only)), key=lambda i: i.time)
-    start = {id(i): i.level for i in items}
+    for i in items:
+        i.info.setdefault("s0", i.level)
     moved = 0
-    for _ in range(passes):
+
+    def sweep(steps) -> int:
         n = 0
         for it in items:
-            s0 = start[id(it)]
-            opts = [(True, float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0))) for d in STEPS if d]
+            s0 = it.info["s0"]
+            opts = [(True, float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0))) for d in steps if d]
+            if notes:
+                opts += [(True, it.level, c) for c in R.pools if base_class(c) == base_class(it.cls) and c != it.cls]
             w = stay[base_class(it.cls)] if isinstance(stay, dict) else stay
             _, _, gain = R.try_options(it, opts, None if w == 0 else lambda v, s0=s0, w=w: w * ((v - s0) / 6.0) ** 2)
             n += gain > 0
+        return n
+
+    if R.grid is None:
+        for _ in range(passes):
+            n = sweep(STEPS)
+            moved += n
+            if n < 0.02 * len(items):
+                break
+        R.snap()
+        passes = 1
+    for _ in range(passes):
+        n = sweep(STEPS + FINE)
         moved += n
         if n < 0.02 * len(items):
             break

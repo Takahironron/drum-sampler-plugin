@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, base_analysis, list_song_dirs, load_song, pmap, read_label_offset, read_start_override, truth_hits_in_window  # noqa: E402
 from frontier.earrender import EarRenderer, Item, base_class  # noqa: E402
-from frontier.exp6_refit import STAY, STEPS, refit_levels  # noqa: E402
+from frontier.exp6_refit import STAY, refit_levels  # noqa: E402
 from frontier.exp7_all import refit  # noqa: E402
 from frontier.exp8_select import choose, fit  # noqa: E402
 from frontier.kits import build, measure  # noqa: E402
@@ -46,19 +46,8 @@ def fine_truth(d: Path, x_size: int, sr: int) -> list[Hit]:
 
 
 def refit_notes(R: EarRenderer, passes: int = 3, stay: float = STAY) -> None:
-    """強さとノートを一緒に選び直す（`exp6_refit.refit_levels` に、ノートの入れ替えを足した形）。"""
-    items = sorted((i for l in R.items.values() for i in l if i.on), key=lambda i: i.time)
-    start = {id(i): i.level for i in items}
-    for r in range(passes):
-        n = 0
-        for it in items:
-            s0 = start[id(it)]
-            others = [c for c in R.pools if base_class(c) == base_class(it.cls) and c != it.cls]
-            opts = [(True, float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0))) for d in STEPS if d] + [(True, it.level, c) for c in others]
-            _, _, g = R.try_options(it, opts, lambda v, s0=s0: stay * ((v - s0) / 6.0) ** 2)
-            n += g > 0
-        if n < 0.02 * len(items):
-            break
+    """強さとノートを一緒に選び直す。"""
+    refit_levels(R, passes, stay, notes=True)
 
 
 def fit_notes(x, sr, b, total: int = 24, sounds: bool = True, seed: int = 0):

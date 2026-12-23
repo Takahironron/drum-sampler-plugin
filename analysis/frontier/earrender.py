@@ -11,11 +11,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.ndimage import correlate1d, maximum_filter1d
 
-from drumeval.extract import CHOKE_CLASSES, MAX_BOOST_DB, SAMPLE_LEAD_SEC, Kit, level_range_for, velocity_for_level
+from drumeval.extract import CHOKE_CLASSES, MAX_BOOST_DB, SAMPLE_LEAD_SEC, Kit, level_for_velocity, level_range_for, velocity_for_level
 from drumeval.labels import Hit
 
-from .percept import EarConfig, excitation, frame_sec, reference_gain, specific_loudness, temporal_window
+from .percept import EarConfig, band_centers, excitation, frame_sec, onset_flux, reference_gain, specific_loudness, temporal_window, threshold_in_quiet_db
 
 SUB = 5  # 5 ms のコマを、さらに 5 つに分けた位置ごとに、音の型を作っておく
 
@@ -37,7 +38,9 @@ class Item:
 
 
 class EarRenderer:
-    def __init__(self, x: np.ndarray, kit: Kit, sr: int, cfg: EarConfig = EarConfig(), max_sec: float = 2.0, window_sec: float = 0.35):
+    """`onset` は、差に足す「立ち上がりの抜け＋余分」の重み（0 なら大きさの差だけ。1 なら `percept.compare` の 聞こえ＋抜け＋余分 と同じ形）。"""
+
+    def __init__(self, x: np.ndarray, kit: Kit, sr: int, cfg: EarConfig = EarConfig(), max_sec: float = 2.0, window_sec: float = 1.0, onset: float = 0.0):
         self.cfg, self.sr, self.kit, self.dt = cfg, sr, kit, frame_sec(cfg, sr)
         self.x = np.asarray(x, dtype=np.float64)
         self.ref = reference_gain(x, sr, cfg)
@@ -46,10 +49,20 @@ class EarRenderer:
         w = np.hanning(k + 2)[1:-1]
         self.smooth = w / w.sum()
         self.pad = (w.size - 1) // 2
+        tq = 10.0 ** (threshold_in_quiet_db(band_centers(cfg, sr)) / 10.0)[:, None]  # `specific_loudness` の式の定数
+        self._c0, self._c1 = (0.08 * tq**cfg.exponent).astype(np.float32), (0.5 / tq).astype(np.float32)
+        nx = nx.astype(np.float32)
         self.target = self._smooth(nx)
         self.T = nx.shape[1]
         self.unit = float(self.target.sum()) + 1e-12  # 差は、元の大きさの和に対する割合で数える
-        self.window = int(window_sec / self.dt)
+        self.onset = onset
+        self.rise = onset_flux(nx, cfg)  # 元の立ち上がりと、時刻のずれを許す幅で広げたもの
+        self.tol = 2 * int(round(cfg.onset_tolerance_sec / cfg.hop_sec)) + 1
+        self.rise_near = maximum_filter1d(self.rise, self.tol, axis=1)
+        self.rise_unit = float(self.rise.sum()) + 1e-12
+        lag = max(int(round(cfg.onset_lag_sec / cfg.hop_sec)), 1)
+        self.reach = max(self.pad + 1, lag + self.tol // 2 + 1 if onset else 0)  # 1 コマの差を計算するのに要る、前後のコマ
+        self.window = int(window_sec / self.dt)  # 打 1 つを決めるときに見る長さ。短いと、長い余韻の分を見ずに決めてしまう
         self.pools, self.pat = {}, {}
         split = {base_class(c) for c in kit.parts if "~" in c}
         # 同じ種類の次の打で止める種類。高さの違うタムは止め合わないので、奏法に分けたタムは、ここでは止めない（近似）
@@ -60,17 +73,33 @@ class EarRenderer:
             self.pools[c] = np.array([p for _, p in pool])
             self.pat[c] = []
             for s, _ in pool:
-                s = s[: int(max_sec * sr)]
-                self.pat[c].append([temporal_window(excitation(np.concatenate([np.zeros(o * hop // SUB), s, np.zeros(hop * 8)]), sr, cfg), cfg) * self.ref
-                                    for o in range(SUB)])
+                self.pat[c].append(self.pattern(s, max_sec))
         self.E = np.zeros((nx.shape[0], self.T))
         self.items: dict[str, list[Item]] = {}
-        self.release = np.exp(-np.arange(self.window * 12) * self.dt / cfg.tau_fast)
+        self.grid: dict[str, tuple[float, float]] | None = None  # MIDI の強さの刻みで探すときの、強さの範囲（`snap`）
+        self.release = np.exp(-np.arange(int(4.0 / self.dt)) * self.dt / cfg.tau_fast)
+
+    def pattern(self, audio: np.ndarray, max_sec: float = 2.0) -> list[np.ndarray]:
+        """音 1 つの、帯域ごとのパワーの型（コマの中の位置 `SUB` 通り）。"""
+        hop = int(round(self.dt * self.sr))
+        s = np.asarray(audio[: int(max_sec * self.sr)], dtype=np.float32)
+        zero = np.zeros(hop * 8, np.float32)
+        return [temporal_window(excitation(np.concatenate([zero[: o * hop // SUB], s, zero]), self.sr, self.cfg, np.float32), self.cfg) * self.ref
+                for o in range(SUB)]
+
+    def _loud(self, E: np.ndarray) -> np.ndarray:
+        """`percept.specific_loudness` と同じ式（定数を先に作っておき、単精度で計算する）。"""
+        e = np.maximum(E, 0.0).astype(np.float32)
+        e *= self._c1
+        e += np.float32(0.5)
+        n = e ** np.float32(self.cfg.exponent)
+        n -= np.float32(1.0)
+        n *= self._c0
+        return np.maximum(n, np.float32(0.0), out=n)
 
     def _smooth(self, n: np.ndarray) -> np.ndarray:
-        p = np.pad(n, ((0, 0), (self.pad, self.smooth.size - 1 - self.pad)))
-        c = np.lib.stride_tricks.sliding_window_view(p, self.smooth.size, axis=1)
-        return c @ self.smooth[::-1]
+        """前後の `smooth_sec` で均す（音の外は 0）。"""
+        return correlate1d(n, self.smooth[::-1], axis=1, mode="constant", cval=0.0, origin=self.pad - self.smooth.size // 2)
 
     def contribution(self, it: Item, stop: float | None) -> tuple[int, np.ndarray]:
         """打 1 つ分のパワー [帯域, コマ] と、始まりのコマ。`stop` は同じ種類の次の打の時刻（そこで止める）。"""
@@ -100,22 +129,50 @@ class EarRenderer:
     def load(self, items: list[Item]) -> None:
         self.items = {b: sorted((i for i in items if base_class(i.cls) == b and i.cls in self.pools), key=lambda i: i.time)
                       for b in dict.fromkeys(base_class(c) for c in self.pools)}
+        self._rebuild()
+
+    def _rebuild(self) -> None:
         self.E[:] = 0.0
-        for c, lst in self.items.items():
+        for lst in self.items.values():
             on = [i for i in lst if i.on]
             for k, it in enumerate(on):
                 self._add(self.E, 0, *self.contribution(it, on[k + 1].time if k + 1 < len(on) else None), 1.0)
 
+    def snap(self) -> None:
+        """強さを MIDI の刻み（1〜127）に乗せ、ここから先は、その刻みの上だけで探す。
+
+        刻みは 0.24 dB ほどだが、音量の近い音が並ぶキットでは、書き出すときのその丸めで、選ばれる音が入れ替わる。丸めた後の値で比べておけば、
+        書き出した MIDI を鳴らした音が、ここで計算した音と同じになる。
+        """
+        self.grid = dict(self.kit.level_range)
+        for c in self.pools:
+            lv = [i.level for lst in self.items.values() for i in lst if i.on and i.cls == c]
+            if lv:
+                self.grid[c] = level_range_for(lv)
+        for lst in self.items.values():
+            for i in lst:
+                i.level = self._on_grid(i.cls, i.level)
+        self._rebuild()
+
+    def _on_grid(self, cls: str, level: float) -> float:
+        if self.grid is None:
+            return level
+        return level_for_velocity(velocity_for_level(level, self.grid[cls]), self.grid[cls])
+
     def distance(self, a: int = 0, b: int | None = None, E: np.ndarray | None = None) -> float:
-        """コマ a〜b の聞こえの差（元の大きさの和に対する割合）。E を渡すと、その区間（前後 `pad` コマつき）の値を使う。"""
+        """コマ a〜b の聞こえの差（元の大きさの和に対する割合。`onset` があれば立ち上がりの差も）。E を渡すと、その区間（前後 `reach` コマつき）の値を使う。"""
         b = self.T if b is None else b
+        lo, hi = max(a - self.reach, 0), min(b + self.reach, self.T)
         if E is None:
-            lo, hi = max(a - self.pad - 1, 0), min(b + self.pad + 1, self.T)
             E = self.E[:, lo:hi]
-        else:
-            lo = max(a - self.pad - 1, 0)
-        n = self._smooth(specific_loudness(np.maximum(E, 0.0), self.sr, self.cfg))
-        return float(np.abs(n[:, a - lo : b - lo] - self.target[:, a:b]).sum()) / self.unit
+        n = self._loud(E)
+        v = float(np.abs(self._smooth(n)[:, a - lo : b - lo] - self.target[:, a:b]).sum()) / self.unit
+        if self.onset:
+            f = onset_flux(n, self.cfg)
+            miss = np.maximum(self.rise[:, a:b] - maximum_filter1d(f, self.tol, axis=1)[:, a - lo : b - lo], 0.0).sum()
+            extra = np.maximum(f[:, a - lo : b - lo] - self.rise_near[:, a:b], 0.0).sum()
+            v += self.onset * float(miss + extra) / self.rise_unit
+        return v
 
     def _neighbours(self, it: Item) -> tuple[Item | None, Item | None]:
         on = [i for i in self.items[base_class(it.cls)] if i.on and i is not it]
@@ -134,7 +191,7 @@ class EarRenderer:
         a, b = max(f0 - 1, 0), min(f0 + self.window, self.T)
         if b - a < 4:
             return it.on, it.level, 0.0
-        lo, hi = max(a - self.pad - 1, 0), min(b + self.pad + 1, self.T)
+        lo, hi = max(a - self.reach, 0), min(b + self.reach, self.T)
         base = self.E[:, lo:hi].copy()
         stop_next = nxt.time if nxt else None
         if it.on:
@@ -146,6 +203,7 @@ class EarRenderer:
         best, now = None, None
         same = (it.on, it.level, it.cls)  # いまのままも、必ず比べる
         options = [(o[0], o[1], o[2] if len(o) > 2 else it.cls) for o in options]
+        options = list(dict.fromkeys((on, self._on_grid(cls, level), cls) for on, level, cls in options))
         for on, level, cls in [same] + [o for o in options if o != same]:
             E = base.copy()
             q = Item(cls, it.time, level, on)
@@ -160,17 +218,23 @@ class EarRenderer:
                 best = (v, on, level, cls)
         assert now is not None
         _, on, level, cls = best
-        if (on, level, cls) != same:  # 決めたものを、全体の表に入れる
-            if it.on:
-                self._add(self.E, 0, *self.contribution(it, stop_next), -1.0)
-            if tail_on is not None:
-                self._add(self.E, 0, *(tail_on if it.on else tail_off), -1.0)
-            it.on, it.level, it.cls = on, level, cls
-            if on:
-                self._add(self.E, 0, *self.contribution(it, stop_next), 1.0)
-            if tail_on is not None:
-                self._add(self.E, 0, *(tail_on if on else tail_off), 1.0)
+        if (on, level, cls) != same:
+            self.apply(it, on, level, cls)
         return on, level, now - best[0]
+
+    def apply(self, it: Item, on: bool, level: float, cls: str | None = None) -> None:
+        """打を 1 つ、比べずに変えて、全体の表も直す。"""
+        prev, nxt = self._neighbours(it)
+        stop = nxt.time if nxt else None
+        choke = it.cls in self.choked and prev is not None
+        if it.on:
+            self._add(self.E, 0, *self.contribution(it, stop), -1.0)
+        if choke and it.on != on:
+            self._add(self.E, 0, *self.contribution(prev, it.time if it.on else stop), -1.0)
+            self._add(self.E, 0, *self.contribution(prev, it.time if on else stop), 1.0)
+        it.on, it.level, it.cls = on, level, it.cls if cls is None else cls
+        if on:
+            self._add(self.E, 0, *self.contribution(it, stop), 1.0)
 
     def result(self) -> tuple[list[Hit], Kit]:
         """いまの打を MIDI の強さに直したものと、強さの範囲（`level_range`）をそれに合わせ直したキット（音は同じ）。"""
@@ -178,7 +242,9 @@ class EarRenderer:
         every = [i for lst in self.items.values() for i in lst if i.on]
         for c in self.pools:
             lv = [i.level for i in every if i.cls == c]
-            if lv:
+            if self.grid is not None:
+                ranges[c] = self.grid[c]
+            elif lv:
                 ranges[c] = level_range_for(lv)
         out = [Hit(i.time, i.cls, velocity_for_level(i.level, ranges[i.cls])) for i in every]
         return sorted(out, key=lambda h: h.time), Kit(self.kit.sr, self.kit.parts, self.kit.feat_norm, ranges)

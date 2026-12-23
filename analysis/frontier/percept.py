@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 import numpy as np
+from scipy.fft import rfft
 from scipy.ndimage import maximum_filter1d
 
 
@@ -91,20 +92,25 @@ def _band_weights(sr: int, cfg: EarConfig) -> tuple[tuple[int, np.ndarray, np.nd
     return tuple(out)
 
 
-def excitation(x: np.ndarray, sr: int, cfg: EarConfig = EarConfig()) -> np.ndarray:
-    """帯域ごとのパワー（興奮パターン）[帯域, 時間]。時間は `hop_sec` 刻み。大きさは、元の信号の二乗平均と同じ単位。"""
-    x = np.asarray(x, dtype=np.float64).ravel()
+def excitation(x: np.ndarray, sr: int, cfg: EarConfig = EarConfig(), dtype=np.float64) -> np.ndarray:
+    """帯域ごとのパワー（興奮パターン）[帯域, 時間]。時間は `hop_sec` 刻み。大きさは、元の信号の二乗平均と同じ単位。
+
+    `dtype=np.float32` は、キットの音を何千回も測るとき用（倍ほど速い。値は 6 桁ほど同じ）。
+    """
+    x = np.asarray(x, dtype=dtype).ravel()
     hop = int(round(cfg.hop_sec * sr))
     n_frames = x.size // hop + 1
     n_bands = band_centers(cfg, sr).size
     out = np.zeros((n_bands, n_frames))
     for n, idx, w in _band_weights(sr, cfg):
-        win = np.hanning(n + 1)[:-1]
-        pad = np.concatenate([np.zeros(n // 2), x, np.zeros(n)])
+        win = np.hanning(n + 1)[:-1].astype(dtype)
+        w = w.astype(dtype)
+        scale = 2.0 / (n * float(np.sum(win.astype(np.float64) ** 2)))
+        pad = np.concatenate([np.zeros(n // 2, dtype), x, np.zeros(n, dtype)])
         frames = np.lib.stride_tricks.sliding_window_view(pad, n)[::hop][:n_frames]
         for a in range(0, n_frames, 4096):  # 長い曲でもメモリを使いすぎないように分けて計算する
-            spec = np.abs(np.fft.rfft(frames[a : a + 4096] * win, axis=1)) ** 2 * (2.0 / (n * np.sum(win**2)))
-            out[idx, a : a + spec.shape[0]] = w @ spec.T
+            Z = rfft(frames[a : a + 4096] * win, axis=1)
+            out[idx, a : a + Z.shape[0]] = (w @ (Z.real**2 + Z.imag**2).T) * scale
     return out
 
 
