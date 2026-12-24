@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
+import pytest
 import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -95,6 +96,126 @@ def test_mix_then_collect(tmp_path, capsys):
     for name in after:
         assert after[name].start == before[name].start and abs(after[name].seconds - before[name].seconds) < 1e-6
         assert [(h.time, h.cls) for h in after[name].hits] == [(h.time, h.cls) for h in before[name].hits]
+
+
+def _stems_with_parts(tmp_path: Path) -> tuple[Path, dict[str, np.ndarray]]:
+    """正解つきの 1 曲（p01。区間は、途中から）に、パート別の録音（和が drums.wav になる）を付ける。戻り値は、フォルダと、パート別の音。"""
+    hits = _sparse_pattern(2)
+    duration = max(h.time for h in hits) + 1.2
+    scale = 0.5 / np.max(np.abs(render(hits, sr=SR, duration=duration)))
+    parts = {c: scale * render([h for h in hits if h.cls.startswith(c)], sr=SR, duration=duration) for c in ("kick", "snare", "hihat")}
+    parts["hihat"][3 * SR:] = 0.0  # ハイハットの録音は、3 秒で終わる（混ぜる区間 ＝ 3.5 秒より短い。足りない分は、無音として扱う）
+    d = tmp_path / "stems" / "p01"
+    d.mkdir(parents=True)
+    sf.write(d / "drums.wav", sum(parts.values()).astype(np.float32), SR, subtype="FLOAT")
+    for c, x in parts.items():
+        sf.write(d / f"{c}.wav", (x[: 3 * SR] if c == "hihat" else x).astype(np.float32), SR, subtype="FLOAT")
+    (d / "start.txt").write_text("0.5", encoding="utf-8")
+    save_hits_csv(hits, d / "hits.csv")
+    return tmp_path / "stems", {c: x.astype(np.float32).astype(np.float64) for c, x in parts.items()}
+
+
+@pytest.mark.parametrize("master", [False, True])
+def test_true_parts_carry_the_gain_of_the_mix(tmp_path, capsys, master):
+    """元のフォルダにパート別の録音があれば、本当のパート別の音（録音 × 混ぜた音に掛かった倍率）を書く。"""
+    from drumeval.stems import find_part_stems
+
+    stems, parts = _stems_with_parts(tmp_path)
+    out = tmp_path / "sep"
+    args = [str(stems), str(out), "--seconds", "3", "--no-separate"] + (["--master"] if master else [])
+    assert make_separated_stems.main(args) == make_separated_stems.WAITING
+    assert not (out / "p01").exists()  # 分けたステムが無いうちは、何も書かない
+    _fake_separation(out)
+    capsys.readouterr()
+    assert make_separated_stems.main(args) == 0
+    assert "p01: 本当のパート別の音を書いた（hihat、kick、snare）" in capsys.readouterr().out
+    assert sorted(p.name for p in (out / "p01").iterdir()) == ["drums.wav", "hihat.wav", "hits.csv", "kick.wav", "snare.wav", "start.txt"]
+    assert sorted(find_part_stems(out / "p01")) == ["hihat", "kick", "snare"]  # 採点の道具が、パート別の音として読む
+    assert "本当のパート別の音" in (out / "README.txt").read_text(encoding="utf-8")
+
+    mix, sr = sf.read(out / make_separated_stems.MIX_DIR / "p01.wav", dtype="float64")
+    mix = mix[:, 0]
+    n = mix.size
+    assert n == int(round(3.5 * SR))
+    drums = sum(parts.values())[:n]
+    pre = make_separated_stems.premix(drums, SR, 0.5, "p01", 7, 3.0)  # 混ぜる前の音（ドラム ＋ 伴奏）
+    ratios = []
+    for c, x in parts.items():
+        info = sf.info(out / "p01" / f"{c}.wav")
+        assert info.subtype == "FLOAT" and info.channels == 1 and info.samplerate == SR and info.frames == n
+        y, _ = sf.read(out / "p01" / f"{c}.wav", dtype="float64")
+        # 書いた音 ÷ 元のパート ＝ 混ぜた音 ÷ 混ぜる前の音（どの時刻でも）。割り算を避けて、掛け算の形で比べる
+        assert np.allclose(y * pre, x[:n] * mix, atol=2e-6)
+        loud = np.abs(x[:n]) > 0.02
+        ratios.append(20.0 * np.log10(np.abs(y[loud]) / np.abs(x[:n][loud])))
+    spread = float(np.ptp(np.concatenate(ratios)))
+    if master:
+        assert spread > 1.0  # 圧縮の倍率は、時刻で動く（大きい所は下げ、小さい所は、相対的に上がる）
+        assert max(float(np.max(np.abs(sf.read(out / "p01" / f"{c}.wav")[0]))) for c in parts) <= 1.5
+    else:
+        assert spread < 0.01  # 最大値をそろえるだけなら、倍率は 1 つ
+    # 本当のパート別の音の和は、混ぜた音から、伴奏の分を引いたもの ＝ ドラム × 倍率
+    total = sum(sf.read(out / "p01" / f"{c}.wav", dtype="float64")[0] for c in parts)
+    assert np.allclose(total * pre, drums * mix, atol=4e-6)
+
+    # もう一度打っても、書き直さない
+    stamp = (out / "p01" / "kick.wav").stat().st_mtime_ns
+    capsys.readouterr()
+    assert make_separated_stems.main(args) == 0
+    assert (out / "p01" / "kick.wav").stat().st_mtime_ns == stamp and "本当のパート別の音" not in capsys.readouterr().out
+    # 1 つでも欠けていたら、書き直す
+    (out / "p01" / "hihat.wav").unlink()
+    assert make_separated_stems.main(args) == 0
+    assert (out / "p01" / "hihat.wav").exists() and "p01: 本当のパート別の音を書いた" in capsys.readouterr().out
+
+
+def test_true_parts_are_not_written_when_the_mix_cannot_be_rebuilt(tmp_path, capsys):
+    """残っている混ぜた音と、作り直した混ぜた音が違う（倍率が、分けた音のものと違ってしまう）ときは、書かずに、そう言う。"""
+    stems, _ = _stems_with_parts(tmp_path)
+    out = tmp_path / "sep"
+    args = [str(stems), str(out), "--seconds", "3", "--no-separate", "--master"]
+    assert make_separated_stems.main(args) == make_separated_stems.WAITING
+    mix_path = out / make_separated_stems.MIX_DIR / "p01.wav"
+    mix, sr = sf.read(mix_path, dtype="float64")
+    sf.write(mix_path, 0.5 * mix, sr, subtype="PCM_24")  # 別の音に入れ替える
+    _fake_separation(out)
+    capsys.readouterr()
+    assert make_separated_stems.main(args) == 0
+    assert "p01: 混ぜた音を、同じ音に作り直せない" in capsys.readouterr().out
+    assert sorted(p.name for p in (out / "p01").iterdir()) == ["drums.wav", "hits.csv", "start.txt"]
+
+    # 長さが違うときも、標本化周波数が違うときも、同じ
+    for audio, rate in ((mix[:-10], sr), (mix, 2 * sr)):
+        sf.write(mix_path, audio, rate, subtype="PCM_24")
+        assert make_separated_stems.main(args) == 0
+        assert "p01: 混ぜた音を、同じ音に作り直せない" in capsys.readouterr().out and not (out / "p01" / "kick.wav").exists()
+    # 元の混ぜた音に戻せば、書く
+    sf.write(mix_path, mix, sr, subtype="PCM_24")
+    assert make_separated_stems.main(args) == 0
+    assert "p01: 本当のパート別の音を書いた" in capsys.readouterr().out and (out / "p01" / "kick.wav").exists()
+
+
+def test_true_parts_need_the_same_sample_rate(tmp_path, capsys):
+    """パート別の録音の標本化周波数が、ドラムと違うときは、どの種類も書かない（一部だけ書いた形にしない）。"""
+    stems, parts = _stems_with_parts(tmp_path)
+    sf.write(stems / "p01" / "snare.wav", parts["snare"][::2].astype(np.float32), SR // 2, subtype="FLOAT")
+    out = tmp_path / "sep"
+    args = [str(stems), str(out), "--seconds", "3", "--no-separate"]
+    assert make_separated_stems.main(args) == make_separated_stems.WAITING
+    _fake_separation(out)
+    capsys.readouterr()
+    assert make_separated_stems.main(args) == 0
+    assert "p01: パート別の録音（snare.wav）の標本化周波数が、ドラムと違う" in capsys.readouterr().out
+    assert sorted(p.name for p in (out / "p01").iterdir()) == ["drums.wav", "hits.csv", "start.txt"]
+
+
+def test_mix_gain_fills_in_where_the_input_is_silent():
+    """倍率は、割り算で戻す。混ぜる前の音が 0 に近い所は、前後から補う。全部が無音なら、1 倍。"""
+    pre = np.array([0.5, 0.0, -0.25, 1e-9, 0.1, 0.0])
+    gain = np.array([2.0, 9.0, 4.0, 9.0, 8.0, 9.0])
+    got = make_separated_stems.mix_gain(pre, pre * gain)
+    assert np.allclose(got, [2.0, 3.0, 4.0, 6.0, 8.0, 8.0])  # 0 に近い所は、前後の倍率の間（端は、いちばん近い値）
+    assert np.array_equal(make_separated_stems.mix_gain(np.zeros(4), np.zeros(4)), np.ones(4))
 
 
 def test_same_seed_same_mix_and_master_is_squashed(tmp_path):
