@@ -56,6 +56,14 @@ def test_update_then_compare(tmp_path, capsys):
     assert data["sets"]["demo"]["metrics"]["stft_midi"] == {"value": 0.9, "tolerance": 0.03} and "stft_self" not in data["sets"]["demo"]["metrics"]
 
 
+def test_default_tolerances_by_metric_name():
+    """基準に足す指標の許容は、名前の頭で決まる（ハイハットは、ほかの種類より広い）。"""
+    assert check_regression.default_tolerance("level_off3_kick") == 0.02 and check_regression.default_tolerance("level_off3_hihat") == 0.04
+    assert check_regression.default_tolerance("midi_offsets_snare") == 0.02 and check_regression.default_tolerance("midi_offsets_hihat") == 0.04
+    assert check_regression.default_tolerance("part_dist_midi_hihat") == 0.05 and check_regression.default_tolerance("part_dist_midi_tom") == 0.03
+    assert check_regression.default_tolerance("stft_midi") == 0.03 and check_regression.default_tolerance("知らない指標") == 0.03
+
+
 def test_run_eval_summary_collects_per_class_values():
     rows = [
         {"id": "a", "stft_midi": 1.0, "stft_self": 0.1, "m0_1": 0.5, "part_dist_values": {"kick": (0.30, 0.25, 0.03)}, "midi_offsets_values": {"kick": 0.0, "hihat": 0.1}},

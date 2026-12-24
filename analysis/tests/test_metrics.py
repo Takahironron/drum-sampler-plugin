@@ -147,3 +147,161 @@ def test_part_distance_ignores_silence_between_hits_and_overall_level():
     assert multi_resolution_stft_distance(x, quiet)["total"] > 5 * part_stft_distance(x, quiet)
     late = np.concatenate([np.zeros(int(0.010 * sr)), x])[: x.size]  # 全部の打が 10 ms 遅い
     assert part_stft_distance(x, late) > 10 * part_stft_distance(x, quiet)
+
+
+# ---------------------------------------------------------------------------
+# 打の強さの正しさ（本当のパート別の録音での大きさと比べる）
+# ---------------------------------------------------------------------------
+
+def _bursts(times, amps, sr=22050, seconds=6.0, length=0.15, shift=0.0):
+    """各時刻に、絶対値の最大がちょうど `amps` の、短く消える音を置いた「本当のパートの録音」。1 つおきに、向きが逆。"""
+    x = np.zeros(int(seconds * sr))
+    t = np.arange(int(length * sr)) / sr
+    for k, (time, a) in enumerate(zip(times, amps)):
+        n0 = int(round((time + shift) * sr))
+        seg = (-a if k % 2 else a) * np.exp(-t / 0.02) * np.cos(2 * np.pi * 200.0 * t)  # 頭のサンプルが、絶対値の最大（＝ a）
+        x[n0: n0 + seg.size] += seg[: x.size - n0]
+    return x
+
+
+def _db(a):
+    return 20.0 * np.log10(np.asarray(a, dtype=float))
+
+
+def test_level_errors_are_zero_when_levels_follow_the_true_part():
+    """推定の大きさが、本当の大きさ + 一定（全体の音量の違い）なら、誤差は 0。時刻が少しずれていても、同じ打どうしを比べる。"""
+    from drumeval.metrics import hit_level_errors
+
+    sr = 22050
+    times = 0.5 * np.arange(8)  # 最初の打は、音の頭（手前に 3 ms 取れない）
+    amps = np.array([0.1, 0.8, 0.3, 0.5, 0.05, 0.6, 0.2, 0.4])
+    ref = [Hit(float(t), "snare", 100) for t in times]
+    est = [Hit(float(t + (0.01 if k % 2 else -0.01)), "snare", 100) for k, t in enumerate(times)]
+    errs = hit_level_errors(ref, {"snare": _bursts(times, amps, sr)}, est, list(_db(amps) + 7.0), sr)
+    assert set(errs) == {"snare"} and errs["snare"].size == 8
+    assert np.max(np.abs(errs["snare"])) < 1e-6
+
+
+def test_level_errors_find_the_hits_that_are_off_in_truth_time_order():
+    """外れた打だけに、誤差が出る。返る順は、正解の時刻の順（推定の打の並びには、よらない）。"""
+    from drumeval.metrics import hit_level_errors
+
+    sr = 22050
+    times = 0.3 + 0.5 * np.arange(8)
+    amps = np.array([0.1, 0.8, 0.3, 0.5, 0.05, 0.6, 0.2, 0.4])
+    ref = [Hit(float(t), "snare_rim" if k % 3 == 0 else "snare", 100) for k, t in enumerate(times)]  # 細かい種類は、粗い種類にまとめる
+    levels = _db(amps) - 3.0
+    levels[2] += 5.0
+    levels[4] -= 4.0
+    order = [5, 0, 7, 2, 4, 1, 6, 3]  # 推定の打は、時刻の順に並んでいない
+    est = [Hit(float(times[k]), "snare", 100) for k in order]
+    errs = hit_level_errors(ref, {"snare": _bursts(times, amps, sr)}, est, [float(levels[k]) for k in order], sr)
+    assert np.allclose(errs["snare"], [0, 0, 5.0, 0, -4.0, 0, 0, 0], atol=1e-6)
+
+
+def test_level_errors_compare_only_matched_hits_of_the_same_class():
+    """余分な打、ほかの種類の打、対応の幅（30 ms）の外の打は、比べない。"""
+    from drumeval.metrics import LEVEL_MATCH_SEC, hit_level_errors
+
+    sr = 22050
+    times = 0.3 + 0.5 * np.arange(8)
+    amps = np.full(8, 0.5)
+    part = _bursts(times, amps, sr)
+    ref = [Hit(float(t), "snare", 100) for t in times]
+    est = [Hit(float(t), "snare", 100) for t in times]
+    levels = list(_db(amps))
+    # 余分なスネア（正解から 0.2 秒）と、スネアの正解の位置にあるキック。どちらも、でたらめな大きさ
+    est += [Hit(float(times[3] + 0.2), "snare", 100), Hit(float(times[5]), "kick", 100)]
+    levels += [30.0, -70.0]
+    errs = hit_level_errors(ref, {"snare": part, "kick": part}, est, levels, sr)
+    assert set(errs) == {"snare"} and errs["snare"].size == 8 and np.max(np.abs(errs["snare"])) < 1e-6
+    # 40 ms ずれた打は、対応が付かない（採点の幅 50 ms なら、付く）
+    assert LEVEL_MATCH_SEC == 0.030
+    est[6] = Hit(float(times[6] + 0.040), "snare", 100)
+    levels[6] += 9.0
+    assert hit_level_errors(ref, {"snare": part}, est, levels, sr)["snare"].size == 7
+    wide = hit_level_errors(ref, {"snare": part}, est, levels, sr, tolerance=0.05)["snare"]
+    assert wide.size == 8 and wide[6] == pytest.approx(9.0, abs=1e-6)
+
+
+def test_true_level_stops_at_the_next_hit_of_the_same_coarse_class():
+    """本当の大きさは、次の同じ種類の正解の打まで。小さい打の後ろに大きい打があっても、小さい打の大きさは、小さいまま。"""
+    from drumeval.metrics import hit_level_errors
+
+    sr = 22050
+    times = 0.3 + 0.25 * np.arange(12)
+    amps = np.where(np.arange(12) % 2 == 0, 0.05, 0.8)  # 小さい閉じた打と、大きい開いた打が、交互
+    ref = [Hit(float(t), "hihat_closed" if k % 2 == 0 else "hihat_open", 100) for k, t in enumerate(times)]
+    est = [Hit(float(t), "hihat", 100) for t in times]
+    errs = hit_level_errors(ref, {"hihat": _bursts(times, amps, sr)}, est, list(_db(amps)), sr)
+    assert errs["hihat"].size == 12 and np.max(np.abs(errs["hihat"])) < 1e-6  # 区間が次の打で止まらないと、±12 dB になる
+
+
+def test_true_level_is_capped_by_the_segment_limit_of_the_class():
+    """本当の大きさを測る区間には、種類ごとの上限がある。上限より後ろの音（正解の打の無い音）は、入らない。"""
+    from drumeval.extract import max_len_for
+    from drumeval.metrics import hit_level_errors
+
+    sr = 22050
+    gap = 2.4
+    times = 0.3 + gap * np.arange(6)
+    amps = np.full(6, 0.2)
+    late = max_len_for("kick") + 0.1  # 上限より後ろで、次の打より前
+    assert late + 0.2 < gap
+    part = _bursts(times, amps, sr, seconds=16.0) + _bursts(times[::2] + late, np.full(3, 0.9), sr, seconds=16.0)  # 1 つおきに、後ろに大きい音
+    ref = [Hit(float(t), "kick", 100) for t in times]
+    errs = hit_level_errors(ref, {"kick": part}, ref, list(_db(amps)), sr)
+    assert errs["kick"].size == 6 and np.max(np.abs(errs["kick"])) < 1e-6
+    # 上限を伸ばすと、後ろの音が入って、1 つおきに外れる
+    long = hit_level_errors(ref, {"kick": part}, ref, list(_db(amps)), sr, max_len_sec=late + 0.1)["kick"]
+    assert np.max(np.abs(long)) > 5.0
+
+
+def test_true_level_starts_just_before_the_truth_time():
+    """正解の時刻が、音の立ち上がりより少し遅くても、立ち上がりを逃さない（3 ms 手前から測る）。"""
+    from drumeval.metrics import LEVEL_LEAD_SEC, hit_level_errors
+
+    sr = 22050
+    times = 0.3 + 0.5 * np.arange(6)
+    amps = np.array([0.1, 0.8, 0.3, 0.5, 0.05, 0.6])
+    assert LEVEL_LEAD_SEC == 0.003
+    part = _bursts(times, amps, sr, length=0.0015, shift=-0.002)  # 正解の 2 ms 手前で鳴って、正解の時刻の前に終わる音
+    ref = [Hit(float(t), "snare", 100) for t in times]
+    errs = hit_level_errors(ref, {"snare": part}, ref, list(_db(amps)), sr)
+    assert errs["snare"].size == 6 and np.max(np.abs(errs["snare"])) < 1e-6
+
+
+def test_level_errors_skip_hits_without_a_level_and_hits_with_no_sound_in_the_true_part():
+    from drumeval.metrics import hit_level_errors
+
+    sr = 22050
+    times = 0.3 + 0.5 * np.arange(8)
+    amps = np.array([0.1, 0.8, 0.3, 0.5, 0.05, 0.6, 0.2, 0.4])
+    part = _bursts(times[:7], amps[:7], sr)  # 最後の正解の打には、録音に音が無い
+    ref = [Hit(float(t), "tom_low", 100) for t in times]
+    levels = [float(v) for v in _db(amps)]
+    levels[1] = None  # 大きさの無い打（区間を取れなかった打）
+    levels[7] = 0.0  # 音の無い正解に当たった打。比べると、数が変わる
+    errs = hit_level_errors(ref, {"tom": part}, ref, levels, sr)
+    assert errs["tom"].size == 6 and np.max(np.abs(errs["tom"])) < 1e-6
+    # 録音が、打点より短い（録音の終わりより後ろの正解の打）: 比べない。止まらない
+    ref.append(Hit(part.size / sr + 1.0, "tom_low", 100))
+    assert hit_level_errors(ref, {"tom": part}, ref, levels + [0.0], sr)["tom"].size == 6
+
+
+def test_level_errors_need_enough_hits_and_a_true_part():
+    """対応の付いた打が 5 つに満たない種類と、本当のパートの録音の無い種類は、返さない。"""
+    from drumeval.metrics import LEVEL_MIN_HITS, hit_level_errors
+
+    sr = 22050
+    times = 0.3 + 0.5 * np.arange(5)
+    amps = np.array([0.1, 0.8, 0.3, 0.5, 0.05])
+    part = _bursts(times, amps, sr)
+    ref = [Hit(float(t), "kick", 100) for t in times]
+    levels = list(_db(amps))
+    assert LEVEL_MIN_HITS == 5
+    assert hit_level_errors(ref, {"kick": part}, ref, levels, sr)["kick"].size == 5
+    assert hit_level_errors(ref[:4], {"kick": part}, ref[:4], levels[:4], sr) == {}
+    assert hit_level_errors(ref[:4], {"kick": part}, ref[:4], levels[:4], sr, min_hits=4)["kick"].size == 4
+    assert hit_level_errors(ref, {"snare": part}, ref, levels, sr) == {}  # キックの録音が無い
+    assert hit_level_errors(ref, {"kick": part}, [], [], sr) == {} and hit_level_errors([], {"kick": part}, ref, levels, sr) == {}

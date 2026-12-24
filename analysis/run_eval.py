@@ -42,6 +42,7 @@ from drumeval.extract import (  # noqa: E402
     self_render_from_parts, short_ringing_hits, silent_hits, velocity_for_level,
 )
 from drumeval.labels import COARSE_CLASSES, M0_CLASSES, save_hits_midi as write_hits_midi, to_coarse  # noqa: E402
+from drumeval.metrics import LEVEL_OFF_DB, hit_level_errors  # noqa: E402
 from drumeval.second_pass import SECOND_PASS_THRESHOLD, added_with_other_class, second_pass_hits  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -398,6 +399,13 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
         own = hit_segments_from_parts(part_audio, ref_v)
         levels = [20.0 * np.log10(np.max(np.abs(a)) + 1e-9) if a is not None else None for a in own]
         feats = [segment_features(a, sr) if a is not None else None for a in own]
+        if nmfd_hits and truth_path and ref is not None and sl_parts:
+            # 強さの外れた打: 打の大きさ（MIDI の強さの元）を、本当のパート別の録音での、同じ打の大きさと比べる。正解の打と、
+            # 本当のパートの録音がある標本だけ（区分 A のパート別ステムは、分離の道具の出力 ＝ 本当の大きさではないので、出さない）
+            errs = hit_level_errors(ref, {c: px for c, (px, _) in sl_parts.items()}, ref_v, levels, sr)
+            row["level_off_values"] = {c: [int(np.sum(np.abs(e) > LEVEL_OFF_DB[0])), int(np.sum(np.abs(e) > LEVEL_OFF_DB[1])), int(e.size)]
+                                       for c, e in errs.items()}
+            row["level_off"] = " ".join(f"{c[:2]}{n3}/{n6}/{m}" for c, (n3, n6, m) in row["level_off_values"].items())
         row["n_isolated_parts"] = len(segs_p)
         # A: 3 層 × 3 音（従来）
         kit_p = build_kit(segs_p, sr)
@@ -630,7 +638,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
             "dropped", "second_pass", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
-            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "part_dist", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
+            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "level_off", "part_dist", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
@@ -642,6 +650,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "STFT（MIDI だけ、k-means のキット）",
              "MIDI だけの損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "位置が 5 ms 以上ずれる打の割合（MIDI だけ、種類別）",
              "短く鳴る打／打（MIDI だけ、種類別）", "2 つ鳴る打／打（MIDI だけ。スネアとハイハット）",
+             "強さの外れた打（3 dB 超／6 dB 超／比べた打。本当のパートの録音がある標本だけ）",
              "種類ごとの距離（その種類だけを鳴らした音 vs そのパートの音。MIDI だけ／方式 C／自己再現）",
              "C の損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "STFT（自己再現）", "パートの和 vs 元",
              "帯域の差 dB: パートの和 − 元（残差に落ちた分）", "帯域の差 dB: 自己再現 − 元（音量をそろえた後）", "帯域の差 dB: 方式 C − 元（音量をそろえた後）",
@@ -735,6 +744,19 @@ def to_markdown(rows: list[dict], title: str) -> str:
                              "それが鳴る打 ＝ 1 回叩いた所で、2 つ鳴る。キットの音と打点だけで数える（正解が要らない）。2 つ目の音は、採譜が取りこぼした"
                              "同じ種類の打のほか、ほかの種類の打の漏れのこともある。採譜の 2 段目（`--second-pass`）は、同じ立ち上がりの見つけ方で打を足すので、"
                              "この数は、作りの上で減る（2 段目が良いことの証拠には、ならない）。")
+        lov = [r["level_off_values"] for r in rows if r.get("level_off_values")]
+        if lov:
+            txt = []
+            for c in ("kick", "snare", "hihat", "tom", "cymbal"):
+                n3, n6, m = (sum(v[c][k] for v in lov if c in v) for k in range(3))
+                if m:
+                    txt.append(f"{c} {n3}／{n6}／{m}（{100.0 * n3 / m:.1f}%／{100.0 * n6 / m:.1f}%）")
+            if txt:
+                lines.append(f"- 強さの外れた打（全部の曲の合計。{LEVEL_OFF_DB[0]:g} dB 超／{LEVEL_OFF_DB[1]:g} dB 超／比べた打）: " + "、".join(txt) + "。"
+                             "打の大きさ（パート分けした音の、その打の区間の最大値 ＝ MIDI の強さの元）を、本当のパート別の録音での、同じ打の大きさと比べた差"
+                             "（曲と種類ごとに、差の中央値を引く）。比べるのは、正解の打と 30 ms 以内で対応の付いた打だけ（余分な打、取りこぼした打は、"
+                             "入らない）。正解の打と、本当のパートの録音がある標本だけに出る。MIDI だけで鳴らした音の距離は、強さの正しさを測れない"
+                             "（打の大きさを本当の値に近づけても、距離は悪くなる側に動く）ので、強さの決め方を変えるときは、この数を見る。")
         pdv = [r["part_dist_values"] for r in rows if r.get("part_dist_values")]
         if pdv:
             txt = []
@@ -795,6 +817,8 @@ def summary(rows: list[dict]) -> dict:
     - `midi_offsets_<種類>`: 位置が 5 ms 以上ずれる打の割合。
     - `midi_short_<種類>`: 短く鳴る打の割合（`extract.short_ringing_hits`）。曲をまたいで足した数は `pooled_short`（`short`・`hits`）。
     - `midi_double_<種類>`: 2 つ鳴る打の割合（`extract.double_sounding_hits`。スネアとハイハット）。足した数は `pooled_double`（`double`・`hits`）。
+    - `level_off3_<種類>`／`level_off6_<種類>`: 強さの外れた打（本当のパートの録音での大きさから、3 dB／6 dB を超えて外れる打）の割合
+      （`metrics.hit_level_errors`。正解の打と、本当のパートの録音がある標本だけ）。足した数は `pooled_level_off`（`off3`・`off6`・`hits`）。
     - `pooled_hits`: 採譜の打を、曲をまたいで足した数（種類ごとの、正解の打 `ref`・推定の打 `est`・対応の付いた打 `hit`）。
     - `pooled_midi_hits`: 同じ数を、MIDI にする打（合わせ直し、音の無い打の除外、採譜の 2 段目の後）で。`--parts nmfd` のときだけ。
     平均は、その値のある曲だけで取る（`counts` に曲の数）。
@@ -802,6 +826,7 @@ def summary(rows: list[dict]) -> dict:
     per_song: dict[str, dict[str, float]] = {}
     pooled_short: dict[str, list[int]] = {}
     pooled_double: dict[str, list[int]] = {}
+    pooled_level: dict[str, list[int]] = {}
     for r in rows:
         v: dict[str, float] = {k: float(r[k]) for k in SUMMARY_KEYS if isinstance(r.get(k), (int, float))}
         for c, (d_midi, d_c, d_self) in (r.get("part_dist_values") or {}).items():
@@ -818,6 +843,11 @@ def summary(rows: list[dict]) -> dict:
             pooled_double.setdefault(c, [0, 0])
             pooled_double[c][0] += n_double
             pooled_double[c][1] += n_hits
+        for c, (n_off3, n_off6, n_hits) in (r.get("level_off_values") or {}).items():
+            v[f"level_off3_{c}"], v[f"level_off6_{c}"] = n_off3 / n_hits, n_off6 / n_hits
+            pooled_level.setdefault(c, [0, 0, 0])
+            for k, n in enumerate((n_off3, n_off6, n_hits)):
+                pooled_level[c][k] += n
         per_song[str(r["id"])] = v
     keys = sorted({k for v in per_song.values() for k in v})
     return {"n_songs": len(rows), "songs": [str(r["id"]) for r in rows],
@@ -827,6 +857,7 @@ def summary(rows: list[dict]) -> dict:
             "pooled_midi_hits": {c: {"ref": v[0], "est": v[1], "hit": v[2]} for c, v in pooled_counts(rows, "midi_match_counts").items()},
             "pooled_short": {c: {"short": v[0], "hits": v[1]} for c, v in pooled_short.items()},
             "pooled_double": {c: {"double": v[0], "hits": v[1]} for c, v in pooled_double.items()},
+            "pooled_level_off": {c: {"off3": v[0], "off6": v[1], "hits": v[2]} for c, v in pooled_level.items()},
             "per_song": per_song}
 
 

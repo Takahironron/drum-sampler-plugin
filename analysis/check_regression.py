@@ -12,7 +12,7 @@ CI（`.github/workflows/analysis-regression.yml`）で、解析の本体を変�
     python analysis/check_regression.py data/results/regression_stemgmd.json stemgmd            # 基準より悪ければ終了コード 1
     python analysis/check_regression.py data/results/regression_stemgmd.json stemgmd --update   # 今の値を基準にする（良くなったとき）
 
-- 基準の指標は、どれも小さいほど良い（距離、位置がずれる打の割合）。「今の値 > 基準 + 許容」なら悪化とみなす。
+- 基準の指標は、どれも小さいほど良い（距離、位置がずれる打の割合、強さの外れた打の割合）。「今の値 > 基準 + 許容」なら悪化とみなす。
 - 許容は、計算機の違い（BLAS の丸め）による揺れより大きく、意味のある悪化より小さく取る。
 - 基準より「許容」以上良くなったら、その旨を出す。直した結果なら `--update` で基準を更新してコミットする。
 - 曲の数が基準と違うとき（評価セットを取り損ねた）は失敗にする。
@@ -28,7 +28,8 @@ from pathlib import Path
 DEFAULT_BASELINE = Path(__file__).resolve().parent / "regression_baseline.json"
 
 # 基準に無い指標を --update で足すときの許容（指標の名前の頭で決める）
-DEFAULT_TOLERANCES = (("midi_offsets_hihat", 0.04), ("midi_offsets_", 0.02), ("part_dist_midi_hihat", 0.05), ("part_dist_", 0.03), ("stft_", 0.03))
+DEFAULT_TOLERANCES = (("midi_offsets_hihat", 0.04), ("midi_offsets_", 0.02), ("level_off3_hihat", 0.04), ("level_off3_", 0.02),
+                      ("part_dist_midi_hihat", 0.05), ("part_dist_", 0.03), ("stft_", 0.03))
 
 
 def default_tolerance(metric: str) -> float:

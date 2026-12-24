@@ -60,6 +60,73 @@ def transcription_scores(
     return out
 
 
+# 打の強さの正しさ（本当のパート別の録音がある標本で）
+LEVEL_MATCH_SEC = 0.030  # 強さを比べる打の対応の幅。採点の幅（50 ms）より狭くして、同じ打どうしを比べる
+LEVEL_LEAD_SEC = 0.003  # 本当の大きさを測る区間は、正解の時刻の、この分だけ手前から（立ち上がりを逃さない）
+LEVEL_MIN_HITS = 5  # 対応の付いた打が、これより少ない種類は、出さない（引く中央値が、決まらない）
+LEVEL_SILENT_DB = -80.0  # 本当のパートの録音に、音の無い正解の打（区間の最大値が、これより小さい）は、比べない
+LEVEL_OFF_DB = (3.0, 6.0)  # 「外れた打」「大きく外れた打」と数える誤差（dB）。強さ 1〜127 は、30 dB の幅なら、3 dB が 13 段
+
+
+def hit_level_errors(
+    reference: Iterable[Hit],
+    reference_parts: dict[str, np.ndarray],
+    estimated: Sequence[Hit],
+    estimated_levels_db: Sequence[float | None],
+    sr: int,
+    tolerance: float = LEVEL_MATCH_SEC,
+    min_hits: int = LEVEL_MIN_HITS,
+    max_len_sec: float | dict[str, float] | None = None,
+) -> dict[str, np.ndarray]:
+    """打の大きさの誤差（dB）を、種類ごとに返す: 推定の大きさ − 本当の大きさ（その種類の中央値を引いた値）。
+
+    プラグインは、打の大きさ（パート分けした音の、その打の区間の最大値）を、MIDI の強さにする。その大きさが、本当のパート別の録音
+    （StemGMD の単独録音など）での、同じ打の大きさと、どれだけ違うかを見る。MIDI だけで鳴らした音の距離では、強さの正しさは測れない
+    （`docs/phase0/結果/2026-12-25_打の強さの正しさ.md` の 8）。
+
+    - `reference`: 正解の打。`reference_parts`: 種類 → 本当のパートの録音（モノラル、`sr`。打点と同じ時間軸）。録音の無い種類は、出さない。
+    - `estimated`、`estimated_levels_db`: MIDI にする打と、その大きさ（dB。同じ順。None の打は、比べない）。
+    - 対応: 同じ種類（5 種類）で、`tolerance` 秒以内の打を、1 対 1 で。比べるのは、対応の付いた打だけ（余分な打、取りこぼした打は、入らない）。
+    - 本当の大きさ: 正解の打（`LEVEL_LEAD_SEC` 手前）から、次の同じ種類の正解の打までの、録音の最大値（種類ごとの区間の上限
+      ＝ `extract.max_len_for` まで）。録音に音の無い打（`LEVEL_SILENT_DB` より小さい）は、比べない。
+    - 誤差から、その種類の中央値を引く（パート分けした音の全体の音量や、キットの幅の違いは、強さに関係しない）。
+      対応の付いた打が `min_hits` に満たない種類は、返さない（中央値が決まらない）。
+    返す配列は、対応の付いた打の、正解の時刻の順。
+    """
+    import mir_eval
+
+    from .extract import max_len_for  # extract は metrics を読まない（循環しない）
+
+    reference = list(reference)
+    out: dict[str, np.ndarray] = {}
+    for c in COARSE_CLASSES:
+        part = reference_parts.get(c)
+        if part is None:
+            continue
+        ref_t = np.asarray(sorted(h.time for h in reference if to_coarse(h.cls) == c), dtype=float)
+        idx = sorted((i for i, h in enumerate(estimated) if to_coarse(h.cls) == c), key=lambda i: estimated[i].time)
+        if ref_t.size == 0 or not idx:
+            continue
+        est_t = np.asarray([estimated[i].time for i in idx], dtype=float)
+        limit = int(max_len_for(c, max_len_sec) * sr)
+        diffs: list[float] = []
+        for i, j in sorted(mir_eval.util.match_events(ref_t, est_t, tolerance)):
+            level = estimated_levels_db[idx[j]]
+            if level is None:
+                continue
+            a = max(0, int(round((ref_t[i] - LEVEL_LEAD_SEC) * sr)))
+            b = int(round((ref_t[i + 1] - LEVEL_LEAD_SEC) * sr)) if i + 1 < ref_t.size else part.size
+            seg = part[a: min(b, a + limit, part.size)]
+            true = 20.0 * np.log10(float(np.max(np.abs(seg))) + 1e-9) if seg.size else -np.inf
+            if true < LEVEL_SILENT_DB:
+                continue
+            diffs.append(float(level) - true)
+        if len(diffs) >= min_hits:
+            d = np.asarray(diffs, dtype=float)
+            out[c] = d - float(np.median(d))
+    return out
+
+
 def m0_transcription_score(
     reference: Iterable[Hit],
     estimated: Iterable[Hit],

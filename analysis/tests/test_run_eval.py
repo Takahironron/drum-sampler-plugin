@@ -165,3 +165,69 @@ def test_product_path_writes_midi_only_render_and_matching_midi(tmp_path):
     assert part_d["ki"][0] < part_d["ki"][1] + 0.1 and part_d["ki"][2] < 0.2, part_d
     assert "種類ごとの距離の平均（MIDI だけ／方式 C／自己再現）" in md
     assert reported < 0.7  # 合成音の v0 は、スネアの位置にハイハットを余分に出す（その分だけ遠い）
+
+
+def test_level_off_needs_truth_hits_and_true_part_recordings(tmp_path):
+    """強さの外れた打（打の大きさを、本当のパート別の録音での大きさと比べる）は、正解の打と、本当のパートの録音が、両方ある曲にだけ出る。
+    パート別ステムだけの曲（区分 A の形。分離の道具の出力で、本当の大きさではない）と、正解だけの曲には、出ない。"""
+    import json
+
+    import soundfile as sf
+
+    from drumeval import Hit
+    from drumeval.labels import to_coarse
+
+    sr, beat = 22050, 0.6
+    rng = np.random.default_rng(1)
+    truth = []
+    for bar in range(8):
+        t0 = 0.1 + bar * 4 * beat
+        truth += [Hit(t0, "kick", int(rng.integers(60, 128))), Hit(t0 + 2 * beat, "kick", int(rng.integers(60, 128)))]
+        truth += [Hit(t0 + beat, "snare", int(rng.integers(40, 128))), Hit(t0 + 3 * beat, "snare", int(rng.integers(40, 128)))]
+        truth += [Hit(t0 + (k + 0.5) * beat, "hihat_closed", int(rng.integers(30, 128))) for k in range(4)]  # 裏拍（ほかの打と重ならない）
+    truth.sort(key=lambda h: h.time)
+    dur = max(h.time for h in truth) + 1.0
+    n_truth = {c: sum(1 for h in truth if to_coarse(h.cls) == c) for c in ("kick", "snare", "hihat")}
+
+    def make(song_id: str, with_truth: bool, with_parts: bool) -> None:
+        song = tmp_path / "stems" / song_id
+        song.mkdir(parents=True)
+        mix = np.zeros(int(dur * sr))
+        for cls, name in (("kick", "キック"), ("snare", "スネア"), ("hihat", "ハイハット")):
+            part = render([h for h in truth if to_coarse(h.cls) == cls], sr=sr, duration=dur)
+            if with_parts:
+                sf.write(song / f"{name}.wav", (0.5 * part).astype(np.float32), sr)  # パートの録音の音量は、混ざった音と違っていてよい
+            mix += part
+        sf.write(song / "drums.wav", (mix + 1e-4 * rng.standard_normal(mix.size)).astype(np.float32), sr)
+        if with_truth:
+            save_hits_csv(truth, song / "hits.csv")
+
+    make("s01", True, True)
+    make("s02", True, False)
+    make("s03", False, True)
+    out, summary_path = tmp_path / "r.md", tmp_path / "r.json"
+    script = Path(__file__).resolve().parents[1] / "run_eval.py"
+    r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--parts", "nmfd-oracle", "--start", "0", "--out", str(out),
+                        "--json", str(summary_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lines = out.read_text(encoding="utf-8").splitlines()
+    heads = [h.strip() for h in lines[2].split("|")[1:-1]]
+    head = "強さの外れた打（3 dB 超／6 dB 超／比べた打。本当のパートの録音がある標本だけ）"
+    cells = {}
+    for ln in lines[4:7]:
+        row = dict(zip(heads, [v.strip() for v in ln.split("|")[1:-1]]))
+        cells[row["曲ID"]] = row[head]
+    assert cells["s02"] == "" and cells["s03"] == "", cells
+    got = {t[:2]: tuple(int(v) for v in t[2:].split("/")) for t in cells["s01"].split()}
+    assert set(got) == {"ki", "sn", "hi"}, cells
+    for short, cls in (("ki", "kick"), ("sn", "snare"), ("hi", "hihat")):
+        n3, n6, m = got[short]
+        assert m == n_truth[cls] and n6 <= n3 <= 0.2 * m, (cls, got)  # 正解の打から始めた、重なりの無い合成の音では、ほとんど外れない
+    line = next(ln for ln in lines if ln.startswith("- 強さの外れた打（全部の曲の合計。3 dB 超／6 dB 超／比べた打）: "))
+    assert f"kick {got['ki'][0]}／{got['ki'][1]}／{got['ki'][2]}（" in line and "hihat " in line and "tom" not in line
+    s = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert s["pooled_level_off"] == {cls: {"off3": got[short][0], "off6": got[short][1], "hits": got[short][2]}
+                                     for short, cls in (("ki", "kick"), ("sn", "snare"), ("hi", "hihat"))}
+    assert s["per_song"]["s01"]["level_off3_kick"] == got["ki"][0] / got["ki"][2] and s["counts"]["level_off3_kick"] == 1
+    assert s["per_song"]["s01"]["level_off6_hihat"] == got["hi"][1] / got["hi"][2]
+    assert not any(k.startswith("level_off") for sid in ("s02", "s03") for k in s["per_song"][sid])
