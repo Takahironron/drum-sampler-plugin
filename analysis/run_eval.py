@@ -38,7 +38,7 @@ from drumeval.extract import (  # noqa: E402
     head_embedding,
     hit_segments_from_parts,
     SAMPLE_LEAD_SEC, _onset_lag, level_for_velocity, level_range_for, refine_onsets, render_kit, render_midi, segment_features,
-    self_render_from_parts, silent_hits, velocity_for_level,
+    self_render_from_parts, short_ringing_hits, silent_hits, velocity_for_level,
 )
 from drumeval.labels import COARSE_CLASSES, M0_CLASSES, save_hits_midi as write_hits_midi, to_coarse  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
@@ -411,6 +411,10 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                              if lv is not None and to_coarse(h.cls) in kit_m.level_range else h.velocity) for h, lv in zip(ref_v, levels)]
             ym = _match_rms(render_midi(hits_midi, kit_m, duration=x.size / sr), x)
             row["stft_midi"] = multi_resolution_stft_distance(x, ym)["total"]
+            # 短く鳴る打: 余韻の途中で切れたキットの音が当たり、次の同じ種類の打までの間隔が、その音より長い打（正解が要らない数え方）
+            short = short_ringing_hits(hits_midi, kit_m, x.size / sr)
+            row["midi_short"] = " ".join(f"{c[:2]}{n}/{m}" for c, (n, m) in short.items())
+            row["midi_short_values"] = {c: [n, m] for c, (n, m) in short.items()}
             row["bands_midi_db"] = band_balance_db(x, ym, sr)
             row["bands_midi"] = _fmt_bands(row["bands_midi_db"])
             # MIDI だけの損失の内訳: その種類だけ自己再現に置き換えたときの距離の下がり幅（どの種類が MIDI だけだと遠いか）
@@ -588,7 +592,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
             "dropped", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
-            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "part_dist", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
+            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "part_dist", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
@@ -598,6 +602,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "STFT（上限: 全部を代表・自分以外）", "STFT（D: 埋め込みで選ぶ）", "STFT（D の上限）", "音の数（MIDI 用のキット）", "STFT（MIDI だけで鳴らす）", "STFT（MIDI だけ、代表 48 音）",
              "STFT（MIDI だけ、k-means のキット）",
              "MIDI だけの損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "位置が 5 ms 以上ずれる打の割合（MIDI だけ、種類別）",
+             "短く鳴る打／打（MIDI だけ、種類別）",
              "種類ごとの距離（その種類だけを鳴らした音 vs そのパートの音。MIDI だけ／方式 C／自己再現）",
              "C の損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "STFT（自己再現）", "パートの和 vs 元",
              "帯域の差 dB: パートの和 − 元（残差に落ちた分）", "帯域の差 dB: 自己再現 − 元（音量をそろえた後）", "帯域の差 dB: 方式 C − 元（音量をそろえた後）",
@@ -654,6 +659,16 @@ def to_markdown(rows: list[dict], title: str) -> str:
                          "MIDI には無い情報を使っている。DAW で実際に鳴るのはこちら。WAV は rerender_midi.wav、MIDI は hits_model.mid。"
                          "「位置が 5 ms 以上ずれる打の割合」は、MIDI の時刻に置いた代表音を、その打の元の音に相互相関で合わせ直したときに 5 ms より大きく動く打の割合"
                          "（目安。正解の時刻で確かめると、本当にずれた打の 4〜8 割を拾い、ずれていない打も数 % 数える）。")
+        shv = [r["midi_short_values"] for r in rows if r.get("midi_short_values")]
+        if shv:
+            txt = []
+            for c in ("kick", "snare", "hihat", "tom", "cymbal"):
+                n, m = sum(v[c][0] for v in shv if c in v), sum(v[c][1] for v in shv if c in v)
+                if m:
+                    txt.append(f"{c} {n}／{m}（{100.0 * n / m:.1f}%）")
+            lines.append("- MIDI だけで鳴らしたときの「短く鳴る打」（全部の曲の合計。短く鳴る打／打）: " + "、".join(txt) + "。余韻の途中で切れたキットの音"
+                         "（次の同じ種類の打が近かった音）が当たり、次の同じ種類の打までの間隔が、その音より 20 ms 以上長い打 ＝ 元では余韻が続く所で、"
+                         "音が先に終わる。キットと打点だけで数える（正解が要らない）。")
         pdv = [r["part_dist_values"] for r in rows if r.get("part_dist_values")]
         if pdv:
             txt = []
@@ -712,22 +727,30 @@ def summary(rows: list[dict]) -> dict:
     - `stft_*`、`m0_1`: 表と同じ値。
     - `part_dist_midi_<種類>`／`part_dist_c_<種類>`／`part_dist_self_<種類>`: 種類ごとの距離（MIDI だけ／方式 C／自己再現）。
     - `midi_offsets_<種類>`: 位置が 5 ms 以上ずれる打の割合。
+    - `midi_short_<種類>`: 短く鳴る打の割合（`extract.short_ringing_hits`）。曲をまたいで足した数は `pooled_short`（`short`・`hits`）。
     - `pooled_hits`: 採譜の打を、曲をまたいで足した数（種類ごとの、正解の打 `ref`・推定の打 `est`・対応の付いた打 `hit`）。
     平均は、その値のある曲だけで取る（`counts` に曲の数）。
     """
     per_song: dict[str, dict[str, float]] = {}
+    pooled_short: dict[str, list[int]] = {}
     for r in rows:
         v: dict[str, float] = {k: float(r[k]) for k in SUMMARY_KEYS if isinstance(r.get(k), (int, float))}
         for c, (d_midi, d_c, d_self) in (r.get("part_dist_values") or {}).items():
             v[f"part_dist_midi_{c}"], v[f"part_dist_c_{c}"], v[f"part_dist_self_{c}"] = float(d_midi), float(d_c), float(d_self)
         for c, frac in (r.get("midi_offsets_values") or {}).items():
             v[f"midi_offsets_{c}"] = float(frac)
+        for c, (n_short, n_hits) in (r.get("midi_short_values") or {}).items():
+            v[f"midi_short_{c}"] = n_short / n_hits
+            pooled_short.setdefault(c, [0, 0])
+            pooled_short[c][0] += n_short
+            pooled_short[c][1] += n_hits
         per_song[str(r["id"])] = v
     keys = sorted({k for v in per_song.values() for k in v})
     return {"n_songs": len(rows), "songs": [str(r["id"]) for r in rows],
             "means": {k: float(np.mean([v[k] for v in per_song.values() if k in v])) for k in keys},
             "counts": {k: sum(1 for v in per_song.values() if k in v) for k in keys},
             "pooled_hits": {c: {"ref": v[0], "est": v[1], "hit": v[2]} for c, v in pooled_counts(rows).items()},
+            "pooled_short": {c: {"short": v[0], "hits": v[1]} for c, v in pooled_short.items()},
             "per_song": per_song}
 
 

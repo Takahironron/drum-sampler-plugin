@@ -20,6 +20,9 @@ namespace drum::analysis
         constexpr double tailCutDb = -35.0; // 区間の終わりがピークからこれより大きければ、余韻の途中で切れている（`extract.TAIL_CUT_DB`）
         constexpr double kitTieTolerance = 1e-6; // 代表音を選ぶとき、中央からの距離の差がこの比より小さければ同じとみなす（`extract.KIT_TIE_TOLERANCE`）
 
+        // 同じ種類の次の打で、前の音を止める種類（`extract.CHOKE_CLASSES`。シンバルは重ねる。鳴らす側は `KitModel` の `choke`）
+        constexpr bool chokesAtNextHit (int cls) noexcept { return cls == kick || cls == snare || cls == hihat || cls == tom; }
+
         using Index = std::ptrdiff_t;
 
         /** Python の `round`／`numpy.round`（ちょうど半分は偶数へ）。 */
@@ -729,6 +732,14 @@ namespace drum::analysis
                     const auto first = order.begin() + static_cast<Index> (begin), last = first + static_cast<Index> (groupSize);
                     begin += groupSize;
                     const bool anyWhole = std::any_of (first, last, [&] (size_t i) { return whole[i] != 0; });
+                    // 切れた音しか無い区分では、最も長い音の中から選ぶ（切れた音の長さは、次の同じ種類の打までの間隔。短い音を選ぶと、
+                    // 間隔の長い打で、余韻が途中で消える）。次の打で止めない種類（シンバル）は、区分の全部から（長い音は、次の打の音と
+                    // 重なって、余韻が積み重なる）
+                    const bool onlyLongest = ! anyWhole && chokesAtNextHit (cls);
+                    size_t longest = 0;
+                    if (onlyLongest)
+                        for (auto it = first; it != last; ++it)
+                            longest = std::max (longest, segs[*it]->audio.size());
                     std::array<double, numTimbre> center {};
                     std::vector<double> values (groupSize);
                     for (int c = 0; c < numTimbre; ++c)
@@ -740,7 +751,7 @@ namespace drum::analysis
                     std::vector<double> distances;
                     for (auto it = first; it != last; ++it)
                     {
-                        if (anyWhole && ! whole[*it])
+                        if (anyWhole ? ! whole[*it] : (onlyLongest && segs[*it]->audio.size() != longest))
                             continue;
                         double d = 0.0;
                         for (int c = 0; c < numTimbre; ++c)

@@ -417,6 +417,91 @@ def test_level_kit_takes_one_ordinary_sample_per_level_band(tmp_path):
     assert load_kit(tmp_path / "kit").parts["snare"][0].source_times == kit2.parts["snare"][0].source_times
 
 
+def test_level_kit_takes_the_longest_sample_when_every_sample_of_a_level_band_is_cut():
+    """MIDI 用のキット: 切れた音しか無い区分では、最も長い音を選ぶ（同じ長さがいくつもあれば、その中の普通の音）。
+
+    切れた音の長さは、次の同じ種類の打までの間隔。短い音を選ぶと、間隔の長い打で、余韻が途中で消える。
+    次の打で止める種類だけ。シンバル（止めない）は、長さでは選ばない。"""
+    from drumeval.extract import TAIL_CUT_DB, Segment, build_kit_by_level, tail_level_db
+
+    sr = 22050
+    rng = np.random.default_rng(1)
+
+    def hit(level_db: float, seconds: float, bright: float = 0.0) -> np.ndarray:
+        n = int(seconds * sr)
+        t = np.arange(n) / sr
+        body = np.sin(2 * np.pi * 110 * t) * np.exp(-t / 0.4) + (0.05 + bright) * rng.standard_normal(n) * np.exp(-t / 0.1)
+        a = body / np.max(np.abs(body)) * 10 ** (level_db / 20)
+        a[-int(0.01 * sr):] *= np.linspace(1.0, 0.0, int(0.01 * sr))  # 切り出しと同じフェード
+        return a
+
+    # 4 区分 × 6 打。余韻の長い音（0.4 秒で 1/e）を、打の間隔で切った形
+    lengths = [
+        [0.10, 0.12, 0.30, 0.11, 0.13, 0.12],  # 1 つだけ長い → その音
+        [0.20, 0.20, 0.20, 0.20, 0.20, 0.20],  # 全部同じ長さ → 普通の音（明るい音は選ばない）
+        [0.10, 0.25, 0.10, 0.25, 0.10, 0.25],  # 長い音が 3 つ → その中の普通の音
+        [0.10, 0.12, 0.11, 3.00, 0.13, 0.12],  # 切れていない音がある → その音（今まで通り）
+    ]
+    segs = []
+    levels = np.linspace(-30.0, -3.0, 24)
+    for g, row in enumerate(lengths):
+        for j, seconds in enumerate(row):
+            i = 6 * g + j
+            bright = 0.6 if (g, j) in ((1, 2), (2, 3)) else 0.0  # 音色の外れた音
+            segs.append(Segment("kick", 1.0 * i, hit(float(levels[i]), seconds, bright), float(levels[i])))
+    cut = [tail_level_db(s.audio, sr) > TAIL_CUT_DB for s in segs]
+    assert cut == [True] * 21 + [False] + [True] * 2
+
+    layer = build_kit_by_level(segs, sr, n_per_class=4).parts["kick"][0]
+    chosen = [int(round(t)) for t in layer.source_times]
+    assert len(chosen) == 4
+    assert chosen[0] == 2 and chosen[3] == 21
+    assert 6 <= chosen[1] < 12 and chosen[1] != 8  # 同じ長さなら、普通の音
+    assert chosen[2] in (13, 17)  # 長い 3 つ（13、15、17）の中の、普通の音（15 は明るい）
+    for g, k in enumerate(chosen[:3]):
+        assert segs[k].audio.size == max(s.audio.size for s in segs[6 * g: 6 * g + 6])
+
+    # シンバル（次の打で止めない種類）は、今まで通り、区分の全部から普通の音を選ぶ（長い音は、次の打の音と重なって、余韻が積み重なる）
+    cymbals = [Segment("cymbal", s.time, s.audio, s.peak_db) for s in segs]
+    chosen_c = [int(round(t)) for t in build_kit_by_level(cymbals, sr, n_per_class=4).parts["cymbal"][0].source_times]
+    assert len(chosen_c) == 4 and chosen_c[0] != 2 and chosen_c[3] == 21
+    assert chosen_c[1] == chosen[1]  # 全部が同じ長さの区分は、どちらの決まりでも同じ音
+
+
+def test_short_ringing_hits_counts_hits_whose_cut_sample_ends_before_the_next_hit():
+    """「短く鳴る打」: 余韻の途中で切れた音が当たり、次の同じ種類の打までの間隔が、その音より長い打だけを数える。"""
+    from drumeval.extract import Kit, Layer, TAIL_CUT_DB, short_ringing_hits, tail_level_db
+
+    sr = 22050
+
+    def sample(seconds: float, level_db: float, ringing: bool) -> np.ndarray:
+        t = np.arange(int(seconds * sr)) / sr
+        a = np.sin(2 * np.pi * 110 * t) * np.exp(-t / (1.0 if ringing else 0.02)) * 10 ** (level_db / 20)
+        a[-int(0.01 * sr):] *= np.linspace(1.0, 0.0, int(0.01 * sr))
+        return a
+
+    # 小さい音は、0.2 秒で切れた音（まだ鳴っている）。大きい音は、0.4 秒の、切れていない音
+    quiet, loud = sample(0.2, -20.0, True), sample(0.4, -6.0, False)
+    assert tail_level_db(quiet, sr) > TAIL_CUT_DB > tail_level_db(loud, sr)
+    layer = Layer(1, 127)
+    for a, peak, t in ((quiet, -20.0, 1.0), (loud, -6.0, 2.0)):
+        layer.samples.append(a)
+        layer.peaks_db.append(peak)
+        layer.source_times.append(t)
+    kit = Kit(sr, {"kick": [layer]}, {})
+    kit.level_range["kick"] = (-20.0, -6.0)
+    hits = [
+        Hit(0.00, "kick", 1),    # 小さい音。次の打まで 0.15 秒 ＝ 音（0.2 秒）より短い → 数えない
+        Hit(0.15, "kick", 1),    # 小さい音。次の打まで 0.85 秒 → 短く鳴る
+        Hit(1.00, "kick", 127),  # 大きい音（切れていない）。間隔が長くても、数えない
+        Hit(3.00, "kick", 1),    # 小さい音。最後の打 ＝ 音の終わり（3.21 秒）まで 0.21 秒 ＝ 音より、20 ms も長くない → 数えない
+        Hit(0.50, "snare", 100),  # キットに無い種類は、出さない
+    ]
+    assert short_ringing_hits(hits, kit, 3.21) == {"kick": (1, 4)}
+    assert short_ringing_hits(hits, kit, 4.0) == {"kick": (2, 4)}  # 音の終わりまでが長ければ、最後の打も短く鳴る
+    assert short_ringing_hits([h for h in hits if h.cls == "snare"], kit, 4.0) == {}
+
+
 def test_onset_lag_margin_keeps_the_midi_position_unless_another_is_clearly_better():
     """位置のずれの診断: 少しだけ相関の高い別の位置（低い音の周期ぶん滑った位置など）には動かさない。本当にずれた音は動かす。"""
     from drumeval.extract import _onset_lag

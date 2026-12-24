@@ -661,6 +661,15 @@ def build_kit_by_level(segments: list[Segment], sr: int, n_per_class: int | dict
     - 区分は、音量の順に同じ数ずつ（打の多い音量帯に音を多く割く）。
     - 各区分で、音色（減衰・明るさ・帯域の配分）がその区分の中央に最も近い音を選ぶ（同じ距離なら、音量の小さい方。`KIT_TIE_TOLERANCE`）。
     - 余韻の途中で切れていない音（`tail_level_db` < `TAIL_CUT_DB`）が区分にあれば、その中から選ぶ。
+    - 切れた音しか無い区分では、最も長い音を選ぶ（同じ長さの音がいくつもあれば、その中の普通の音）。切れた音の長さは、その打の、
+      次の同じ種類の打までの間隔。短い音を選ぶと、同じ区分の、間隔の長い打で、余韻が途中で消える（「短く鳴る打」。`short_ringing_hits`
+      が数える）。最も長い音なら、その区分の候補の、どの打の間隔にも足りる（2026-12-24。それまでは、切れた音の中でも普通の音を
+      選んでいた。クラウドの標本の 26 曲で、短く鳴る打は 193 → 123。残るのは、候補に、もっと長い間隔の後の音が無い打）。
+      候補にならなかった打には、当てはまらない（選ばれる音が替わると、音量の近い打が、まとめてその音に移る。短く鳴る打が
+      増える曲もある）。
+      次の打で止める種類（`CHOKE_CLASSES`）だけ。シンバルは、今まで通り、区分の全部から普通の音を選ぶ（止めないので、長い音は、
+      次の打の音と重なる。ライドの刻みの曲で、種類ごとの距離が悪くなった）。
+      `docs/phase0/結果/2026-12-24_キットの音の選び方_短く鳴る打.md`。
     - 分離の確からしさの低い打は、先に候補から外す（`confident_segments`）。
 
     クラウドの標本での MIDI だけの距離（k-means の代表 → この選び方。正解の打点／取りこぼしあり）:
@@ -680,9 +689,15 @@ def build_kit_by_level(segments: list[Segment], sr: int, n_per_class: int | dict
             timbre = _timbre(feats)
             z = (timbre - np.median(timbre, axis=0)) / (timbre.std(axis=0) + 1e-3)
             whole = np.array([tail_level_db(s.audio, sr) < TAIL_CUT_DB for s in segs])
+            size = np.array([s.audio.size for s in segs])
             chosen = []
             for group in np.array_split(np.argsort(feats[:, 0], kind="stable"), n_cls):
-                cand = group[whole[group]] if np.any(whole[group]) else group
+                if np.any(whole[group]):  # 切れていない音があれば、その中から
+                    cand = group[whole[group]]
+                elif cls in CHOKE_CLASSES:  # 切れた音しか無ければ、最も長い音（サンプル数が同じものがあれば、その中から）
+                    cand = group[size[group] == size[group].max()]
+                else:  # 次の打で止めない種類（シンバル）は、区分の全部から
+                    cand = group
                 center = np.median(z[group], axis=0)
                 d = ((z[cand] - center) ** 2).sum(axis=1)
                 chosen.append(int(cand[int(np.flatnonzero(d <= d.min() * (1.0 + KIT_TIE_TOLERANCE) + 1e-12)[0])]))
@@ -954,6 +969,35 @@ def render_midi(hits: list[Hit], kit: Kit, duration: float | None = None, choke:
         length = min(seg.size - skip, n - start)
         if length > 0:
             out[start : start + length] += seg[skip : skip + length]
+    return out
+
+
+def short_ringing_hits(hits: list[Hit], kit: Kit, duration: float, margin_sec: float = 0.02) -> dict[str, tuple[int, int]]:
+    """「短く鳴る打」を数える。種類 → (短く鳴る打の数, その種類の打の数)。
+
+    `render_midi`（プラグインの鳴らし方）で、余韻の途中で切れたキットの音（`tail_level_db` >= `TAIL_CUT_DB`）が当たり、
+    その打が鳴っていられる長さ（次の同じ種類の打まで。最後の打は、音の終わりまで。どちらも、種類ごとの切り出しの上限
+    `MAX_LEN_SEC` まで）が、その音の長さより `margin_sec` 以上長い打。元の音では余韻が続く所で、キットの音が先に終わる。
+    キットと打点だけで数える（正解が要らない）ので、区分 A でも数えられる。音の選び方は `render_midi` と同じ（強さ → 目標の
+    ピーク → ピークの最も近い音）。シンバルは、次の打で止めない種類だが、同じ数え方をする。
+    """
+    sr = kit.sr
+    out: dict[str, tuple[int, int]] = {}
+    for cls in kit.parts:
+        pool = sorted(((smp, peak) for smp, peak, _ in kit.all_samples(cls)), key=lambda t: t[1])
+        own = sorted((h for h in hits if to_coarse(h.cls) == cls), key=lambda h: h.time)
+        if not pool or not own:
+            continue
+        peaks = np.array([p for _, p in pool])
+        rng_db = kit.level_range.get(cls) or level_range_for(peaks)
+        cut = [tail_level_db(smp, sr) >= TAIL_CUT_DB for smp, _ in pool]
+        length = [smp.size / sr - SAMPLE_LEAD_SEC for smp, _ in pool]
+        n_short = 0
+        for k, h in enumerate(own):
+            j = int(np.argsort(np.abs(peaks - level_for_velocity(h.velocity, rng_db)), kind="stable")[0])
+            room = min((own[k + 1].time if k + 1 < len(own) else duration) - h.time, max_len_for(cls))
+            n_short += bool(cut[j] and room > length[j] + margin_sec)
+        out[cls] = (n_short, len(own))
     return out
 
 
