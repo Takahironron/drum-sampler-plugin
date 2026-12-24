@@ -47,6 +47,7 @@ pip install -r analysis/requirements-ml.txt
 | `eval_egmd.py` | ONNX の採譜モデルを E-GMD の test 分割で測る（正解は MIDI）。`--split validation --write-thresholds` で、種類ごとに打をまとめた F が最も高いしきい値を選んで、モデルの `.json` に書く（学習が選んだ値は `thresholds_trained` に残る）。入力の音量は、モデルの `.json` の `input_level` に従う（しきい値も、その音量で選んで、選んだ条件を `thresholds_chosen_on` に書く）。`--input-level peak:-15`／`none` で、json と違う条件を試す（しきい値を書く回とは、一緒に使えない）。**`--sample-kit bluebird,brooklyn`**（2026-12-23）: E-GMD の音の代わりに、その演奏（MIDI）を、StemGMD の「1 打ずつの音」のキットで鳴らした音を採点する（生音のキットでの採譜。タムとシンバルの打が多いので、StemGMD の標本より、種類ごとの数字が読める。最大値は −1 dBFS にそろえる。同じ演奏は 1 回だけ数える。学習で外したキットを書けば、知らないキットでの数字）。`--squash` で、圧縮して最大値を 0 dBFS にした音（`sweep_transcription.py` の `squash:0` と同じ圧縮）を採点する | `python analysis/eval_egmd.py analysis/models/crnn_egmd_v1.onnx D:\data\e-gmd-v1.0.0` |
 | `sweep_transcription.py` | 標本のフォルダで、**採譜だけ**を、入力の音量としきい値を変えて測る（パート分けも音の書き出しもしないので、速い）。採譜モデルは音量をそろえずに対数メルを見るので、学習した音量（E-GMD: 最大値の中央が −15 dBFS）から外れると、答えが変わる。曲ごとの音量（最大値、p95）、入力の条件（そのまま、一律に下げる、最大値をそろえる、p95 をそろえる、**圧縮してから最大値をそろえる** ＝ `--conditions squash:0`。録ったままのドラムの標本を、曲から分けたステムの音に寄せて、正解つきで測る。2026-12-23）ごとの F、しきい値ごとの F を、表にする。正解（`hits.mid`）にも、疑似正解（`hits_pseudo.csv`）にも使える | `python analysis/sweep_transcription.py <モデル.onnx> data/stems --out data/results/sweep.md` |
 | `make_separated_stems.py` | 正解つきの標本（E-GMD、StemGMD）から、**曲から分けたステムに近い音**の評価用ステムを作る: ドラムに合成の伴奏（`drumeval/bleed.py`）を混ぜ（`--master` で、全体を圧縮して最大値を 0 dBFS に）、分離の道具（Demucs）でドラムを取り出し直して、標本と同じ形のフォルダ（`drums.wav`、元の正解の写し）にまとめる。区分 A には正解が無いので、分離の道具が残す音（伴奏の残り、削られた打）で採譜がどう変わるかを、正解つきで見るための道具。**Demucs の学習済みの重みは非商用 ＝ 評価にだけ使い、分けた音を学習データにしない**。Demucs は、プロジェクトの venv に入れない（別の場所に入れて `PYTHONPATH` で指す。無ければ、混ぜた音を書いた所で止まって、ほかの道具で分けた音を置く場所を言う）。伴奏は合成音なので、**数字の高さは、区分 A の目安にならない**（モデルどうしの比べに使う）。作った音はコミットしない | `python analysis/make_separated_stems.py data/stemgmd_stems data/sep/stemgmd_master --master` の後 `python analysis/sweep_transcription.py モデル.onnx data/sep/stemgmd_master` |
+| `listen_diff.py` | `run_eval.py --render` の 2 つの回（`--tag` 違い）の、**音の違う所だけ**を聞き比べる音を作る: 2 つの回の `rerender_midi_<タグ>.wav` を比べて、違いの大きい所を、大きい順に、1 か所ごとに「合図の音 → 元 → A → B」に並べた WAV を、曲ごとに書く（か所の一覧と答えの欄は `listen.md`、細かい数字は `listen.json`）。`--blind` で、A と B の順を、か所ごとに入れ替える。下の「2 つの回の、違う所だけを聞き比べる」 |
 | `put_model.py` | 学習した採譜モデル（`.onnx`・`.json`・`.best.pt`・`.log.txt`）を、モデルの置き場（非公開のリポジトリ `Takahironron/drum-sampler-models`）に写して、コミットして push する。学習した PC で走らせる。置き場のクローンが隣のフォルダに無ければ、最初にクローンする。評価用に限るモデル（v1〜v5、`crnn_ft_*`）は置かない。このリポジトリ（公開）には、学習したモデルをコミットしない | `python analysis/put_model.py crnn_egmd_v6` |
 | `transcribe_onnx.py` | ONNX の採譜モデルを ONNX Runtime で動かす | `python analysis/transcribe_onnx.py analysis/models/crnn_synth.onnx ステム.wav 推定.csv` |
 
@@ -176,6 +177,25 @@ python analysis/run_eval.py data/sep/stemgmd_master --model モデル.onnx --par
 - Demucs が入っていなければ、道具は、混ぜた音を書いた所で止まって（終了コード 2）、分けたステムを置く場所を言う。ほかの分離の道具で `_work/mix/` の音を分けて、ドラムのステムを、同じ名前で `_work/separated/` に置いてから、同じコマンドをもう一度打つ（`--no-separate` を付けると、Demucs が入っていても、呼ばない）。
 - **Demucs の学習済みの重みは、非商用**（`docs/phase0/ライセンス一覧.md` の 5b）。評価にだけ使う。**分けた音を、学習データにしない**。作った音は、コミットしない（`data/` の下に置く）。
 - **数字の高さは、区分 A の目安にならない**（伴奏は合成音で、分離の道具も 1 つ）。モデルどうしの比べに使う: 2026-12-24 の試しでは、分けると、v6 も v7 の試しのモデルも、打をまとめた M0-1 が 0.07〜0.15 下がり、試しのモデルは、ハイハットの余分が v6 の 1.3〜2.5 倍に増えた（`docs/phase0/結果/2026-12-23_採譜v7の準備_圧縮した音と対数メルの床と生音のキット.md` の 6.9）。
+
+## 2 つの回の、違う所だけを聞き比べる（`listen_diff.py`）
+
+60 秒の音を 3 本（元、A の回、B の回）通して聞いても、どこが違うのかは、なかなか分からない（区分 A の聞き比べで、「よく分からない」「曲ごとに違う」が続いた。2026-12-23）。この道具は、2 つの回の「MIDI だけで鳴らした音」（`rerender_midi_<タグ>.wav` ＝ プラグインで鳴る音）の、違いの大きい所だけを抜き出して、並べる（2026-12-25）。
+
+```
+python analysis/run_eval.py data/stems --model モデル.onnx --parts nmfd --render --tag v6k --out data/results/v6k.md
+python analysis/run_eval.py data/stems --model モデル.onnx --parts nmfd --render --tag v6s --second-pass hihat --out data/results/v6s.md
+python analysis/listen_diff.py data/stems --a v6k --b v6s --blind
+```
+
+- 入力は、`run_eval.py … --render --tag <タグ>` が曲のフォルダに書いたもの（`original_cut.wav`、`rerender_midi_<タグ>.wav`、あれば `hits_model_<タグ>.mid`）。タグの無い回は `-` と書く。`--name rerender_parts` で、ほかの音も比べられる。
+- 出力は、`<ステムのフォルダの隣>/results/listen_<A>_vs_<B>/`（`data/stems` なら `data/results/listen_v6k_vs_v6s/`。`--out-dir` で変えられる）に、曲ごとの `<曲ID>.wav`、`listen.md`（か所の一覧と、答えの欄）、`listen.json`（同じ中身と、細かい数字）。**元の音が入るので、`data/` の外に置かない・コミットしない。**
+- 曲ごとの WAV は、違いの大きい所を、大きい順に、最大 6 か所（`--spots`）。1 か所は、**合図の音 → 元 → A → B**（3 秒ずつ ＝ `--clip-sec`。1 か所で約 11 秒、1 曲で約 1 分）。音量は、評価の距離と同じ合わせ方（A と B の全体の RMS を、元に合わせる）で、3 つに同じ倍率を掛ける。
+- **違う所は、A と B の音だけで選ぶ**（元の音は使わない。どちらが元に近いかは、聞いて決める ＝ 距離だけで決めない）。A と B を、約 46 ms の窓の、帯域ごとの大きさ（30 帯域。パワーの 0.3 乗）にして、帯域ごとの差を足す。全体の音量の差（打の多い回は、RMS を合わせると、ほかの打が全部、少し小さくなる）は、先に取り除く。帯域の差が、大きい方の 1 割（パワーで約 1.4 dB）より小さい分も、数えない。その差を、1 か所の長さの、真ん中を重くした窓で均して、大きい所から、重ならないように取る。均した差が、元の平均の大きさの 1% より小さい所は、取らない（クラウドの標本で、閉じたハイハット 1 打が有るか無いかの違いは、1.5〜2.5%。開いたハイハットは 28%）。
+- 打が同じで、キットの音だけが違う 2 つの回（キットの選び方の直しの前後）にも使える。打点の MIDI が両方にあれば、1 か所ごとに、片方にしか無い打（同じ種類で 30 ms 以内の打を、同じ打とみなす）と、そのうち、ほかの種類の打と同時（30 ms 以内）のものの数も書く。
+- **`--blind`**: A と B の順を、か所ごとに入れ替える（「元 → 1 つ目 → 2 つ目」）。どちらが先かは `listen.json` の `order` にだけ書き、`listen.md` には、打の違いも書かない。順は、`--seed`（既定 0）と、曲 ID と、か所の番号だけで決まる（同じ材料なら、何度作っても同じ。`listen_diff.blind_order` で、後から出せる）。
+- 答えは、`listen.md` の終わりの欄に、1 か所ごとに書く（`A`／`B`（`--blind` では `1`／`2`）、`=` ＝ 同じに聞こえる、`?` ＝ 分からない）。`listen.json` には、か所ごとの「元との距離」（`dist_a`、`dist_b`）もある（聞いた答えと、距離の向きが合うかを、後で突き合わせる。聞く前には見ない）。
+- クラウドの標本（分け直したステムの 8 曲、2 段目なし／あり）では、8 曲で 42 か所（10 秒）。そのうち 40 か所に、打の違いが入っていた（2 段目で足した 227 打のうち、115 打が、か所の中）。
 
 ## テスト
 
