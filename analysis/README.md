@@ -46,6 +46,7 @@ pip install -r analysis/requirements-ml.txt
 | `train_transcriber.py` | 小さな CRNN を学習し ONNX に書き出す。合成データ（`--steps`）か E-GMD（`--egmd`）。`--finetune-stems` で実ステムの疑似ラベルに合わせる微調整（`--holdout all` で leave-one-out） | `python analysis/train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir data\stems --epochs 8 --out analysis/models/crnn_egmd_v1.onnx` |
 | `eval_egmd.py` | ONNX の採譜モデルを E-GMD の test 分割で測る（正解は MIDI）。`--split validation --write-thresholds` で、種類ごとに打をまとめた F が最も高いしきい値を選んで、モデルの `.json` に書く（学習が選んだ値は `thresholds_trained` に残る）。入力の音量は、モデルの `.json` の `input_level` に従う（しきい値も、その音量で選んで、選んだ条件を `thresholds_chosen_on` に書く）。`--input-level peak:-15`／`none` で、json と違う条件を試す（しきい値を書く回とは、一緒に使えない）。**`--sample-kit bluebird,brooklyn`**（2026-12-23）: E-GMD の音の代わりに、その演奏（MIDI）を、StemGMD の「1 打ずつの音」のキットで鳴らした音を採点する（生音のキットでの採譜。タムとシンバルの打が多いので、StemGMD の標本より、種類ごとの数字が読める。最大値は −1 dBFS にそろえる。同じ演奏は 1 回だけ数える。学習で外したキットを書けば、知らないキットでの数字）。`--squash` で、圧縮して最大値を 0 dBFS にした音（`sweep_transcription.py` の `squash:0` と同じ圧縮）を採点する | `python analysis/eval_egmd.py analysis/models/crnn_egmd_v1.onnx D:\data\e-gmd-v1.0.0` |
 | `sweep_transcription.py` | 標本のフォルダで、**採譜だけ**を、入力の音量としきい値を変えて測る（パート分けも音の書き出しもしないので、速い）。採譜モデルは音量をそろえずに対数メルを見るので、学習した音量（E-GMD: 最大値の中央が −15 dBFS）から外れると、答えが変わる。曲ごとの音量（最大値、p95）、入力の条件（そのまま、一律に下げる、最大値をそろえる、p95 をそろえる、**圧縮してから最大値をそろえる** ＝ `--conditions squash:0`。録ったままのドラムの標本を、曲から分けたステムの音に寄せて、正解つきで測る。2026-12-23）ごとの F、しきい値ごとの F を、表にする。正解（`hits.mid`）にも、疑似正解（`hits_pseudo.csv`）にも使える | `python analysis/sweep_transcription.py <モデル.onnx> data/stems --out data/results/sweep.md` |
+| `make_separated_stems.py` | 正解つきの標本（E-GMD、StemGMD）から、**曲から分けたステムに近い音**の評価用ステムを作る: ドラムに合成の伴奏（`drumeval/bleed.py`）を混ぜ（`--master` で、全体を圧縮して最大値を 0 dBFS に）、分離の道具（Demucs）でドラムを取り出し直して、標本と同じ形のフォルダ（`drums.wav`、元の正解の写し）にまとめる。区分 A には正解が無いので、分離の道具が残す音（伴奏の残り、削られた打）で採譜がどう変わるかを、正解つきで見るための道具。**Demucs の学習済みの重みは非商用 ＝ 評価にだけ使い、分けた音を学習データにしない**。Demucs は、プロジェクトの venv に入れない（別の場所に入れて `PYTHONPATH` で指す。無ければ、混ぜた音を書いた所で止まって、ほかの道具で分けた音を置く場所を言う）。伴奏は合成音なので、**数字の高さは、区分 A の目安にならない**（モデルどうしの比べに使う）。作った音はコミットしない | `python analysis/make_separated_stems.py data/stemgmd_stems data/sep/stemgmd_master --master` の後 `python analysis/sweep_transcription.py モデル.onnx data/sep/stemgmd_master` |
 | `put_model.py` | 学習した採譜モデル（`.onnx`・`.json`・`.best.pt`・`.log.txt`）を、モデルの置き場（非公開のリポジトリ `Takahironron/drum-sampler-models`）に写して、コミットして push する。学習した PC で走らせる。置き場のクローンが隣のフォルダに無ければ、最初にクローンする。評価用に限るモデル（v1〜v5、`crnn_ft_*`）は置かない。このリポジトリ（公開）には、学習したモデルをコミットしない | `python analysis/put_model.py crnn_egmd_v6` |
 | `transcribe_onnx.py` | ONNX の採譜モデルを ONNX Runtime で動かす | `python analysis/transcribe_onnx.py analysis/models/crnn_synth.onnx ステム.wav 推定.csv` |
 
@@ -138,6 +139,32 @@ pip install -r analysis/requirements-ml.txt
 - **にじみ**（`drumeval/bleed.py`、`make_bleed_set.py`）: 学習の増強でドラムの音に小さく混ぜる、ドラム以外の楽器の音。v6 からは自作の合成音だけを使う（v5 は区分 A の CD 曲のステムを使ったので評価用）。
 - 学習したモデル（`models/*.onnx`）は原則コミットしない。例外として、合成データで学習した小さな `crnn_synth_v0.onnx`（657 KB）は手元での比較用にコミットしてある。
 
+## 曲から分けたステムに近い音の評価用ステム（`make_separated_stems.py`）
+
+区分 A（曲から分けたステム）には、分離の道具が残した音（伴奏の残り、削られた打）があり、正解が無い。正解つきの標本（E-GMD、StemGMD）は、ドラムだけを録った音なので、それが無い。`make_separated_stems.py` は、標本のドラムに合成の伴奏を混ぜて、分離の道具（Demucs）でドラムを取り出し直した音を、標本と同じ形のフォルダにまとめる。正解は、元の標本のものを、そのまま使う（時刻は動かない）。
+
+```
+python analysis/make_separated_stems.py data/stemgmd_stems data/sep/stemgmd_master --master   # 混ぜた音の全体を圧縮して、最大値を 0 dBFS に（マスタリングした曲のつもり）
+python analysis/make_separated_stems.py data/stemgmd_stems data/sep/stemgmd_mix               # 圧縮しない（最大値を −1 dBFS にするだけ）
+python analysis/sweep_transcription.py モデル.onnx data/sep/stemgmd_master --conditions gain:0 --sweep-at gain:0
+python analysis/run_eval.py data/sep/stemgmd_master --model モデル.onnx --parts nmfd
+```
+
+- 3 段（混ぜる → 分ける → まとめる）。途中のファイルは `<出力>/_work/` に置く（`mix/<曲>.wav` ＝ 混ぜた音、`separated/<曲>.wav` ＝ 分けたドラムのステム、`settings.json` ＝ 作ったときの設定）。済んだ段は飛ばすので、同じコマンドをもう一度打てば、続きから進む。同じフォルダに、別の設定で作ろうとすると、止まる。
+- 伴奏は `drumeval/bleed.py` の合成音（ベース、撥弦、鍵盤、パッド、リード、声）を 2 本重ねたもの。大きさは、評価の区間のドラムの RMS より 3 dB 上（`--accomp-db`）。伴奏は、曲の名前と `--seed`（既定 7。学習のにじみの音は 0 で作るので、それと違う値）で決まる。分ける段の乱数（Demucs が、時刻をずらす量）は、曲の名前で決まる。同じ計算機で、`--threads` も同じなら、作り直しても、全サンプルが同じ値になる（`--threads` を変えると、最後の桁が変わる: 差の最大 7e-7）。
+- 使う区間は、標本の `start.txt` の位置から `--seconds`（既定 60 秒）。できたフォルダにも `start.txt` を書く（元に無ければ 0）ので、採点の道具は、混ぜた区間をそのまま採点する。
+- **Demucs の入れ方**: プロジェクトの venv に入れない（`pip install demucs` は torchaudio を連れてきて、torch の版を動かしうる。クラウドの torch 2.15 には、合う torchaudio の配布物が無い）。別の場所に、依存を引かずに入れて、`PYTHONPATH` で指す:
+
+  ```
+  pip install --target <別の場所> --no-deps demucs==4.0.1 einops julius openunmix omegaconf antlr4-python3-runtime pyyaml tqdm
+  PYTHONPATH=<別の場所> python analysis/make_separated_stems.py …        # PowerShell は、先に  $env:PYTHONPATH = "<別の場所>"
+  ```
+
+  この入れ方では、Demucs が import の時に名前だけ要る 2 つ（torchaudio と dora-search）が無い。道具が、空の代わりを置く（Demucs の音声の読み書きと、学習の道具は、使わない。音は soundfile で読み書きする）。重み（htdemucs、84 MB）は、最初の回に、Demucs が `dl.fbaipublicfiles.com` から取ってくる（`~/.cache/torch/hub/checkpoints/`）。CPU で、音の長さの 6 割ほどの時間がかかる（クラウドの 4 コアで、`--threads 3` のとき、標本の 34 曲 ＝ 22 分ぶんが 13 分）。
+- Demucs が入っていなければ、道具は、混ぜた音を書いた所で止まって（終了コード 2）、分けたステムを置く場所を言う。ほかの分離の道具で `_work/mix/` の音を分けて、ドラムのステムを、同じ名前で `_work/separated/` に置いてから、同じコマンドをもう一度打つ（`--no-separate` を付けると、Demucs が入っていても、呼ばない）。
+- **Demucs の学習済みの重みは、非商用**（`docs/phase0/ライセンス一覧.md` の 5b）。評価にだけ使う。**分けた音を、学習データにしない**。作った音は、コミットしない（`data/` の下に置く）。
+- **数字の高さは、区分 A の目安にならない**（伴奏は合成音で、分離の道具も 1 つ）。モデルどうしの比べに使う: 2026-12-24 の試しでは、分けると、v6 も v7 の試しのモデルも、打をまとめた M0-1 が 0.07〜0.15 下がり、試しのモデルは、ハイハットの余分が v6 の 1.3〜2.5 倍に増えた（`docs/phase0/結果/2026-12-23_採譜v7の準備_圧縮した音と対数メルの床と生音のキット.md` の 6.9）。
+
 ## テスト
 
 ```
@@ -157,6 +184,7 @@ data/
   stems/<曲ID>/drums.wav | .flac  分離済みのドラムのステム
   stems/<曲ID>/hits.csv | .mid    打点の正解（あれば）
   stems/<曲ID>/sections.csv       区間のラベル（start_sec,end_sec,label）
+  sep/<名前>/<曲ID>/drums.wav      make_separated_stems.py が作る評価用ステム（伴奏を混ぜて、分け直した音。評価にだけ使う）
 ```
 
 曲ID と出どころは `docs/phase0/評価用ステム一覧.md` に書く。
