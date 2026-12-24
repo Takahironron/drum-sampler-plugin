@@ -128,9 +128,9 @@ pip install -r analysis/requirements-ml.txt
 
 - 特徴量は対数メル（22.05 kHz、窓 1024、ホップ 220 ≒ 10 ms、64 バンド）。numpy だけで書き、C++ に同じ計算を移せるようにしている。
   式は `log(1 + log_scale × メルのパワー)`。`log_scale` は、モデルの json の `features.log_scale`（無ければ 1000 ＝ v6 までのモデル）。
-  1000 だと、E-GMD の音（小さい）では、打の 7〜9 割が「ほぼパワーに比例する」区間に入り、音量で入力の桁が変わる。v7 からは 1e8（床を 50 dB 下げる。
-  `train_transcriber.py --log-scale 1e8`。クラウドの試しの学習で、1000・1e6・1e8 を比べて決めた: 1e6 でも、最大値が −18 dBFS より小さい音で
-  ハイハットを落とす）。C++（`plugin/Source/Analysis/Features.*`、json を読む `readModelInfo`）も同じ項目を読む（CI の transcribe-parity）。
+  1000 だと、E-GMD の音（小さい）では、打の 7〜9 割が「ほぼパワーに比例する」区間に入り、音量で入力の桁が変わる。v7 からは 1e10（床を 70 dB 下げる。
+  `train_transcriber.py --log-scale 1e10`。クラウドの試しの学習で、1000・1e6・1e8・1e10 を比べて決めた: 1e6 では、最大値が −18 dBFS より小さい音で
+  ハイハットを落とす。1e10 なら、−30 dBFS まで平ら。16 bit の丸めの誤差が入力に出始めるので、これより下げない）。C++（`plugin/Source/Analysis/Features.*`、json を読む `readModelInfo`）も同じ項目を読む（CI の transcribe-parity）。
   `docs/phase0/結果/2026-12-23_採譜v7の準備_圧縮した音と対数メルの床と生音のキット.md` の 2 と 6。
 - モデルは小さな CRNN（畳み込み2段 → 双方向 GRU → 各フレーム・各種類の確率）。打点はしきい値と局所最大で拾う。
 - `train_transcriber.py` は、合成データ（`synth.py` の乱数パターン。道具立ての確認用）か E-GMD（`drumeval/egmd.py`。実データ、CC BY 4.0、5 種: kick/snare/hihat/tom/cymbal）で学習し、ONNX に書き出して ONNX Runtime と PyTorch の出力が一致することを確かめる。E-GMD の増強は、v6 まで（`--augment v6`、`drumeval.egmd.augment`）が、音量（−12〜+6 dB）・EQ・にじみ（ドラム以外のステムを混ぜる）・雑音・飽和・残響。v7 から（`--augment v7`、`drumeval/augment.py` の `augment_v7`）は、それに、コンプとリミッター（曲から分けたステムの音に寄せる）と、長い残響を足して、最後に最大値を −30〜+6 dBFS の中の値にそろえる。`--sample-kits data/stemgmd_single_hits` で、区間の一部を、E-GMD の演奏を生音のキットの 1 打ずつの音で鳴らした音にする（`drumeval/samplekit.py`。`--sample-kit-holdout` のキットは使わない ＝ そのキットの曲で、見ていないキットでの精度を測る）。**区間の位置と増強は、エポックごとに引き直す**（`EGMDChunks.set_epoch`。DataLoader は `chunk_loader` で作る ＝ ワーカーを、エポックごとに作り直す。2026-12-23 まで、ワーカーを使い回していて、エポックの番号がワーカーに届かず、どのエポックも同じ区間・同じ増強だった ＝ v6 までの学習。直した後のモデルの json には `new_chunks_each_epoch` が残る）。手順は `docs/phase0/E-GMD学習の手順.md`。`--finetune-stems data/stems --init-from <.pt> --holdout all` で、`run_eval.py` が書いた疑似正解（`hits_pseudo.csv`）で E-GMD のモデルを短く学習し直す（`drumeval/stems.py`。パートの無い種類は損失から外す。曲ごとの leave-one-out で前後の F を表にする）。CD 曲のステムで学習したモデルは評価用に限る（R3）。疑似正解は 2026-11-15 に作り直したので、それより前の `hits_pseudo.csv` で微調整したモデル（`crnn_ft_v5_*`、`crnn_ft_v5m_*`）はキックを数え過ぎる。微調整をやり直すときは、先に `run_eval.py` を 1 回走らせて疑似正解を書き直す。`--mix-init`（初期値との混合）は試した結果、採らない。
