@@ -231,3 +231,80 @@ def test_level_off_needs_truth_hits_and_true_part_recordings(tmp_path):
     assert s["per_song"]["s01"]["level_off3_kick"] == got["ki"][0] / got["ki"][2] and s["counts"]["level_off3_kick"] == 1
     assert s["per_song"]["s01"]["level_off6_hihat"] == got["hi"][1] / got["hi"][2]
     assert not any(k.startswith("level_off") for sid in ("s02", "s03") for k in s["per_song"][sid])
+
+
+def test_tom_at_kick_is_counted_from_the_hits_alone(tmp_path):
+    """キックと同じ位置のタム（正解の要らない数）: タムの打のある曲にだけ出る。まとめの行は、全部の曲の合計と、割合の高い曲の名前。"""
+    import json
+
+    import soundfile as sf
+
+    from drumeval import Hit
+
+    sr, beat = 22050, 0.6
+    rng = np.random.default_rng(2)
+
+    def groove(bars: int) -> list[Hit]:
+        hits = []
+        for bar in range(bars):
+            t0 = 0.1 + bar * 4 * beat
+            hits += [Hit(t0, "kick", 110), Hit(t0 + 2 * beat, "kick", 100), Hit(t0 + beat, "snare", 105), Hit(t0 + 3 * beat, "snare", 95)]
+            hits += [Hit(t0 + (k + 0.5) * beat, "hihat_closed", 80) for k in range(4)]
+        return hits
+
+    def make(song_id: str, toms: list[Hit]) -> None:
+        song = tmp_path / "stems" / song_id
+        song.mkdir(parents=True)
+        hits = sorted(groove(8) + toms, key=lambda h: h.time)
+        dur = max(h.time for h in hits) + 1.0
+        x = render(hits, sr=sr, duration=dur)
+        sf.write(song / "drums.wav", (x + 1e-4 * rng.standard_normal(x.size)).astype(np.float32), sr)
+        save_hits_csv(hits, song / "hits.csv")
+
+    def at(bar: int, beats: float) -> float:
+        return 0.1 + (bar * 4 + beats) * beat
+
+    # t01: ひとりのタム 6 打（16 分の裏。ほかの打と重ならない）と、キックと同時のタム 2 打
+    make("t01", [Hit(at(b, 1.25), "tom_low", 100) for b in range(6)] + [Hit(at(6, 0.0), "tom_low", 100), Hit(at(7, 2.0), "tom_low", 100)])
+    make("t02", [])  # タムが無い
+    make("t03", [Hit(at(b, 0.0), "tom_low", 100) for b in range(5)])  # タムの全部が、キックと同時
+    out, summary_path = tmp_path / "r.md", tmp_path / "r.json"
+    script = Path(__file__).resolve().parents[1] / "run_eval.py"
+    r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--parts", "nmfd-oracle", "--start", "0", "--out", str(out),
+                        "--json", str(summary_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lines = out.read_text(encoding="utf-8").splitlines()
+    heads = [h.strip() for h in lines[2].split("|")[1:-1]]
+    cells = {}
+    for ln in lines[4:7]:
+        row = dict(zip(heads, [v.strip() for v in ln.split("|")[1:-1]]))
+        cells[row["曲ID"]] = row["キックと同じ位置のタム／タムの打（MIDI にする打）"]
+    assert cells == {"t01": "2/8", "t02": "", "t03": "5/5"}
+    line = next(ln for ln in lines if ln.startswith("- キックと同じ位置のタム（MIDI にする打。"))
+    assert ": 7／13（53.8%）。" in line
+    assert "その 80% 以上が、キックと同じ位置の曲: t03（5／5）。" in line  # t01（2／8）は、入らない
+    s = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert s["pooled_tom_at_kick"] == {"at_kick": 7, "hits": 13}
+    assert s["per_song"]["t01"]["midi_tom_at_kick"] == 0.25 and s["per_song"]["t03"]["midi_tom_at_kick"] == 1.0
+    assert "midi_tom_at_kick" not in s["per_song"]["t02"] and s["counts"]["midi_tom_at_kick"] == 2
+
+
+def test_tom_at_kick_line_names_songs_with_a_high_share():
+    """まとめの行: 合計と、タムが 5 打以上で、その 8 割以上がキックと同じ位置の曲。タムの打のある曲が無ければ、行を出さない。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import run_eval
+
+    def row(song_id: str, n_at: int, n_tom: int) -> dict:
+        return {"id": song_id, "midi_tom_at_kick": f"{n_at}/{n_tom}", "midi_tom_at_kick_values": [n_at, n_tom]}
+
+    assert run_eval.tom_at_kick_line([]) is None
+    assert run_eval.tom_at_kick_line([{"id": "a00"}]) is None
+    line = run_eval.tom_at_kick_line([row("a01", 1, 8), row("a02", 4, 4), row("a03", 5, 5), row("a04", 4, 5), row("a05", 3, 5), {"id": "a06"}])
+    assert "30 ms 以内" in line and ": 17／27（63.0%）。" in line
+    # a02 は、タムが 4 打（5 打に満たない）、a05 は 6 割 → 入らない。a04 は、ちょうど 8 割 → 入る
+    assert "タムが 5 打以上で、その 80% 以上が、キックと同じ位置の曲: a03（5／5）、a04（4／5）。打点だけで数える" in line
+    assert "キックと同じ位置の曲: 無い。" in run_eval.tom_at_kick_line([row("a01", 1, 8), row("a02", 4, 4)])
+    s = run_eval.summary([row("a01", 1, 8), row("a03", 5, 5), {"id": "a06"}])
+    assert s["pooled_tom_at_kick"] == {"at_kick": 6, "hits": 13}
+    assert s["per_song"]["a01"]["midi_tom_at_kick"] == 0.125 and "midi_tom_at_kick" not in s["per_song"]["a06"]
+    assert s["means"]["midi_tom_at_kick"] == 0.5625 and s["counts"]["midi_tom_at_kick"] == 2

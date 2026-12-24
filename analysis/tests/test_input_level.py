@@ -181,6 +181,32 @@ def test_sweep_tool_writes_tables(tmp_path):
     levelled = heads.index("M0-1（peak:-15）")
     assert rows["s01"][levelled] == rows["s02"][levelled]
     assert "| そのまま |" in md and "| -6 dB |" in md and "| peak:-15 |" in md and "| モデルの値 |" in md
+    # 表 2 の最後の列（キックと同じ位置のタム）。このモデルは、タムを出さないので、数は無い
+    table = md.splitlines()
+    head = table.index("| 入力 | kick | snare | hihat | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 |")
+    assert table[head + 1].count("|") == table[head].count("|") == table[head + 2].count("|")  # 区切りの行と、中身の行の、列の数が合う
+    assert all(line.endswith("| — |") for line in md.splitlines() if line.startswith(("| そのまま |", "| -6 dB |", "| peak:-15 |")))
+    assert "- 「キックと同じ位置のタム」は、採譜の打のうち、キックの打と同じ位置（30 ms 以内）にあるタムの数" in md
+
+
+def test_sweep_tally_counts_toms_at_kick_positions():
+    """表 2 の最後の列: 採譜の打のうち、キックと同じ位置のタム。推定の打だけで数える（正解にもラベルにも、よらない）。"""
+    import sweep_transcription
+    from drumeval import Hit
+
+    classes = ("kick", "snare", "hihat", "tom", "cymbal")
+    t = sweep_transcription.Tally(classes)
+    assert t.tom_at_kick_cell() == "—"  # タムの打が無い
+    est = [Hit(0.5, "kick"), Hit(0.52, "tom"), Hit(1.0, "kick"), Hit(1.2, "tom"), Hit(2.0, "tom"), Hit(2.01, "kick")]
+    # 疑似正解の曲（ラベルは、キックだけ）: タムは、F には入らないが、この列には入る。1 回しか読めない入力でも、同じ
+    t.add([Hit(0.5, "kick")], iter(est), ("kick",))
+    assert t.tom_at_kick == [2, 3] and t.tom_at_kick_cell() == "2／3"
+    assert t.pooled["kick"] == [1, 3, 1] and t.pooled["tom"] == [0, 0, 0]  # F の数え方は、変わらない
+    t.add([], [Hit(0.3, "tom")], classes)  # キックの無い曲のタム: 同じ位置には数えない。曲をまたいで足す
+    assert t.tom_at_kick == [2, 4] and t.tom_at_kick_cell() == "2／4"
+    alone = sweep_transcription.Tally(classes)
+    alone.add([], [Hit(0.3, "tom")], classes)
+    assert alone.tom_at_kick_cell() == "0／1"  # タムはあるが、同じ位置のものは無い: 「—」ではなく、0 と書く
 
 
 def test_sweep_tool_can_squash_the_input(tmp_path):

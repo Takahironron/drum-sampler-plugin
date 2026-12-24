@@ -42,7 +42,7 @@ from drumeval.extract import (  # noqa: E402
     self_render_from_parts, short_ringing_hits, silent_hits, velocity_for_level,
 )
 from drumeval.labels import COARSE_CLASSES, M0_CLASSES, save_hits_midi as write_hits_midi, to_coarse  # noqa: E402
-from drumeval.metrics import LEVEL_OFF_DB, hit_level_errors  # noqa: E402
+from drumeval.metrics import LEVEL_OFF_DB, SAME_POSITION_MIN_HITS, SAME_POSITION_SEC, SAME_POSITION_SHARE, hit_level_errors, hits_at_same_position  # noqa: E402
 from drumeval.second_pass import SECOND_PASS_THRESHOLD, added_with_other_class, second_pass_hits  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -448,6 +448,11 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
             double = double_sounding_hits(hits_midi, kit_m, x.size / sr)
             row["midi_double"] = " ".join(f"{c[:2]}{n}/{m}" for c, (n, m) in double.items())
             row["midi_double_values"] = {c: [n, m] for c, (n, m) in double.items()}
+            # キックと同じ位置のタム: 本物の演奏では、少ない。多い曲は、採譜が、1 つの音を、キックとタムの両方として出している疑い（打点だけで数える）
+            n_at_kick, n_tom = hits_at_same_position(hits_midi, "tom", "kick")
+            if n_tom:
+                row["midi_tom_at_kick"] = f"{n_at_kick}/{n_tom}"
+                row["midi_tom_at_kick_values"] = [n_at_kick, n_tom]
             row["bands_midi_db"] = band_balance_db(x, ym, sr)
             row["bands_midi"] = _fmt_bands(row["bands_midi_db"])
             # MIDI だけの損失の内訳: その種類だけ自己再現に置き換えたときの距離の下がり幅（どの種類が MIDI だけだと遠いか）
@@ -633,12 +638,27 @@ def parse_thresholds(spec: str) -> dict[str, float]:
     return out
 
 
+def tom_at_kick_line(rows: list[dict]) -> str | None:
+    """まとめの行「キックと同じ位置のタム」（`metrics.hits_at_same_position`。打点だけで数える）。タムの打のある曲が無ければ None。"""
+    tkv = [(str(r["id"]), *r["midi_tom_at_kick_values"]) for r in rows if r.get("midi_tom_at_kick_values")]
+    if not tkv:
+        return None
+    n, m = sum(v[1] for v in tkv), sum(v[2] for v in tkv)
+    many = [f"{i}（{a}／{b}）" for i, a, b in tkv if b >= SAME_POSITION_MIN_HITS and a >= SAME_POSITION_SHARE * b]
+    return (f"- キックと同じ位置のタム（MIDI にする打。全部の曲の合計。キックと同じ位置（{1000 * SAME_POSITION_SEC:g} ms 以内）のタム／タムの打）: "
+            f"{n}／{m}（{100.0 * n / m:.1f}%）。タムが {SAME_POSITION_MIN_HITS} 打以上で、その {100 * SAME_POSITION_SHARE:g}% 以上が、キックと同じ位置の曲: "
+            + ("、".join(many) if many else "無い") + "。打点だけで数える（正解が要らない）。本物の演奏（E-GMD の正解。タムが 5 打以上の 582 の演奏）では、"
+            "この割合は、中央が 0、9 割の演奏で 0.36 以下で、0.8 以上は 0.7%。割合の高い曲は、採譜が、1 つの音を、キックとタムの両方として出している疑いがある"
+            "（キックの位置にタムを出す、か、タムの位置にキックを出す）: パート分けは、その音を、キックとタムに分けるので、書き出した MIDI では、"
+            "キックの位置にタムのノートがあり、どちらの強さも、小さく出る。本当に、タムとキックを一緒に叩く曲もあるので、数だけでは、決まらない。")
+
+
 def to_markdown(rows: list[dict], title: str) -> str:
     cols = ("id", "start", "seconds", "est_source", "truth", "parts_mode", "f_kick", "f_snare", "f_hihat", "m0_1", "est_counts", "ref_counts", "pseudo_levels",
             "dropped", "second_pass", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
-            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "level_off", "part_dist", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
+            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "midi_tom_at_kick", "level_off", "part_dist", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
@@ -650,6 +670,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "STFT（MIDI だけ、k-means のキット）",
              "MIDI だけの損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "位置が 5 ms 以上ずれる打の割合（MIDI だけ、種類別）",
              "短く鳴る打／打（MIDI だけ、種類別）", "2 つ鳴る打／打（MIDI だけ。スネアとハイハット）",
+             "キックと同じ位置のタム／タムの打（MIDI にする打）",
              "強さの外れた打（3 dB 超／6 dB 超／比べた打。本当のパートの録音がある標本だけ）",
              "種類ごとの距離（その種類だけを鳴らした音 vs そのパートの音。MIDI だけ／方式 C／自己再現）",
              "C の損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "STFT（自己再現）", "パートの和 vs 元",
@@ -744,6 +765,9 @@ def to_markdown(rows: list[dict], title: str) -> str:
                              "それが鳴る打 ＝ 1 回叩いた所で、2 つ鳴る。キットの音と打点だけで数える（正解が要らない）。2 つ目の音は、採譜が取りこぼした"
                              "同じ種類の打のほか、ほかの種類の打の漏れのこともある。採譜の 2 段目（`--second-pass`）は、同じ立ち上がりの見つけ方で打を足すので、"
                              "この数は、作りの上で減る（2 段目が良いことの証拠には、ならない）。")
+        line = tom_at_kick_line(rows)
+        if line:
+            lines.append(line)
         lov = [r["level_off_values"] for r in rows if r.get("level_off_values")]
         if lov:
             txt = []
@@ -819,6 +843,8 @@ def summary(rows: list[dict]) -> dict:
     - `midi_double_<種類>`: 2 つ鳴る打の割合（`extract.double_sounding_hits`。スネアとハイハット）。足した数は `pooled_double`（`double`・`hits`）。
     - `level_off3_<種類>`／`level_off6_<種類>`: 強さの外れた打（本当のパートの録音での大きさから、3 dB／6 dB を超えて外れる打）の割合
       （`metrics.hit_level_errors`。正解の打と、本当のパートの録音がある標本だけ）。足した数は `pooled_level_off`（`off3`・`off6`・`hits`）。
+    - `midi_tom_at_kick`: タムの打のうち、キックと同じ位置の打の割合（`metrics.hits_at_same_position`。タムの打のある曲だけ）。足した数は
+      `pooled_tom_at_kick`（`at_kick`・`hits`）。
     - `pooled_hits`: 採譜の打を、曲をまたいで足した数（種類ごとの、正解の打 `ref`・推定の打 `est`・対応の付いた打 `hit`）。
     - `pooled_midi_hits`: 同じ数を、MIDI にする打（合わせ直し、音の無い打の除外、採譜の 2 段目の後）で。`--parts nmfd` のときだけ。
     平均は、その値のある曲だけで取る（`counts` に曲の数）。
@@ -827,6 +853,7 @@ def summary(rows: list[dict]) -> dict:
     pooled_short: dict[str, list[int]] = {}
     pooled_double: dict[str, list[int]] = {}
     pooled_level: dict[str, list[int]] = {}
+    pooled_tom_at_kick = [0, 0]
     for r in rows:
         v: dict[str, float] = {k: float(r[k]) for k in SUMMARY_KEYS if isinstance(r.get(k), (int, float))}
         for c, (d_midi, d_c, d_self) in (r.get("part_dist_values") or {}).items():
@@ -848,6 +875,11 @@ def summary(rows: list[dict]) -> dict:
             pooled_level.setdefault(c, [0, 0, 0])
             for k, n in enumerate((n_off3, n_off6, n_hits)):
                 pooled_level[c][k] += n
+        if r.get("midi_tom_at_kick_values"):
+            n_at_kick, n_tom = r["midi_tom_at_kick_values"]
+            v["midi_tom_at_kick"] = n_at_kick / n_tom
+            pooled_tom_at_kick[0] += n_at_kick
+            pooled_tom_at_kick[1] += n_tom
         per_song[str(r["id"])] = v
     keys = sorted({k for v in per_song.values() for k in v})
     return {"n_songs": len(rows), "songs": [str(r["id"]) for r in rows],
@@ -858,6 +890,7 @@ def summary(rows: list[dict]) -> dict:
             "pooled_short": {c: {"short": v[0], "hits": v[1]} for c, v in pooled_short.items()},
             "pooled_double": {c: {"double": v[0], "hits": v[1]} for c, v in pooled_double.items()},
             "pooled_level_off": {c: {"off3": v[0], "off6": v[1], "hits": v[2]} for c, v in pooled_level.items()},
+            "pooled_tom_at_kick": {"at_kick": pooled_tom_at_kick[0], "hits": pooled_tom_at_kick[1]},
             "per_song": per_song}
 
 

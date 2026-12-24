@@ -305,3 +305,38 @@ def test_level_errors_need_enough_hits_and_a_true_part():
     assert hit_level_errors(ref[:4], {"kick": part}, ref[:4], levels[:4], sr, min_hits=4)["kick"].size == 4
     assert hit_level_errors(ref, {"snare": part}, ref, levels, sr) == {}  # キックの録音が無い
     assert hit_level_errors(ref, {"kick": part}, [], [], sr) == {} and hit_level_errors([], {"kick": part}, ref, levels, sr) == {}
+
+
+def test_hits_at_same_position_counts_toms_on_kicks():
+    """「キックと同じ位置のタム」: タムの打のうち、30 ms 以内にキックのある打を数える（種類は、粗い 5 種類にまとめる。順は問わない）。"""
+    from drumeval.metrics import hits_at_same_position
+
+    hits = [Hit(1.0, "kick", 100), Hit(1.02, "tom_floor", 90),  # キックの 20 ms 後 → 同じ位置
+            Hit(2.0, "tom_high", 80),  # ひとり
+            Hit(3.0, "kick", 100), Hit(2.975, "tom_mid", 80),  # キックの 25 ms 手前 → 同じ位置
+            Hit(4.0, "kick", 100), Hit(4.035, "tom_low", 80),  # 35 ms 離れている → 数えない
+            Hit(5.0, "snare", 100), Hit(5.0, "tom_low", 80)]  # スネアと同時は、数えない
+    assert hits_at_same_position(hits) == (2, 5)
+    assert hits_at_same_position(hits[::-1]) == (2, 5)
+    assert hits_at_same_position(iter(hits)) == (2, 5)  # 1 回しか読めない入力でも、同じ
+    assert hits_at_same_position(hits, tolerance=0.04) == (3, 5)
+    assert hits_at_same_position(hits, "tom", "snare") == (1, 5)
+    assert hits_at_same_position(hits, "kick", "tom") == (2, 3)  # 向きを変えると、分母は、キックの打
+
+
+def test_hits_at_same_position_edges():
+    """打が無い種類、いちばん前と後ろの打、1 つのキックに 2 つのタム、2 つのキックの間のタム。"""
+    from drumeval.metrics import hits_at_same_position
+
+    assert hits_at_same_position([]) == (0, 0)
+    assert hits_at_same_position([Hit(1.0, "kick", 100), Hit(1.0, "snare", 100)]) == (0, 0)  # タムが無い
+    assert hits_at_same_position([Hit(1.0, "tom_low", 100), Hit(2.0, "tom_low", 100)]) == (0, 2)  # キックが無い
+    # 最初のキックより前のタム、最後のキックより後ろのタム（どちらも 10 ms）と、遠いタム
+    hits = [Hit(0.99, "tom_low", 90), Hit(1.0, "kick", 100), Hit(2.0, "kick", 100), Hit(2.01, "tom_low", 90), Hit(0.5, "tom_low", 90), Hit(2.5, "tom_low", 90)]
+    assert hits_at_same_position(hits) == (2, 4)
+    # 1 つのキックの両側のタムは、どちらも数える。1 つのタムは、近くにキックが 2 つあっても、1 回
+    assert hits_at_same_position([Hit(0.99, "tom_low", 90), Hit(1.0, "kick", 100), Hit(1.01, "tom_high", 90)]) == (2, 2)
+    assert hits_at_same_position([Hit(1.0, "kick", 100), Hit(1.01, "tom_low", 90), Hit(1.02, "kick", 100)]) == (1, 1)
+    # 2 つのキックの間のタム: 前のキックに近い打、後ろのキックに近い打、どちらからも遠い打
+    hits = [Hit(1.0, "kick", 100), Hit(1.2, "kick", 100), Hit(1.02, "tom_low", 90), Hit(1.18, "tom_low", 90), Hit(1.1, "tom_low", 90)]
+    assert hits_at_same_position(hits) == (2, 3)

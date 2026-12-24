@@ -127,6 +127,32 @@ def hit_level_errors(
     return out
 
 
+# 同じ位置の打（打点だけで数える。正解が要らない）
+SAME_POSITION_SEC = 0.030  # 「同じ位置」と数える幅
+SAME_POSITION_MIN_HITS = 5  # 曲ごとの割合を読むのに要る打の数（これより少ない曲は、「多い曲」に数えない）
+SAME_POSITION_SHARE = 0.8  # 「多い曲」と数える割合（本物の演奏では、タムの 8 割以上がキックと同じ位置の演奏は、1% に満たない）
+
+
+def hits_at_same_position(hits: Iterable[Hit], cls: str = "tom", other: str = "kick", tolerance: float = SAME_POSITION_SEC) -> tuple[int, int]:
+    """`cls` の打のうち、`other` の打と同じ位置（`tolerance` 秒以内）にある打の数と、`cls` の打の数（種類は、粗い 5 種類にまとめて数える）。
+
+    採譜が、1 つの音を、2 つの種類の打として出している疑いを、打点だけで数える（正解が要らない ＝ 区分 A でも出る）。既定は「キックと
+    同じ位置のタム」: 本物の演奏では、少ない（E-GMD の正解で、タムが 5 打以上の 582 の演奏のうち、割合の中央は 0、9 割の演奏で 0.36
+    以下、0.8 以上は 0.7%。2026-12-25）。採譜が、キックの位置にタムを出す（か、タムの位置にキックを出す）と、パート分けは、1 つの音を、
+    キックとタムに分けるので、書き出した MIDI では、キックの位置にタムのノートがあり、どちらの強さも、小さく出る
+    （`docs/phase0/結果/2026-12-25_打の強さの正しさ.md` の 5 と 16）。割合の高い曲は、その疑いがある（本当に、タムとキックを一緒に
+    叩く曲も、ある。数だけでは、決まらない）。
+    """
+    hits = list(hits)  # 2 回なめるので、1 回しか読めない入力（ジェネレーター）でも、同じ答えにする
+    a = np.array(sorted(h.time for h in hits if to_coarse(h.cls) == cls), dtype=np.float64)
+    b = np.array(sorted(h.time for h in hits if to_coarse(h.cls) == other), dtype=np.float64)
+    if a.size == 0 or b.size == 0:
+        return 0, int(a.size)
+    i = np.searchsorted(b, a)
+    before, after = b[np.clip(i - 1, 0, b.size - 1)], b[np.clip(i, 0, b.size - 1)]
+    return int(np.sum(np.minimum(np.abs(a - before), np.abs(a - after)) <= tolerance)), int(a.size)
+
+
 def m0_transcription_score(
     reference: Iterable[Hit],
     estimated: Iterable[Hit],
