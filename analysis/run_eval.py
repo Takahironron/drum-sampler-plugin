@@ -41,6 +41,7 @@ from drumeval.extract import (  # noqa: E402
     self_render_from_parts, short_ringing_hits, silent_hits, velocity_for_level,
 )
 from drumeval.labels import COARSE_CLASSES, M0_CLASSES, save_hits_midi as write_hits_midi, to_coarse  # noqa: E402
+from drumeval.second_pass import SECOND_PASS_THRESHOLD, second_pass_hits  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
 
@@ -170,11 +171,15 @@ def match_counts(score) -> tuple[int, int, int]:
     return int(score.n_ref), int(score.n_est), hit
 
 
-def pooled_counts(rows: list[dict]) -> dict[str, tuple[int, int, int]]:
-    """曲をまたいで足した、種類ごとの（正解の打、推定の打、対応の付いた打）。その種類を数えた曲が無ければ、入れない。"""
+def pooled_counts(rows: list[dict], key: str = "match_counts") -> dict[str, tuple[int, int, int]]:
+    """曲をまたいで足した、種類ごとの（正解の打、推定の打、対応の付いた打）。その種類を数えた曲が無ければ、入れない。
+
+    `key` は、数える打: `match_counts` は採譜の打（モデルの出力そのまま）、`midi_match_counts` は MIDI にする打（合わせ直し、音の無い打の
+    除外、採譜の 2 段目の後。`--parts nmfd` のときだけある）。
+    """
     out: dict[str, list[int]] = {}
     for r in rows:
-        for c, (n_ref, n_est, hit) in (r.get("match_counts") or {}).items():
+        for c, (n_ref, n_est, hit) in (r.get(key) or {}).items():
             a = out.setdefault(c, [0, 0, 0])
             a[0] += n_ref
             a[1] += n_est
@@ -182,9 +187,9 @@ def pooled_counts(rows: list[dict]) -> dict[str, tuple[int, int, int]]:
     return {c: (v[0], v[1], v[2]) for c, v in out.items()}
 
 
-def pooled_counts_text(rows: list[dict]) -> str:
+def pooled_counts_text(rows: list[dict], key: str = "match_counts") -> str:
     """まとめの行の文: 種類ごとに「当たり／余分／取りこぼし（適合率／再現率）」。数えた種類が無ければ、空の文字列。"""
-    counts = pooled_counts(rows)
+    counts = pooled_counts(rows, key)
     parts = []
     for c in COARSE_CLASSES:
         if c not in counts:
@@ -200,7 +205,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                   model: str | None = None, render: bool = False, threshold: float | dict[str, float] | None = None, kit_size: str = "24",
                   choke: str = "all", start_sec: float | None = None, fit_fx: bool = False, fit_seconds: float = 20.0,
                   parts_mode: str = "sl", save_kit_dir: str | None = None, nmfd_residual: bool = True, nmfd_options: dict | None = None,
-                  nmfd_legacy: bool = False, tag: str = "", input_level: str | None = None) -> dict:
+                  nmfd_legacy: bool = False, tag: str = "", input_level: str | None = None, second_pass: tuple[str, ...] = ()) -> dict:
     wav = wav or find_stem(song_dir)
 
     def out_path(name: str) -> Path:
@@ -216,6 +221,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
         x = x[: int(max_seconds * sr)]
     row: dict = {"id": song_id or song_dir.name, "start": start, "seconds": x.size / sr}
 
+    second_candidates: list[Hit] | None = None
     if est_csv and est_csv.exists():
         est = load_hits(est_csv)
         row["est_source"] = est_csv.name
@@ -223,13 +229,17 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
         from drumeval.infer import model_input_level, resolve_input_level, transcribe_onnx
 
         est = transcribe_onnx(x, sr, model, threshold, input_level)
+        if second_pass:
+            # 採譜の 2 段目（試し）の候補: 同じモデルの出力を、その種類だけ、低いしきい値で拾い直す（`drumeval.second_pass`）
+            second_candidates = [h for h in transcribe_onnx(x, sr, model, second_pass_thresholds(model, threshold, second_pass), input_level)
+                                 if h.time < x.size / sr]
         # 既定は、モデルの json の通り（種類別のしきい値と、入力の音量）。しきい値を替えた回（--threshold、--thresholds）と、
         # 入力の音量をそろえた回は、名前に書く（json に input_level があるモデルで、そろえなかった回も）
         thr_text = ("" if threshold is None else "@" + "・".join(f"{c}={v:g}" for c, v in threshold.items()) if isinstance(threshold, dict)
                     else f"@{threshold:g}")
         level = resolve_input_level(model, input_level)
         level_text = f"、入力 {level}" if level else "、入力はそろえない" if model_input_level(model) else ""
-        row["est_source"] = Path(model).stem + thr_text + level_text
+        row["est_source"] = Path(model).stem + thr_text + level_text + (f"、2 段目 {'・'.join(second_pass)}" if second_pass else "")
     else:
         est = transcribe(x, sr)
         row["est_source"] = "baseline"
@@ -239,6 +249,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
     truth_path = next((p for p in (song_dir / "hits.csv", song_dir / "hits.mid", song_dir / "hits.midi") if p.exists()), None)
     parts = find_part_stems(song_dir)
     ref: list[Hit] | None = None
+    labeled: tuple[str, ...] = ()  # 打をまとめて数える種類（正解のある種類）
     if truth_path:
         # 正解の時刻はファイルの先頭から。評価の区間（start から）の相対時刻に直す。label_offset.txt があれば、正解と音のずれも直す
         label_off = read_label_offset(song_dir)
@@ -312,6 +323,12 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
             nmfd_parts = parts_for_hits(nmfd_hits)  # タムの打が十分あればタムのパートも作る
         sep = separate(x, sr, nmfd_hits, ncfg, parts=nmfd_parts, stats=nmfd_stats)
         part_audio = {c: (sep[c], sr) for c in nmfd_parts}
+        if second_pass and second_candidates is not None and parts_mode == "nmfd":
+            # 採譜の 2 段目（試し）: 取りこぼした打を、そのパートの音で確かめて足す。パート分けは、元の打のまま（やり直さない）
+            added = second_pass_hits(part_audio, nmfd_hits, second_candidates, second_pass)
+            row["second_pass"] = _counts(added) if added else "0"
+            row["second_pass_n"] = len(added)
+            nmfd_hits = sorted(nmfd_hits + added, key=lambda h: h.time)
         if sl_parts:
             # パート別ステム（分離ツールか、本当のパート）を基準にした SN 比。基準が無音の種類は出さない
             row["nmfd_snr"] = " ".join(f"{c[:2]}{snr_db(sl_parts[c][0], sep[c]):+.1f}" for c in part_audio
@@ -351,6 +368,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
             if ref is not None:  # MIDI にする打点（合わせ直しと除外の後）の F 値
                 sc = transcription_scores(ref, ref_v)
                 row["f_midi"] = " ".join(f"{c[:2]}{sc[c].f_measure:.3f}" for c in M0_CLASSES)
+                row["midi_match_counts"] = {c: match_counts(sc[c]) for c in labeled}
         # 位置を合わせられなかった打（音の頭や終わりの間際）は、キットの音の候補にしない（`drumeval.analyzer` と同じ）
         segs_p = aligned_segments(cut_segments_from_parts(part_audio, ref_v), ref_v, corr_v)
         if nmfd_stats:
@@ -573,6 +591,19 @@ def resolve_model_path(model: str | None, song_id: str) -> str | None:
     return model.replace("{id}", song_id)
 
 
+def second_pass_thresholds(model: str, threshold: float | dict[str, float] | None, classes: tuple[str, ...]) -> dict[str, float]:
+    """採譜の 2 段目の候補を拾うしきい値: `classes` の種類だけ `SECOND_PASS_THRESHOLD`（1 段目の方が低ければ、1 段目の値）、ほかは 1 段目と同じ。"""
+    from drumeval.infer import load_meta, resolve_thresholds
+
+    first = resolve_thresholds(model, threshold)
+    names = load_meta(model)[1]
+    base = {c: float(first[c]) if isinstance(first, dict) else float(first) for c in names}
+    unknown = [c for c in classes if c not in base]
+    if unknown:
+        raise ValueError(f"--second-pass の種類がモデルに無い: {'、'.join(unknown)}（モデルの種類: {'、'.join(names)}）")
+    return {**base, **{c: min(SECOND_PASS_THRESHOLD, base[c]) for c in classes}}
+
+
 def parse_thresholds(spec: str) -> dict[str, float]:
     """`"hihat=0.7,snare=0.75"` → `{"hihat": 0.7, "snare": 0.75}`。形が違えば ValueError。"""
     out: dict[str, float] = {}
@@ -589,14 +620,15 @@ def parse_thresholds(spec: str) -> dict[str, float]:
 
 def to_markdown(rows: list[dict], title: str) -> str:
     cols = ("id", "start", "seconds", "est_source", "truth", "parts_mode", "f_kick", "f_snare", "f_hihat", "m0_1", "est_counts", "ref_counts", "pseudo_levels",
-            "dropped", "f_midi", "confidence",
+            "dropped", "second_pass", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
             "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "part_dist", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
-             "音が無くて除いた打（--parts nmfd）", "F（MIDI にした打点。合わせ直しと除外の後）", "分離の確からしさ（種類別の中央値、0〜1）",
+             "音が無くて除いた打（--parts nmfd）", "2 段目で足した打（--second-pass）", "F（MIDI にした打点。合わせ直しと除外の後）",
+             "分離の確からしさ（種類別の中央値、0〜1）",
              "重ならない打（混合）", "層/音（混合）", "STFT（混合）", "重ならない打（パート別）", "層/音（パート別 3層×3音）", "STFT（A: 3層×3音）",
              "STFT（B: A＋音量合わせ＋チョーク）", "音の数（C: 特徴で選ぶ）", "STFT（C: チョーク全部）", "STFT（C: ハイハットだけ）", "STFT（C: チョーク無し）",
              "STFT（上限: 全部を代表・自分以外）", "STFT（D: 埋め込みで選ぶ）", "STFT（D の上限）", "音の数（MIDI 用のキット）", "STFT（MIDI だけで鳴らす）", "STFT（MIDI だけ、代表 48 音）",
@@ -621,14 +653,26 @@ def to_markdown(rows: list[dict], title: str) -> str:
     lines += ["", f"- 正解付きの曲: {len(m0_true)} / {len(rows)}、疑似正解（パート別ステムの打点）付きの曲: {len(m0_pseudo)} / {len(rows)}"]
     pooled_note = ("当たり／余分／取りこぼし。かっこは、適合率／再現率。採譜を変えた回どうしを比べるときは、距離だけでなく、"
                    "スネアとキックの「当たり」が減っていないかも見る（距離は、余分な打が減った分を大きく数え、抜けた打を小さく数えることがある）")
+    midi_note = ("プラグインで鳴る打 ＝ 採譜の打から、時刻を合わせ直し、音の無い打を除き、`--second-pass` を付けた回は、足した後。"
+                 "上の行は、採譜の打そのまま")
+    n_second = [r["second_pass_n"] for r in rows if "second_pass_n" in r]
+    if n_second:
+        lines.append(f"- **採譜の 2 段目（試し。`--second-pass`）で足した打: {sum(n_second)}**（{len(n_second)} 曲）。採譜の出力を低いしきい値"
+                     f"（{SECOND_PASS_THRESHOLD:g}）で拾い直した候補のうち、その種類のパートの音に立ち上がりがあるものを足す（`drumeval/second_pass.py`）。"
+                     "評価の道具だけの試しで、プラグインには無い。上の表の「F kick」〜「M0-1」と「推定の打」は、足す前の採譜の打。"
+                     "足した後は、「F（MIDI にした打点）」と、下の「MIDI にする打」の行")
     if m0_true:
         lines.append(f"- M0-1（kick/snare/hihat の F の平均）の平均: {np.mean(m0_true):.3f}（目安 0.85）")
         if text := pooled_counts_text(true_rows):
             lines.append(f"- 正解に対する、打をまとめた数（{len(true_rows)} 曲。{pooled_note}）: {text}")
+        if text := pooled_counts_text(true_rows, "midi_match_counts"):
+            lines.append(f"- 正解に対する、**MIDI にする打**の、打をまとめた数（{midi_note}）: {text}")
     if m0_pseudo:
         lines.append(f"- 疑似正解に対する M0-1 の平均: {np.mean(m0_pseudo):.3f}（分離ツールのパート分けの誤りを含むので目安。M0 の判定には使わない）")
         if text := pooled_counts_text(pseudo_rows):
             lines.append(f"- 疑似正解に対する、打をまとめた数（{len(pseudo_rows)} 曲。パート別ステムのある種類だけ。{pooled_note}）: {text}")
+        if text := pooled_counts_text(pseudo_rows, "midi_match_counts"):
+            lines.append(f"- 疑似正解に対する、**MIDI にする打**の、打をまとめた数（{midi_note}）: {text}")
         lines.append("- 疑似正解は、パート別ステムの包絡（その種類の帯域）が直前 60 ms の平均を 6 dB 以上超えた立ち上がり。大きい打（上位 5%）より 30 dB 以上小さいものは捨てる"
                      "（余韻の揺れ、他の種類の漏れ）。**2026-11-15 に作り直した**: それまではキックを約 3 倍に数え過ぎていたので、これより前の表の「正解の打」と F 値とは比べられない。"
                      "「疑似正解の打の大きさ」の右側（−20〜−30 dB）が多い種類は、漏れを打として数えている恐れがある。")
@@ -729,6 +773,7 @@ def summary(rows: list[dict]) -> dict:
     - `midi_offsets_<種類>`: 位置が 5 ms 以上ずれる打の割合。
     - `midi_short_<種類>`: 短く鳴る打の割合（`extract.short_ringing_hits`）。曲をまたいで足した数は `pooled_short`（`short`・`hits`）。
     - `pooled_hits`: 採譜の打を、曲をまたいで足した数（種類ごとの、正解の打 `ref`・推定の打 `est`・対応の付いた打 `hit`）。
+    - `pooled_midi_hits`: 同じ数を、MIDI にする打（合わせ直し、音の無い打の除外、採譜の 2 段目の後）で。`--parts nmfd` のときだけ。
     平均は、その値のある曲だけで取る（`counts` に曲の数）。
     """
     per_song: dict[str, dict[str, float]] = {}
@@ -750,6 +795,7 @@ def summary(rows: list[dict]) -> dict:
             "means": {k: float(np.mean([v[k] for v in per_song.values() if k in v])) for k in keys},
             "counts": {k: sum(1 for v in per_song.values() if k in v) for k in keys},
             "pooled_hits": {c: {"ref": v[0], "est": v[1], "hit": v[2]} for c, v in pooled_counts(rows).items()},
+            "pooled_midi_hits": {c: {"ref": v[0], "est": v[1], "hit": v[2]} for c, v in pooled_counts(rows, "midi_match_counts").items()},
             "pooled_short": {c: {"short": v[0], "hits": v[1]} for c, v in pooled_short.items()},
             "per_song": per_song}
 
@@ -773,6 +819,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="--model に渡す音の音量を、そろえてから採譜する（例: peak:-15 = 評価する区間の最大値を −15 dBFS に。p95:-30 = 約 10 ms ごとの RMS の"
                          "上から 5%% の値を −30 dBFS に。none = そろえない）。採譜だけに効く（切り出しと距離は、元の音量のまま）。"
                          "既定は、モデルの json の input_level の通り（無ければ、そろえない）＝ プラグインと同じ")
+    ap.add_argument("--second-pass", default=None, metavar="種類,...",
+                    help="採譜の 2 段目（試し。評価の道具だけで、プラグインには無い）: 採譜が取りこぼした打を、パート分けの後で、そのパートの音で"
+                         "確かめて足す。足す種類をコンマで並べる（例: hihat）。--model と --parts nmfd と一緒に使う")
     ap.add_argument("--kit-size", default="24", help="キット（MIDI 用と方式 C）で種類ごとに残す音の数（既定 24）。種類別なら kick=48,snare=24,hihat=24,cymbal=24")
     ap.add_argument("--choke", choices=sorted(CHOKE_POLICIES), default="all", help="rerender_parts.wav に使うチョークの方針（表には 3 通りとも出る）")
     ap.add_argument("--only", default=None, help="曲 ID をコンマ区切りで指定すると、その曲だけ評価する（例: a01,a07）")
@@ -811,6 +860,15 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             ap.error(str(e))
 
+    second_pass: tuple[str, ...] = ()
+    if args.second_pass is not None:
+        second_pass = tuple(dict.fromkeys(c.strip() for c in args.second_pass.split(",") if c.strip()))
+        if not args.model or args.parts != "nmfd" or args.est_dir:
+            ap.error("--second-pass は --model と --parts nmfd と一緒に使う（--est-dir とは一緒に使わない）")
+        unknown = [c for c in second_pass if c not in COARSE_CLASSES]
+        if unknown or not second_pass:
+            ap.error(f"--second-pass は、種類をコンマで並べる（{'、'.join(COARSE_CLASSES)}。例: hihat）: {args.second_pass}")
+
     stems_dir = Path(args.stems_dir)
     if not stems_dir.exists():
         print(f"フォルダが無い: {stems_dir.resolve()}", file=sys.stderr)
@@ -836,7 +894,7 @@ def main(argv: list[str] | None = None) -> int:
         rows.append(evaluate_song(d, est, args.max_seconds, song_id=song_id, wav=f, model=model, render=args.render, threshold=threshold, kit_size=args.kit_size, choke=args.choke, start_sec=args.start,
                                   fit_fx=args.fit_fx, fit_seconds=args.fit_seconds, parts_mode=args.parts,
                                   save_kit_dir=args.save_kit, nmfd_residual=not args.nmfd_no_residual, nmfd_legacy=args.nmfd_legacy, tag=args.tag,
-                                  input_level=args.input_level))
+                                  input_level=args.input_level, second_pass=second_pass))
     if args.json:
         import json
 
