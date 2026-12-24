@@ -13,7 +13,10 @@
   1 か所ごとに、片方にしか無い打も書く。タグの無い回は、タグに `-` と書く。
 - 出力は、`<ステムのフォルダの隣>/results/listen_<A>_vs_<B>/`（`--out-dir` で変えられる。ステムのフォルダの中には書かない）に、
   曲ごとの `<曲ID>.wav`、か所の一覧 `listen.md`、同じ中身と細かい数字の `listen.json`。**元の音が入るので、`data/` の外に
-  置かない・コミットしない。** 同じフォルダに作り直すと、前の回の音と一覧は、今回のものに置き換わる。
+  置かない・コミットしない。** 同じフォルダに作り直すと、前の回の音と一覧は、今回のものに置き換わる。ただし、`listen.md` に
+  答えが書いてあるか、答えを数えた `answers.md` があるフォルダには、作り直さずに止まる（`--overwrite` で、作り直す）。
+- 答えは、`listen.md` の終わりの欄に書いて、`listen_answers.py <フォルダ>` で数える（順を伏せた回は、そこで、元に戻す）。
+  欄の「一覧の番号」は、答えと一覧が同じ回のものかを確かめる印（消さない）。
 - 音量は、評価の距離と同じ合わせ方（A と B の全体の RMS を、元に合わせる）。3 つの音には、同じ倍率を掛ける。
 
 違う所の選び方（`difference_curve`、`pick_spots`）: A と B を、約 46 ms の窓の、帯域ごとの大きさ（パワーの 0.3 乗。聞こえる
@@ -33,7 +36,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
+import unicodedata
 import zlib
 from datetime import date
 from pathlib import Path
@@ -263,11 +268,120 @@ def previous_files(out_dir: Path) -> set[str]:
     return {n for n in names if isinstance(n, str) and Path(n).name == n and n.endswith(".wav")}
 
 
-def _mmss(t: float) -> str:
+ANSWER_HEADING = "## 答えの書き方"
+KEY_LABEL = "一覧の番号"
+_TOKEN = re.compile(r"(\d+)=([12AaBb=?]?)")
+_SEPARATORS = re.compile(r"[\s,、]+")
+_LEAD = re.compile(r"^[\s>`*・-]+")
+
+
+def list_key(result: dict) -> str:
+    """一覧（どの曲の、どの位置を、どの順で並べたか）から決まる 8 桁の番号。
+
+    答えの欄に書いておいて、答えを読むときに、`listen.json` の番号と比べる（別の回の一覧で、順を元に戻すと、
+    A と B が、でたらめに入れ替わる。それを、黙って通さない）。
+    """
+    parts = [result["a"], result["b"], result["name"], f"{result['clip_sec']:g}", str(bool(result["blind"])), str(result["seed"])]
+    for s in result["songs"]:
+        for r in s.get("spots", []):
+            parts.append(f"{s['id']}|{r['n']}|{r['song_sec']:.3f}|{''.join(r['order'])}")
+    return f"{zlib.crc32(chr(10).join(parts).encode('utf-8')):08x}"
+
+
+def parse_answers(text: str, spots: dict[str, list[int]], blind: bool) -> dict:
+    """答えの文字を読む（`listen.md` の終わりの欄、か、それを写した文字）。
+
+    - 答えの行: `<曲ID>: 1=2 2=1 3== 4=?`。値は `1`・`2`（1 つ目・2 つ目が元に近い）、`A`・`B`（順を伏せていない回だけ）、
+      `=`（同じに聞こえる）、`?`（分からない）。値の無いか所（`3=`）は、答えなし。全角の字も読む。
+    - 言葉の行: `<曲ID> の <か所>: 文`（「の」は、無くてもよい）。
+    - `一覧の番号: xxxxxxxx` の行があれば、その番号。
+
+    戻り値: `answers`（{(曲ID, か所): 値}）、`notes`（{(曲ID, か所): [文]}）、`key`（番号。無ければ None）、
+    `problems`（読めなかった所の説明）、`unread`（どれにも当たらなかった行）。同じか所に、違う答えが 2 つあれば、数えない。
+    """
+    ids = sorted(spots, key=len, reverse=True)  # 長い ID から比べる（a1 と a10）
+    answers: dict[tuple[str, int], str] = {}
+    notes: dict[tuple[str, int], list[str]] = {}
+    problems: list[str] = []
+    unread: list[str] = []
+    clash: set[tuple[str, int]] = set()
+    key = None
+    for raw in text.splitlines():
+        line = _LEAD.sub("", unicodedata.normalize("NFKC", raw)).strip().rstrip("`").strip()
+        if not line:
+            continue
+        m = re.fullmatch(rf"{KEY_LABEL}\s*:\s*([0-9a-fA-F]{{8}})\b.*", line)
+        if m:
+            key = m.group(1).lower()
+            continue
+        sid = next((i for i in ids if line.startswith(i)), None)
+        rest = line[len(sid):] if sid else ""
+        m_answers = re.fullmatch(r"\s*:\s*(.*)", rest) if sid else None
+        m_note = re.fullmatch(r"\s*の?\s*(\d+)\s*:\s*(\S.*)", rest) if sid else None
+        if m_answers:
+            for token in (t for t in _SEPARATORS.split(m_answers.group(1)) if t):
+                m = _TOKEN.fullmatch(token)
+                if not m:
+                    problems.append(f"{sid}: 読めない書き方「{token}」（か所の番号 = 答え、の形で。間を空けない）")
+                    continue
+                n, value = int(m.group(1)), m.group(2).upper()
+                if n not in spots[sid]:
+                    problems.append(f"{sid}: か所 {n} は、一覧に無い")
+                elif not value:
+                    continue
+                elif blind and value in ("A", "B"):
+                    problems.append(f"{sid} の {n}: 順を伏せた回の答えは、1 か 2 で書く（「{value}」は、数えない）")
+                elif (sid, n) in clash:
+                    continue
+                elif answers.get((sid, n), value) != value:
+                    problems.append(f"{sid} の {n}: 答えが 2 つある（{answers[(sid, n)]} と {value}）。数えない")
+                    del answers[(sid, n)]
+                    clash.add((sid, n))
+                else:
+                    answers[(sid, n)] = value
+        elif m_note:
+            n = int(m_note.group(1))
+            if n not in spots[sid]:
+                problems.append(f"{sid}: か所 {n} は、一覧に無い（言葉の行）")
+            else:
+                cut = re.split(r"[:：]", raw, maxsplit=1)  # 言葉は、書いた字のまま（全角を直さない）
+                notes.setdefault((sid, n), []).append(cut[1].strip() if len(cut) == 2 else m_note.group(2))
+        elif re.fullmatch(r"\S+\s*:\s*(\d+=\S*\s*)+", line):
+            problems.append(f"一覧に無い曲の答え: {line.split(':')[0].strip()}")
+        else:
+            unread.append(raw.strip())
+    return {"answers": answers, "notes": notes, "key": key, "problems": problems, "unread": unread}
+
+
+def answer_area(text: str) -> str:
+    """`listen.md` の文字から、答えを書く所（最後の「答えの書き方」の見出しより後）だけを取る。見出しが無ければ、全部。"""
+    at = text.rfind(ANSWER_HEADING)
+    return text if at < 0 else text[at + len(ANSWER_HEADING):]
+
+
+def has_answers(text: str) -> bool:
+    """その `listen.md` の答えの欄に、手が入っているか（作り直しで、答えを消さないための確かめ）。
+
+    手の入っていない欄は、見出しの後が、説明の 1 段落、囲みの中に「一覧の番号」と、値の無い行（`<曲ID>: 1= 2= 3=`）だけ、
+    囲みの後は空。それ以外は、何か書いてある（答え、言葉、読めない書き方も）とみなす。欄そのものが無ければ、書く所が無い。
+    """
+    if ANSWER_HEADING not in text:
+        return False
+    lines = answer_area(text).splitlines()
+    fences = [k for k, line in enumerate(lines) if line.strip().startswith("```")]
+    if len(fences) != 2:
+        return True
+    before, inside, after = ([line.strip() for line in part if line.strip()]
+                             for part in (lines[: fences[0]], lines[fences[0] + 1 : fences[1]], lines[fences[1] + 1 :]))
+    empty = re.compile(rf"{KEY_LABEL}: [0-9a-f]{{8}}|\S+: (?:\d+= )*\d+=")
+    return len(before) != 1 or bool(after) or any(not empty.fullmatch(line) for line in inside)
+
+
+def mmss(t: float) -> str:
     return f"{int(t // 60)}:{t % 60:04.1f}"
 
 
-def _hits_text(lst: list[dict]) -> str:
+def hits_text(lst: list[dict]) -> str:
     """片方にだけある打を、種類ごとに: 「ハイハット 3（ほかの種類の打と同時 1）」。"""
     parts = []
     for c in COARSE_CLASSES:
@@ -317,14 +431,17 @@ def to_markdown(result: dict) -> str:
                   "| か所 | WAV の中の位置 | 曲の中の位置 | 違いの大きさ ×100 |" + ("" if blind else f" {a} にだけある打 | {b} にだけある打 |"),
                   "|---|---|---|---|" + ("" if blind else "---|---|")]
         for r in s["spots"]:
-            lines.append(f"| {r['n']} | {_mmss(r['file_sec'])} | {_mmss(r['song_sec'])}〜{_mmss(r['song_sec'] + s['clip_sec'])} | {r['score'] * 100:.1f} |"
-                         + ("" if blind else f" {_hits_text(r.get('only_a', []))} | {_hits_text(r.get('only_b', []))} |"))
+            lines.append(f"| {r['n']} | {mmss(r['file_sec'])} | {mmss(r['song_sec'])}〜{mmss(r['song_sec'] + s['clip_sec'])} | {r['score'] * 100:.1f} |"
+                         + ("" if blind else f" {hits_text(r.get('only_a', []))} | {hits_text(r.get('only_b', []))} |"))
     if songs:
         choices = "`1`（1 つ目が元に近い）・`2`（2 つ目が近い）" if blind else "`A`・`B`（元に近い方）"
+        filled = "1=2 2=1 3== 4=?" if blind else "1=B 2=A 3== 4=?"
         example = "2 つ目で、元に無い音が鳴る" if blind else "B で、元に無いハイハットが鳴る"
-        lines += ["", "## 答えの書き方", "",
-                  f"1 か所ごとに、{choices}・`=`（同じに聞こえる）・`?`（分からない）を、`=` の後に書く。気になった所は、言葉で足す"
-                  f"（例: 「a03 の 2: {example}」）。", "", "```"]
+        lines += ["", ANSWER_HEADING, "",
+                  f"1 か所ごとに、`=` の後に、{choices}・`=`（同じに聞こえる）・`?`（分からない）のどれかを書く（例: `{filled}`。間を空けない。"
+                  f"書かないか所は、空のまま）。気になった所は、欄の下に、言葉で足す（例: `{songs[0]['id']} の 1: {example}`）。"
+                  f"「{KEY_LABEL}」の行は、消さない。書いて保存したら、`python analysis/listen_answers.py <このフォルダ>` で、数えた表（`answers.md`）ができる。",
+                  "", "```", f"{KEY_LABEL}: {result.get('key') or list_key(result)}"]
         lines += [f"{s['id']}: " + " ".join(f"{r['n']}=" for r in s["spots"]) for s in songs]
         lines += ["```"]
     return "\n".join(lines) + "\n"
@@ -343,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--blind", action="store_true", help="A と B の順を、か所ごとに入れ替える（順は listen.json に書く。listen.md には、打の違いを書かない）")
     ap.add_argument("--seed", type=int, default=0, help="--blind の順を決める種（既定 0）")
     ap.add_argument("--no-beep", action="store_true", help="か所の頭の合図の音を入れない")
+    ap.add_argument("--overwrite", action="store_true", help="答えの書いてある listen.md や、答えを数えた answers.md があっても、作り直す（前の答えは消える）")
     args = ap.parse_args(argv)
 
     stems_dir = Path(args.stems_dir)
@@ -359,6 +477,13 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out_dir) if args.out_dir else stems_dir.resolve().parent / "results" / f"listen_{label(args.a)}_vs_{label(args.b)}"
     if out_dir.resolve() == stems_dir.resolve() or stems_dir.resolve() in out_dir.resolve().parents:
         print(f"書き出すフォルダは、ステムのフォルダの外にする（中に置くと、評価の道具が、曲として拾う）: {out_dir}", file=sys.stderr)
+        return 1
+    old_list, counted = out_dir / "listen.md", [out_dir / "answers.md", out_dir / "answers.json"]
+    written = old_list.is_file() and has_answers(old_list.read_text(encoding="utf-8", errors="replace"))
+    if (written or any(p.exists() for p in counted)) and not args.overwrite:
+        print(f"答えのあるフォルダ: {out_dir}（" + ("listen.md に、答えが書いてある" if written else "答えを数えた answers.md がある") + "）\n"
+              "作り直すと、答えと一覧が合わなくなるので、止めた。答えを残すなら、--out-dir で別のフォルダに作る。"
+              "消してよければ --overwrite（listen.md と answers.md を作り直す・消す）", file=sys.stderr)
         return 1
     wanted = {w.strip() for w in args.only.split(",") if w.strip()} if args.only else None
     dirs = [p for p in sorted(stems_dir.iterdir()) if p.is_dir() and (p / "original_cut.wav").exists() and (wanted is None or p.name in wanted)]
@@ -383,6 +508,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for name in before - {s["file"] for s in result["songs"] if "file" in s}:
         (out_dir / name).unlink(missing_ok=True)  # 前の回に、この道具が書いて、今回は書かなかった音（フォルダの中身を、一覧と合わせる）
+    for p in counted:
+        p.unlink(missing_ok=True)  # 前の一覧の答え（ここまで来るのは、答えが無いか、--overwrite のとき）
+    result["key"] = list_key(result)
     (out_dir / "listen.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
     (out_dir / "listen.md").write_text(to_markdown(result), encoding="utf-8")
     n_spots = sum(len(s["spots"]) for s in result["songs"])
