@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from .extract import rise_curve_db
 from .labels import Hit, to_coarse
 
 SECOND_PASS_THRESHOLD = 0.3  # 候補を拾う、低いしきい値（モデルの出力の山の高さ）
@@ -34,7 +35,6 @@ MIN_GAP_SEC = 0.05  # 元の打（と、先に足した打）から、これよ�
 GAP_SLACK_SEC = 1e-6  # ちょうど `MIN_GAP_SEC` 離れた候補（採譜の刻みで 5 コマ）は、丸めの向きによらず、足せる側にする
 MIN_HITS = 4  # 元の打が、これより少ない種類には足さない（大きさの中央値が当てにならない。ひな形も作れない）
 SEARCH_SEC = 0.02  # 候補の時刻の前後、この幅の中で立ち上がりを探す（採譜の時刻は約 10 ms 刻み）
-AFTER_SEC, BEFORE_SEC = 0.005, 0.015  # 立ち上がりを測る窓（後、前）
 LEVEL_LEAD_SEC, LEVEL_WINDOW_SEC = 0.005, 0.03  # 打の大きさ: 時刻の 5 ms 前から 30 ms の最大値
 
 
@@ -43,16 +43,16 @@ def _level_db(p: np.ndarray, sr: int, time: float) -> float:
     hi = min(lo + int(LEVEL_WINDOW_SEC * sr), p.size)
     return 20.0 * float(np.log10(np.max(np.abs(p[lo:hi])) + 1e-9)) if hi > lo else -180.0
 
+SAME_TIME_SEC = 0.03  # 足した打と、ほかの種類の打を「同時」と数える幅（`added_with_other_class`）
 
-def _rise_db(p: np.ndarray, sr: int, ref_db: float) -> np.ndarray:
-    """各サンプルの位置の、後 5 ms と前 15 ms のパワーの比（dB）。無音どうしの比で動かないように、打の大きさの −60 dB の床を足す。"""
-    n_after, n_before = max(int(AFTER_SEC * sr), 1), max(int(BEFORE_SEC * sr), 1)
-    cum = np.concatenate([[0.0], np.cumsum(p * p)])
-    n = np.arange(p.size)
-    after = (cum[np.minimum(n + n_after, p.size)] - cum[n]) / n_after
-    before = (cum[n] - cum[np.maximum(n - n_before, 0)]) / n_before
-    floor = 10.0 ** ((ref_db - 60.0) / 10.0)
-    return 10.0 * np.log10((after + floor) / (before + floor))
+
+def added_with_other_class(added: list[Hit], hits: list[Hit]) -> int:
+    """足した打のうち、ほかの種類の元の打（`hits`）と同時（`SAME_TIME_SEC` 以内）のものの数。
+
+    正解が要らない内訳: 同時の打は、スネアやキックの位置に足したハイハット（そこで、ハイハットも叩いていたか、スネアの音の漏れを拾ったか）。
+    同時でない打は、どの打からも離れた位置に足したハイハット（取りこぼした打か、分離で残った伴奏の音）。
+    """
+    return sum(1 for a in added if any(to_coarse(h.cls) != to_coarse(a.cls) and abs(h.time - a.time) < SAME_TIME_SEC for h in hits))
 
 
 def second_pass_hits(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], candidates: list[Hit], classes: tuple[str, ...] = ("hihat",),
@@ -71,7 +71,7 @@ def second_pass_hits(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], 
         if own.size < MIN_HITS:
             continue
         ref_db = float(np.median([_level_db(p, sr, t) for t in own]))
-        rise = _rise_db(p, sr, ref_db)
+        rise = rise_curve_db(p, sr, ref_db)
         taken = own
         for h in sorted((h for h in candidates if to_coarse(h.cls) == cls), key=lambda h: h.time):
             if np.min(np.abs(taken - h.time)) < MIN_GAP_SEC - GAP_SLACK_SEC:

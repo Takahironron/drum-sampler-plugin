@@ -502,6 +502,74 @@ def test_short_ringing_hits_counts_hits_whose_cut_sample_ends_before_the_next_hi
     assert short_ringing_hits([h for h in hits if h.cls == "snare"], kit, 4.0) == {}
 
 
+def _noise_sample(sr: int, seconds: float, bursts: list[tuple[float, float]], seed: int = 0) -> np.ndarray:
+    """キットの音に似せた音: 打点（`SAMPLE_LEAD_SEC`）から、減衰する雑音。`bursts` は、足す音の（打点からの秒, 大きさ）。"""
+    from drumeval.extract import SAMPLE_LEAD_SEC
+
+    rng = np.random.default_rng(seed)
+    x = 1e-5 * rng.standard_normal(int(seconds * sr))
+    for t, gain in [(0.0, 1.0), *bursts]:
+        a = int(round((SAMPLE_LEAD_SEC + t) * sr))
+        n = min(int(0.24 * sr), x.size - a)
+        x[a : a + n] += gain * rng.standard_normal(n) * np.exp(-np.arange(n) / (0.03 * sr))
+    return x
+
+
+def test_second_onset_finds_an_audible_second_sound_in_a_kit_sample():
+    """キットの音の中の 2 つ目の音の立ち上がり: 聞こえる大きさで、打点から 60 ms より後、音の終わりの 20 ms より前のものだけ。"""
+    from drumeval.extract import second_onset_sec
+
+    sr = 22050
+    assert second_onset_sec(_noise_sample(sr, 0.4, []), sr) is None  # 打が 1 つだけ
+    pos = second_onset_sec(_noise_sample(sr, 0.4, [(0.2, 0.5)]), sr)
+    assert pos is not None and abs(pos - 0.2) < 0.01  # 打点から 0.2 秒の所の、半分の大きさの音。位置は、打点からの秒
+    assert second_onset_sec(_noise_sample(sr, 0.4, [(0.2, 0.03)]), sr) is None  # 小さい音（−30 dB）は、数えない
+    assert second_onset_sec(_noise_sample(sr, 0.4, [(0.2, 0.03)]), sr, floor_db=40.0) is not None  # 大きさの下限を下げれば、見つかる
+    assert second_onset_sec(_noise_sample(sr, 0.4, [(0.03, 0.8)]), sr) is None  # 打点から 60 ms 以内は、最初の打のうち
+    assert second_onset_sec(_noise_sample(sr, 0.4, [(0.39, 0.8)]), sr) is None  # 音の終わりの 20 ms は、見ない
+    first = second_onset_sec(_noise_sample(sr, 0.6, [(0.2, 0.5), (0.4, 0.9)]), sr)
+    assert first is not None and abs(first - 0.2) < 0.01  # いくつもあれば、最初のもの
+    assert second_onset_sec(_noise_sample(sr, 0.05, []), sr) is None  # 短い音
+    assert second_onset_sec(np.zeros(int(0.4 * sr)), sr) is None  # 無音
+
+
+def test_double_sounding_hits_counts_hits_that_play_a_sample_with_a_second_sound():
+    """「2 つ鳴る打」: 中に 2 つ目の音があるキットの音が当たり、次の同じ種類の打で止まる前に、それが鳴る打だけを数える（スネアとハイハット）。"""
+    from drumeval.extract import Kit, Layer, double_sounding_hits
+
+    sr = 22050
+    single, double = _noise_sample(sr, 0.4, []), _noise_sample(sr, 0.4, [(0.2, 0.5)])  # 2 つ目の音は、打点から 0.2 秒
+
+    def layer() -> Layer:  # 小さい音に、2 つ目の音がある。大きい音は、打が 1 つ
+        out = Layer(1, 127)
+        for a, peak, t in ((double, -20.0, 1.0), (single, -6.0, 2.0)):
+            out.samples.append(a)
+            out.peaks_db.append(peak)
+            out.source_times.append(t)
+        return out
+
+    kit = Kit(sr, {c: [layer()] for c in ("hihat", "snare", "kick", "cymbal")}, {})
+    for c in kit.parts:
+        kit.level_range[c] = (-20.0, -6.0)
+
+    def hits_of(cls: str) -> list[Hit]:
+        return [
+            Hit(0.00, cls, 1),    # 2 つ目のある音。次の打まで 0.15 秒 ＝ 2 つ目の音（0.2 秒）の前に止まる → 数えない
+            Hit(0.15, cls, 1),    # 同じ音。次の打まで 0.85 秒 → 2 つ鳴る
+            Hit(1.00, cls, 127),  # 打が 1 つの音 → 間隔が長くても、数えない
+            Hit(3.00, cls, 1),    # 最後の打。次の打の代わりに、音の終わりまでの長さで見る
+        ]
+
+    hits = hits_of("hihat_closed") + hits_of("kick")
+    assert double_sounding_hits(hits, kit, 3.15) == {"hihat": (1, 4)}  # キックは、数えない種類。スネアは、打が無い
+    assert double_sounding_hits(hits, kit, 4.0) == {"hihat": (2, 4)}  # 音の終わりまでが長ければ、最後の打も 2 つ鳴る
+    assert double_sounding_hits(hits_of("snare"), kit, 3.15) == {"snare": (1, 4)}
+    assert double_sounding_hits(hits, kit, 3.15, classes=("kick",)) == {"kick": (1, 4)}  # 種類は、頼めば変えられる
+    # 次の打で止めない種類（シンバル）は、間隔が短くても、2 つ目の音が鳴る
+    assert double_sounding_hits(hits_of("crash"), kit, 3.15, classes=("cymbal",)) == {"cymbal": (3, 4)}
+    assert double_sounding_hits([], kit, 3.15) == {}
+
+
 def test_onset_lag_margin_keeps_the_midi_position_unless_another_is_clearly_better():
     """位置のずれの診断: 少しだけ相関の高い別の位置（低い音の周期ぶん滑った位置など）には動かさない。本当にずれた音は動かす。"""
     from drumeval.extract import _onset_lag

@@ -1001,6 +1001,85 @@ def short_ringing_hits(hits: list[Hit], kit: Kit, duration: float, margin_sec: f
     return out
 
 
+DOUBLE_SOUND_CLASSES = ("snare", "hihat")  # 「2 つ鳴る打」を数える種類（下の `double_sounding_hits`）
+SECOND_ONSET_MIN_SEC = 0.06  # 2 つ目の立ち上がりは、打点から、これより後で探す（最初の打の立ち上がりを拾わない）
+SECOND_ONSET_END_SEC = 0.02  # 音の終わりの、これより手前まで
+RISE_AFTER_SEC, RISE_BEFORE_SEC = 0.005, 0.015  # 立ち上がりを測る窓（後、前）
+
+
+def rise_curve_db(x: np.ndarray, sr: int, ref_db: float) -> np.ndarray:
+    """各サンプルの「立ち上がり」（dB）: その後 5 ms の平均パワー ÷ その前 15 ms の平均パワー。
+
+    分母と分子に、`ref_db`（その音の打の大きさ。dBFS）より 60 dB 小さい音のパワーを足す（無音どうしの比で、大きい値が出ないように）。
+    """
+    x = np.asarray(x, dtype=np.float64)
+    n_after, n_before = max(int(RISE_AFTER_SEC * sr), 1), max(int(RISE_BEFORE_SEC * sr), 1)
+    cum = np.concatenate([[0.0], np.cumsum(x * x)])
+    n = np.arange(x.size)
+    after = (cum[np.minimum(n + n_after, x.size)] - cum[n]) / n_after
+    before = (cum[n] - cum[np.maximum(n - n_before, 0)]) / n_before
+    floor = 10.0 ** ((ref_db - 60.0) / 10.0)
+    return 10.0 * np.log10((after + floor) / (before + floor))
+
+
+def second_onset_sec(sample: np.ndarray, sr: int, rise_db: float = 9.0, floor_db: float = 20.0) -> float | None:
+    """キットの音（切り出した音。打点の `SAMPLE_LEAD_SEC` 前から始まる）の中の、2 つ目の音の立ち上がりの位置（打点からの秒）。無ければ None。
+
+    立ち上がり（`rise_curve_db`）が `rise_db` 以上で、そこから 20 ms の最大値が、音の最大値より `floor_db` 以上小さくない所の、最初のもの。
+    音だけで見る（正解が要らない）。見つかるのは、採譜が取りこぼした同じ種類の打のほか、ほかの種類の打の漏れや、分離で残った伴奏の音。
+    """
+    x = np.asarray(sample, dtype=np.float64)
+    lo, hi = int((SAMPLE_LEAD_SEC + SECOND_ONSET_MIN_SEC) * sr), x.size - int(SECOND_ONSET_END_SEC * sr)
+    if hi - lo < int(0.005 * sr):
+        return None
+    peak = float(np.max(np.abs(x))) + 1e-12
+    ratio = rise_curve_db(x, sr, 20.0 * np.log10(peak))
+    win = int(0.02 * sr)
+    level = peak * 10.0 ** (-floor_db / 20.0)
+    for k in np.flatnonzero(ratio[lo:hi] >= rise_db) + lo:
+        if np.max(np.abs(x[k : k + win])) >= level:
+            return (k + int(np.argmax(ratio[k : min(k + win, hi)]))) / sr - SAMPLE_LEAD_SEC  # その近くで、立ち上がりが最も大きい所
+    return None
+
+
+def double_sounding_hits(hits: list[Hit], kit: Kit, duration: float, margin_sec: float = 0.02,
+                         classes: tuple[str, ...] = DOUBLE_SOUND_CLASSES) -> dict[str, tuple[int, int]]:
+    """「2 つ鳴る打」を数える。種類 → (2 つ鳴る打の数, その種類の打の数)。
+
+    `render_midi`（プラグインの鳴らし方）で、中に 2 つ目の音の立ち上がり（`second_onset_sec`）があるキットの音が当たり、次の同じ種類の打で
+    止まる前に、それが鳴る打（次の打までの間隔が、2 つ目の立ち上がりの位置より `margin_sec` 以上長い）。1 回叩いた所で、2 つ鳴る。
+    キットと打点だけで数える（正解が要らない）ので、区分 A でも数えられる。音の選び方は `short_ringing_hits` と同じ。
+
+    数えるのは、スネアとハイハットだけ。キック・タム・シンバルは、この見つけ方が、正解から数えた数（中に、採譜が取りこぼした同じ種類の打が
+    ある音が当たる打）と合わない（キックは、打が 1 つだけの音の 4〜5 割で、低い音の波の山を、立ち上がりとして拾う）。
+    ハイハットは、正解から数えた数と、曲ごとの順位相関が 0.78（クラウドの 68 曲）。スネアは、合わない（0.15）: 見つかる立ち上がりの 9 割は、
+    本当の打の位置だが、半分は、ほかの種類の打の漏れで、スネアの取りこぼしの方は、ほとんどが、音に残っていない。どちらの種類でも、数えて
+    いるのは「キットの音の中の、聞こえる大きさの 2 つ目の音」で、「取りこぼした打」そのものではない。
+    `docs/phase0/結果/2026-12-24_採譜の2段目_ハイハットの取りこぼし.md` の 13。
+    """
+    sr = kit.sr
+    out: dict[str, tuple[int, int]] = {}
+    for cls in kit.parts:
+        if cls not in classes:
+            continue
+        pool = sorted(((smp, peak) for smp, peak, _ in kit.all_samples(cls)), key=lambda t: t[1])
+        own = sorted((h for h in hits if to_coarse(h.cls) == cls), key=lambda h: h.time)
+        if not pool or not own:
+            continue
+        peaks = np.array([p for _, p in pool])
+        rng_db = kit.level_range.get(cls) or level_range_for(peaks)
+        second = [second_onset_sec(smp, sr) for smp, _ in pool]
+        n_double = 0
+        for k, h in enumerate(own):
+            j = int(np.argsort(np.abs(peaks - level_for_velocity(h.velocity, rng_db)), kind="stable")[0])
+            if second[j] is None:
+                continue
+            room = (own[k + 1].time if k + 1 < len(own) else duration) - h.time
+            n_double += bool(cls not in CHOKE_CLASSES or room > second[j] + margin_sec)
+        out[cls] = (n_double, len(own))
+    return out
+
+
 def estimate_velocities(hits: list[Hit], segments_or_peaks: dict[str, list[tuple[float, float]]] | None, x: np.ndarray, sr: int) -> list[Hit]:
     """打点ごとの立ち上がりの大きさ（打点から 20 ms のピーク）を、種類ごとの分布で 1〜127 に割り当てる（計画書 3.2）。
 

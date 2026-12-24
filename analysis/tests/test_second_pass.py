@@ -132,13 +132,24 @@ def test_run_eval_second_pass_recovers_missed_hihats(tmp_path):
     n_truth = sum(1 for h in truth if h.cls.startswith("hihat"))
     n_first = int(dict((t[:2], t[2:]) for t in row0["推定の打（種類別）"].split())["hi"])
     assert n_first < n_truth - 4  # 1 段目は、取りこぼす
-    assert row0["2 段目で足した打（--second-pass）"] == "" and "採譜の 2 段目" not in md0
+    assert row0["2 段目で足した打（--second-pass）"] == "" and "で足した打:" not in md0
     assert row1["推定の打（種類別）"] == row0["推定の打（種類別）"] and row1["M0-1"] == row0["M0-1"]  # 採譜の打は、そのまま
     assert row1["推定"] == row0["推定"] + "、2 段目 hihat"
-    n_added = int(row1["2 段目で足した打（--second-pass）"].removeprefix("hi"))
-    assert n_added >= 5 and f"で足した打: {n_added}**" in md1
+    # 表の欄は「hi10（ほかの種類の打と同時 10）」の形。ここで取りこぼすのは、キック・スネアと重なる打なので、足した打の全部が「同時」
+    cell = row1["2 段目で足した打（--second-pass）"]
+    n_added = int(cell.removeprefix("hi").split("（")[0])
+    assert n_added >= 5 and cell == f"hi{n_added}（ほかの種類の打と同時 {n_added}）"
+    assert f"で足した打: {n_added}**（1 曲。そのうち、ほかの種類の採譜の打と同時 ＝ 30 ms 以内のものが {n_added}、どの打からも離れたものが 0）" in md1
     assert f_midi(row1)["hi"] > f_midi(row0)["hi"] + 0.03 and f_midi(row1)["hi"] > 0.97, (f_midi(row0), f_midi(row1))
     assert f_midi(row1)["ki"] == f_midi(row0)["ki"] and f_midi(row1)["sn"] == f_midi(row0)["sn"]  # ほかの種類の打は、動かない
+    # 「2 つ鳴る打」（音だけで数える。`extract.double_sounding_hits`）: 取りこぼした打は、前の打のキットの音の中で鳴っている。足すと、無くなる
+    def doubles(row: dict[str, str]) -> dict[str, tuple[int, int]]:
+        return {t[:2]: (int(t[2:].split("/")[0]), int(t[2:].split("/")[1])) for t in row["2 つ鳴る打／打（MIDI だけ。スネアとハイハット）"].split()}
+
+    assert set(doubles(row0)) == {"sn", "hi"} and doubles(row0)["hi"][1] == n_first and doubles(row1)["hi"][1] == n_first + n_added
+    assert doubles(row0)["hi"][0] >= 3 and doubles(row1)["hi"][0] == 0 and doubles(row0)["sn"][0] == 0, (doubles(row0), doubles(row1))
+    double_line = next(ln for ln in md0.splitlines() if ln.startswith("- MIDI だけで鳴らしたときの「2 つ鳴る打」"))
+    assert f"hihat {doubles(row0)['hi'][0]}／{n_first}（" in double_line and "snare 0／" in double_line and "kick" not in double_line
     # まとめの行: MIDI にする打の数（足した後）。採譜の打の行は、足す前のまま
     midi_line = next(ln for ln in md1.splitlines() if "**MIDI にする打**" in ln)
     est_line = next(ln for ln in md1.splitlines() if ln.startswith("- 正解に対する、打をまとめた数"))
@@ -152,3 +163,18 @@ def test_run_eval_second_pass_recovers_missed_hihats(tmp_path):
     r = subprocess.run([sys.executable, str(tools / "run_eval.py"), str(tmp_path / "stems"), "--parts", "nmfd", "--second-pass", "hihat"],
                        capture_output=True, text=True)
     assert r.returncode != 0 and "--second-pass" in r.stderr  # モデルが無い
+
+
+def test_added_with_other_class_counts_hits_at_the_time_of_another_class():
+    from drumeval.second_pass import SAME_TIME_SEC, added_with_other_class
+
+    hits = [Hit(1.0, "snare"), Hit(2.0, "kick"), Hit(3.0, "hihat_closed"), Hit(4.0, "tom_high")]
+    added = [
+        Hit(1.0 + SAME_TIME_SEC - 0.001, "hihat"),  # スネアと同時
+        Hit(2.0 - SAME_TIME_SEC + 0.001, "hihat"),  # キックと同時（前の側）
+        Hit(3.0 + 0.01, "hihat"),  # 同じ種類の打の近くは、数えない
+        Hit(4.0 + SAME_TIME_SEC + 0.001, "hihat"),  # 幅の外
+        Hit(5.0, "hihat"),  # どの打からも離れている
+    ]
+    assert added_with_other_class(added, hits) == 2
+    assert added_with_other_class([], hits) == 0 and added_with_other_class(added, []) == 0
