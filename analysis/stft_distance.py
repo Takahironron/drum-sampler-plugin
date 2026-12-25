@@ -26,6 +26,12 @@ def load_mono(path: str, target_sr: int | None) -> tuple[np.ndarray, int]:
     import soundfile as sf
 
     x, sr = sf.read(path, dtype="float64", always_2d=True)
+    # 浮動小数点の形式のファイルには、書き出しに失敗した音で、数でない値（NaN、無限大）が入っていることがある。そのまま通すと、
+    # 解析も距離も、数でない値になる（C++ は、エラー無しで、全部の音が無音のキットを書いた。2026-12-25）。読む所で断る
+    # （C++ の `readMono`・`readStemAudio`・`KitModel::loadFromJson` も、同じ所で断る ＝ `plugin/Source/AudioFileChecks.h`）
+    bad = int(x.size - np.count_nonzero(np.isfinite(x)))
+    if bad:
+        raise ValueError(f"音声ファイルに、数でない値（NaN や無限大）が {bad} 個入っている（書き出しに失敗した音。元の道具で、書き出し直す）: {path}")
     x = x.mean(axis=1)
     if target_sr is not None and sr != target_sr:
         n_new = int(round(x.size * target_sr / sr))

@@ -1,5 +1,6 @@
 #include "StemAudio.h"
 
+#include "AudioFileChecks.h"
 #include "StemAnalysis.h"
 #include "Text.h"
 
@@ -16,7 +17,7 @@ namespace drum
         std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
         if (reader == nullptr)
         {
-            error = utf8 ("音声ファイルを読めない（WAV、AIFF、FLAC などに対応）: ") + file.getFullPathName();
+            error = unreadableAudioMessage() + file.getFullPathName();
             return nullptr;
         }
         const int channels = juce::jmin (2, (int) reader->numChannels);
@@ -43,6 +44,7 @@ namespace drum
         stem->peakMax.assign ((size_t) numPeaks, 0.0f);
 
         constexpr int blockSize = 1 << 16; // peakBlock の倍数
+        juce::int64 nonFinite = 0; // 数でない値（NaN、無限大）の数。「元のステム」は、サンプルをそのまま出すので、1 つでもあれば断る（AudioFileChecks.h）
         for (juce::int64 pos = 0; pos < length; pos += blockSize)
         {
             if (shouldStop != nullptr && shouldStop())
@@ -53,6 +55,8 @@ namespace drum
                 error = utf8 ("音声ファイルを途中までしか読めない: ") + file.getFullPathName();
                 return nullptr;
             }
+            for (int ch = 0; ch < channels; ++ch)
+                nonFinite += countNonFinite (stem->audio.getReadPointer (ch, (int) pos), n);
             // 波形の表: チャンネルの平均の、最小と最大
             const float* const left = stem->audio.getReadPointer (0, (int) pos);
             const float* const right = channels > 1 ? stem->audio.getReadPointer (1, (int) pos) : left;
@@ -70,6 +74,11 @@ namespace drum
                 stem->peakMin[index] = lo;
                 stem->peakMax[index] = hi;
             }
+        }
+        if (nonFinite > 0)
+        {
+            error = nonFiniteMessage (nonFinite) + file.getFullPathName();
+            return nullptr;
         }
         return stem;
     }

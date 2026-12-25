@@ -105,6 +105,7 @@ set(DRUM_PLUGIN_SOURCES
     Source/AnalysisJob.h
     Source/AnalysisPage.cpp
     Source/AnalysisPage.h
+    Source/AudioFileChecks.h
     Source/BuiltInSounds.cpp
     Source/BuiltInSounds.h
     Source/Handoff.h

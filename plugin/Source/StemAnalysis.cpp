@@ -3,6 +3,7 @@
 #include "Analysis/AnalysisFile.h"
 #include "Analysis/Analyzer.h"
 #include "Analysis/OnnxRuntimeLoader.h"
+#include "AudioFileChecks.h"
 #include "Text.h"
 
 #include <algorithm>
@@ -106,7 +107,7 @@ namespace drum
         std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
         if (reader == nullptr)
         {
-            error = utf8 ("音声ファイルを読めない（WAV、AIFF、FLAC などに対応）: ") + file.getFullPathName();
+            error = unreadableAudioMessage() + file.getFullPathName();
             return false;
         }
         const int numChannels = static_cast<int> (reader->numChannels);
@@ -134,6 +135,7 @@ namespace drum
         for (int ch = 0; ch < numChannels; ++ch)
             channels[static_cast<size_t> (ch)] = block.data() + static_cast<size_t> (ch) * blockSize;
         const bool isFloat = reader->usesFloatingPointData;
+        juce::int64 nonFinite = 0; // 数でない値（NaN、無限大）の数。浮動小数点の形式にだけ、ありうる（AudioFileChecks.h）
         for (juce::int64 pos = 0; pos < numSamples; pos += blockSize)
         {
             const int n = static_cast<int> (std::min<juce::int64> (blockSize, numSamples - pos));
@@ -152,6 +154,7 @@ namespace drum
                     {
                         float value;
                         std::memcpy (&value, source + i, sizeof (value)); // 浮動小数点の形式は、同じ場所に float の bit の並びが入る
+                        nonFinite += isNonFinite (value) ? 1 : 0;
                         dest[i] += static_cast<double> (value);
                     }
                 }
@@ -161,6 +164,11 @@ namespace drum
                         dest[i] += static_cast<double> (source[i]) / 2147483648.0;
                 }
             }
+        }
+        if (nonFinite > 0) // そのまま解析すると、エラー無しで、全部の音が無音のキットになる（Python の load_mono も、ここで断る）
+        {
+            error = nonFiniteMessage (nonFinite) + file.getFullPathName();
+            return false;
         }
         if (numChannels > 1)
             for (auto& v : mono) // チャンネルの平均（Python の load_mono と同じ）

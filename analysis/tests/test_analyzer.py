@@ -131,6 +131,33 @@ def test_analyze_stem_cli_with_the_transcription_model(tmp_path):
     assert r.returncode != 0 and "--model" in r.stderr
 
 
+def test_audio_with_values_that_are_not_numbers_is_refused(tmp_path):
+    """NaN や無限大の入った float の WAV は、読む所で断る（解析すると、全部の音が、数でない値になる。C++ も、同じ所で断る）。"""
+    import pytest
+    import soundfile as sf
+
+    from stft_distance import load_mono
+
+    x, _ = _stem()
+    for name, value, n in (("nan", np.nan, 3), ("inf", np.inf, 1), ("minus_inf", -np.inf, 2)):
+        bad = x.astype(np.float32)
+        bad[1000 : 1000 + n] = value
+        sf.write(tmp_path / f"{name}.wav", bad, SR, subtype="FLOAT")
+        with pytest.raises(ValueError, match=f"数でない値（NaN や無限大）が {n} 個"):
+            load_mono(str(tmp_path / f"{name}.wav"), None)
+    stereo = np.stack([x, x], axis=1).astype(np.float32)
+    stereo[500, 1] = np.nan  # 片方のチャンネルだけでも、断る（平均すると、モノラルの音も、数でない値になる）
+    sf.write(tmp_path / "stereo.wav", stereo, SR, subtype="FLOAT")
+    with pytest.raises(ValueError, match="1 個"):
+        load_mono(str(tmp_path / "stereo.wav"), None)
+    sf.write(tmp_path / "loud.wav", (8.0 * x).astype(np.float32), SR, subtype="FLOAT")  # ±1 を超える値は、数なので、読む
+    y, sr = load_mono(str(tmp_path / "loud.wav"), None)
+    assert sr == SR and np.isfinite(y).all() and np.max(np.abs(y)) > 1.0
+    out = tmp_path / "kit"
+    r = subprocess.run([sys.executable, str(SCRIPT), str(tmp_path / "nan.wav"), str(out), "--hits", str(tmp_path / "none.csv")], capture_output=True, text=True)
+    assert r.returncode == 1 and "数でない値" in r.stderr and "Traceback" not in r.stderr and not out.exists()
+
+
 def test_kit_samples_come_from_hits_that_do_not_overlap_other_drums(tmp_path):
     """スネアと同時に鳴るハイハットからは、代表音を取らない（取り出した音の大半がスネアになる）。"""
     from tests.test_pipeline import _rock_pattern

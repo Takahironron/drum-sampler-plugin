@@ -46,6 +46,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -1226,6 +1227,34 @@ namespace
             p->setStemFile (work.getChildFile ("not_audio.wav"));
             pumpUntil ([&p] { return ! p->stemLoading(); });
             check (p->stemAudio() == nullptr && p->stemMessage().isNotEmpty(), "音声でないファイルは断る: " + text (p->stemMessage()));
+
+            // 数でない値（NaN、無限大）の入った float の WAV: 「元のステム」もキットの音も、サンプルをそのまま鳴らすので、読み込まない
+            auto nanBuffer = makeStem (2.0, sampleRate, 2, 78);
+            nanBuffer.setSample (1, 1000, std::numeric_limits<float>::quiet_NaN());
+            nanBuffer.setSample (0, 2000, std::numeric_limits<float>::infinity());
+            const auto nanFile = work.getChildFile ("nan.wav");
+            const bool wroteNanStem = writeWav (nanFile, nanBuffer, sampleRate, 32);
+            p->setStemFile (nanFile);
+            pumpUntil ([&p] { return ! p->stemLoading(); });
+            check (wroteNanStem && p->stemAudio() == nullptr && p->stemMessage().contains (drum::utf8 ("数でない値（NaN や無限大）が 2 個")),
+                   "数でない値の入ったステムは断る: " + text (p->stemMessage()));
+            auto loudBuffer = makeStem (2.0, sampleRate, 2, 79);
+            loudBuffer.applyGain (8.0f); // ±1 を超える値は、数なので、読む
+            const auto loudFile = work.getChildFile ("loud.wav");
+            const bool wroteLoudStem = writeWav (loudFile, loudBuffer, sampleRate, 32);
+            p->setStemFile (loudFile);
+            pumpUntil ([&p] { return ! p->stemLoading(); });
+            check (wroteLoudStem && p->stemAudio() != nullptr && p->stemMessage().isEmpty(), "±1 を超える値のステムは、読む: " + text (p->stemMessage()));
+            const auto nanKitJson = writeTestKit (work.getChildFile ("nan_kit"));
+            juce::AudioBuffer<float> nanTone (1, 2048);
+            nanTone.clear();
+            nanTone.setSample (0, 100, std::numeric_limits<float>::quiet_NaN());
+            const bool wroteNanTone = writeWav (nanKitJson.getSiblingFile (juce::String (tones[0].cls) + ".wav"), nanTone, sampleRate, 32);
+            const auto kitBefore = p->currentKit();
+            juce::String nanKitError;
+            const bool loadedNanKit = p->loadKit (nanKitJson, nanKitError);
+            check (wroteNanTone && ! loadedNanKit && nanKitError.contains (drum::utf8 ("数でない値（NaN や無限大）が 1 個")) && p->currentKit() == kitBefore,
+                   "数でない値の入ったキットの音は断る（前のキットのまま）: " + text (nanKitError));
 
             // 続けて選び直す: 最後に選んだものが残る。読み込みの途中で閉じても、待たされない
             const auto bigBuffer = makeStem (120.0, sampleRate, 2, 77);

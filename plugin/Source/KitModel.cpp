@@ -1,6 +1,7 @@
 #include "KitModel.h"
 
 #include "BuiltInSounds.h"
+#include "AudioFileChecks.h"
 #include "Text.h"
 
 #include <algorithm>
@@ -147,6 +148,14 @@ namespace kit
                     const int n = (int) reader->lengthInSamples;
                     juce::AudioBuffer<float> tmp ((int) reader->numChannels, n);
                     reader->read (&tmp, 0, n, 0, true, true);
+                    juce::int64 nonFinite = 0; // キットの音は、サンプルをそのまま鳴らすので、数でない値が 1 つでもあれば断る（AudioFileChecks.h）
+                    for (int ch = 0; ch < tmp.getNumChannels(); ++ch)
+                        nonFinite += drum::countNonFinite (tmp.getReadPointer (ch), n);
+                    if (nonFinite > 0)
+                    {
+                        error = drum::nonFiniteMessage (nonFinite) + file.getFullPathName();
+                        return false;
+                    }
                     s.buffer.setSize (1, n);
                     s.buffer.clear();
                     for (int ch = 0; ch < tmp.getNumChannels(); ++ch)

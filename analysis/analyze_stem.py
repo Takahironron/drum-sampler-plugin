@@ -49,7 +49,11 @@ def main(argv: list[str] | None = None) -> int:
     if not args.model and not args.hits:
         ap.error("--model（採譜モデル）か --hits（打点）のどちらかが要る")
 
-    x, sr = load_mono(args.wav, None)
+    try:
+        x, sr = load_mono(args.wav, None)
+    except ValueError as e:  # 数でない値（NaN、無限大）の入った音。C++ の `analyzeStem` と同じく、解析せずに断る
+        print(e, file=sys.stderr)
+        return 1
     x = x[int(args.start * sr) :]
     if args.seconds > 0:
         x = x[: int(args.seconds * sr)]

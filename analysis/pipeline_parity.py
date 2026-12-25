@@ -21,6 +21,9 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
   6 本目は、小さい音（−32 dBFS）のステムで、json に `input_level` を足したモデルの写しで解析する（採譜の前に入力の音量をそろえる経路。
   2026-12-20。キットの音は、元の音量のまま切り出される）。
   7 本目は、json の `features` に `log_scale` を足したモデルの写しで解析する（対数メルの床の高さ。v7 からのモデルの形。2026-12-23）。
+- 断るステムが 1 本: 数でない値（NaN、無限大）の入った 32 bit 浮動小数点の WAV（書き出しに失敗した音）。Python（`load_mono`）も
+  C++（`readMono`）も、読む所で、同じ数を数えて断り、結果のフォルダを作らない（`run` だけが確かめる。2026-12-25。そのまま解析すると、
+  C++ は、エラー無しで、全部の音が無音のキットを書いていた）。
 - ステムと結果は、名前に日本語の入ったフォルダに置く（Windows で、日本語のパスをそのまま扱えることも確かめる）。
 - `--stems-dir data/egmd_stems`（`drums.wav` のあるフォルダの集まり）を付けると、本物の録音でも比べる
   （`--max-stems` 本、頭から `--stem-seconds` 秒）。
@@ -39,6 +42,8 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from analyze_parity import compare_kit_folders, compare_result_files  # noqa: E402
@@ -55,6 +60,10 @@ SYNTH_STEMS = (("mono_44100", "PCM_16", 16.0, "wav"), ("stereo_48000", "PCM_24",
 LEVEL_STEM = ("quiet_mono_44100", "mono_44100", "PCM_24", 8.0, "wav", 0.05)
 # 対数メルの床の高さの経路のステム（同じ形）。モデルは、json の features に log_scale を足した写し
 SCALE_STEM = ("wide_stereo_48000", "stereo_48000", "PCM_16", 8.0, "wav", 0.3)
+# 断るステム: 名前、元にする合成のステム、秒。数でない値を、左に NaN を 2 個、右に無限大を 1 個、置く（数えるのは、チャンネルごとの値）
+REFUSED_STEM = ("not_numbers_stereo_48000", "stereo_48000", 4.0)
+REFUSED_COUNT = 3
+REFUSED_TEXT = "数でない値"
 
 
 def python_reference(wav: Path, model: Path, out_dir: Path) -> dict:
@@ -106,12 +115,31 @@ def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_ste
             x = x[: int(stem_seconds * sr)]
             sf.write(folder / f"{d.name}.wav", x, sr, subtype=subtype)
             stems.append({"name": d.name, "file": f"{d.name}.wav", "subtype": subtype, "channels": int(x.shape[1])})
+    # 数でない値の入ったステム: Python は、読む所で断る（C++ が断ることは、run が確かめる）
+    name, base, seconds = REFUSED_STEM
+    x, sr = make_stem(base, seconds, seed + 135)
+    x = np.asarray(x, dtype=np.float32)
+    x[1000:1002, 0] = np.nan
+    x[5000, 1] = np.inf
+    sf.write(folder / f"{name}.wav", x, sr, subtype="FLOAT")
+    try:
+        load_mono(str(folder / f"{name}.wav"), None)
+    except ValueError as e:
+        if REFUSED_TEXT not in str(e) or f"{REFUSED_COUNT} 個" not in str(e):
+            print(f"{name}: Python が断った文に、数でない値の数（{REFUSED_COUNT} 個）が無い: {e}")
+            return 1
+        print(f"書き出した: {name}.wav（数でない値が {REFUSED_COUNT} 個）、Python: 読む所で断る")
+    else:
+        print(f"{name}: Python が、数でない値の入った音を、断らずに読んだ")
+        return 1
+    refused = [{"name": name, "file": f"{name}.wav", "count": REFUSED_COUNT}]
     for stem in stems:
         info = python_reference(folder / stem["file"], Path(stem.get("model") or model), folder / f"python_{stem['name']}")
         stem.update(info)
         print(f"書き出した: {stem['file']}（{info['seconds']:.1f} 秒、{info['sr']} Hz、{stem['channels']} ch、{stem['subtype']}）、"
               f"Python: 打 {info['hits']}、キットの音 {info['kit']}、所要 {info['elapsed']:.1f} 秒")
-    (work / "pipeline_stems.json").write_text(json.dumps({"model": str(model), "stems": stems}, ensure_ascii=False, indent=2), encoding="utf-8")
+    (work / "pipeline_stems.json").write_text(json.dumps({"model": str(model), "stems": stems, "refused": refused}, ensure_ascii=False, indent=2),
+                                              encoding="utf-8")
     return 0
 
 
@@ -161,7 +189,28 @@ def cmd_run(work: Path, model: Path, tool: Path, seed: int, stems_dir: Path | No
         if r.returncode != 0:
             print(f"{tool.name} が失敗した（{name}、終了コード {r.returncode}）")
             return 1
+    for stem in json.loads((work / "pipeline_stems.json").read_text(encoding="utf-8"))["refused"]:
+        problem = refusal_problem(tool, folder / stem["file"], folder / f"cpp_{stem['name']}", model, stem["count"])
+        if problem:
+            print(f"{stem['file']}: {problem}")
+            return 1
+        print(f"{stem['file']}: Python も C++ も、読む所で断る（数でない値が {stem['count']} 個）")
     return cmd_check(work)
+
+
+def refusal_problem(tool: Path, wav: Path, out_dir: Path, model: Path, count: int) -> str:
+    """数でない値の入ったステムを、C++ のプログラムが断るか（断るなら空の文字列。断らないなら、何が違うか）。"""
+    import subprocess
+
+    r = subprocess.run([str(tool), str(wav), str(out_dir), "--model", str(model)], capture_output=True)
+    said = r.stderr.decode("utf-8", errors="replace")  # C++ は、Windows でも UTF-8 で書く（Tools/Console.h）
+    if r.returncode == 0:
+        return f"{tool.name} が、数でない値の入った音を、断らずに解析した"
+    if REFUSED_TEXT not in said or f"{count} 個" not in said:
+        return f"{tool.name} が断った文に、数でない値の数（{count} 個）が無い（終了コード {r.returncode}）: {said.strip()[:300]}"
+    if (out_dir / "kit.json").exists():
+        return f"{tool.name} が、断ったのに、キットを書いた"
+    return ""
 
 
 def cpu_name() -> str:
