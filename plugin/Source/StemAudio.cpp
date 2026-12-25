@@ -6,12 +6,20 @@
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace drum
 {
-    std::shared_ptr<const StemAudio> readStemAudio (const juce::File& file, juce::String& error, const std::function<bool()>& shouldStop)
+    /** readStemAudio の中身。メモリの確保に失敗すると、std::bad_alloc を投げる。 */
+    static std::shared_ptr<const StemAudio> readStemAudioOrThrow (const juce::File& file, juce::String& error, const std::function<bool()>& shouldStop)
     {
         error = {};
+        // 付属の塊の長さを、読み手を作る前に確かめる（読み手は、書いてある長さの通りに確保して、確かめずに読む。AudioFileChecks.h の 4）
+        if (const auto chunkProblem = audioChunkProblem (file); chunkProblem.isNotEmpty())
+        {
+            error = chunkProblem + file.getFullPathName();
+            return nullptr;
+        }
         juce::AudioFormatManager formats;
         formats.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
@@ -20,18 +28,17 @@ namespace drum
             error = unreadableAudioMessage() + file.getFullPathName();
             return nullptr;
         }
-        const int channels = juce::jmin (2, (int) reader->numChannels);
-        const juce::int64 length = reader->lengthInSamples;
-        if (channels <= 0 || length <= 0 || reader->sampleRate <= 0.0)
+        // ヘッダーの言う形を、確保の前に確かめる（長すぎるファイルも、ここで断る。AudioFileChecks.h の 3）
+        if (const auto problem = audioShapeProblem (*reader, maxStemSeconds); problem.isNotEmpty())
         {
-            error = utf8 ("音が入っていない: ") + file.getFullPathName();
+            error = problem + file.getFullPathName();
             return nullptr;
         }
-        const double seconds = (double) length / reader->sampleRate;
-        if (seconds > maxStemSeconds)
+        const int channels = juce::jmin (2, (int) reader->numChannels);
+        const juce::int64 length = reader->lengthInSamples;
+        if (channels <= 0 || length <= 0)
         {
-            error = utf8 ("長すぎる（") + juce::String (seconds / 60.0, 1) + utf8 (" 分。") + juce::String (maxStemSeconds / 60.0, 0) + utf8 (" 分まで）: ")
-                    + file.getFullPathName();
+            error = utf8 ("音が入っていない: ") + file.getFullPathName();
             return nullptr;
         }
 
@@ -81,6 +88,21 @@ namespace drum
             return nullptr;
         }
         return stem;
+    }
+
+    std::shared_ptr<const StemAudio> readStemAudio (const juce::File& file, juce::String& error, const std::function<bool()>& shouldStop)
+    {
+        // 確保に失敗したら、断る（受け止めないと、裏のスレッドから例外が出て、DAW ごと落ちる。JUCE の読み手も、ヘッダーの中の
+        // 大きさの通りに確保することがある。AudioFileChecks.h の 3）
+        try
+        {
+            return readStemAudioOrThrow (file, error, shouldStop);
+        }
+        catch (const std::bad_alloc&)
+        {
+            error = outOfMemoryMessage() + file.getFullPathName();
+            return nullptr;
+        }
     }
 
     StemLoader::StemLoader() : juce::Thread ("DrumSampler stem loader")

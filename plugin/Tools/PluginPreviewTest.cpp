@@ -25,14 +25,22 @@
 //  14. 音を鳴らす処理（processBlock）の中で、メモリを確保も解放もしない（glibc の Linux だけ）
 //  15. 画面（`--snapshots` のとき）: タブ、再生・停止と位置、A/B ボタン、打点のレーン（選ぶ・なぞって動かす・足す・消す・拡大）、
 //      詳細欄（種類・時刻・強さ、元に戻す・やり直す・解析の結果に戻す）、MIDI の保存、キットの画面（パッドと、強さ別の音の一覧）
+//  16. 壊れたファイルは、落ちずに断る: kit.json（配列、parts の形、深い入れ子、多すぎる項目、空）、キットの音とステムのヘッダー
+//      （桁外れのチャンネル数・長さ・サンプリング周波数、負の長さ、付属の塊の長さ）、mix.json・source.json・採譜モデルの json（深い
+//      入れ子、配列）、hits.mid（テンポの変わり目が多すぎる、終わりの無い音、大きすぎる）。kit.json の数でない値（ピーク、強さの範囲）は
+//      使わず、音は、書いていないキットと同じ（差 0）。状態やパラメータの数でない値は、音に出ない。わざと作った状態（深い入れ子、
+//      処理命令、DTD、コメント、ASCII でない字、多すぎる要素・属性）は、JUCE の XML の読み手に渡す前に断る
 //
 // メモリ検査（cmake -DDRUM_SANITIZE=ON）とスレッドの検査（-DDRUM_SANITIZE=thread）を付けたビルドでも通す（CI の Linux）。
 #include <juce_audio_utils/juce_audio_utils.h>
 
 #include "../Source/Analysis/MidiFile.h"
+#include "../Source/AudioFileChecks.h"
+#include "../Source/JsonFile.h"
 #include "../Source/PluginEditor.h"
 #include "../Source/PluginProcessor.h"
 #include "../Source/Preview.h"
+#include "../Source/StateXml.h"
 #include "../Source/StemAnalysis.h"
 #include "../Source/StemAudio.h"
 #include "../Source/Text.h"
@@ -139,6 +147,110 @@ namespace
         root->setProperty ("lead_sec", 0.002);
         const auto kitJson = folder.getChildFile ("kit.json");
         return kitJson.replaceWithText (juce::JSON::toString (juce::var (root))) ? kitJson : juce::File();
+    }
+
+    /** ヘッダーの数字を、言われた通りに書いた WAV（PCM。中身は、無音の 64 バイト）。壊れたファイルの確かめ用。
+        `rf64DataBytes` を渡すと、RF64 の形で書いて、データの長さ（64 bit）を、その値にする。 */
+    bool writeRawWav (const juce::File& file, int channels, int rate, int bits, juce::uint32 dataBytes, const juce::int64* rf64DataBytes = nullptr)
+    {
+        juce::MemoryOutputStream out;
+        const auto blockAlign = (juce::uint32) channels * (juce::uint32) bits / 8u;
+        if (rf64DataBytes != nullptr)
+        {
+            out.write ("RF64", 4);
+            out.writeInt (-1);
+            out.write ("WAVE", 4);
+            out.write ("ds64", 4);
+            out.writeInt (28);
+            out.writeInt64 (1000);           // RIFF の大きさ
+            out.writeInt64 (*rf64DataBytes); // データの長さ
+            out.writeInt64 (0);              // サンプルの数
+            out.writeInt (0);                // 表の長さ
+        }
+        else
+        {
+            out.write ("RIFF", 4);
+            out.writeInt (36 + 64);
+            out.write ("WAVE", 4);
+        }
+        out.write ("fmt ", 4);
+        out.writeInt (16);
+        out.writeShort (1);
+        out.writeShort ((short) (juce::uint16) channels);
+        out.writeInt (rate);
+        out.writeInt ((int) ((juce::uint32) rate * blockAlign));
+        out.writeShort ((short) (juce::uint16) blockAlign);
+        out.writeShort ((short) (juce::uint16) bits);
+        out.write ("data", 4);
+        out.writeInt ((int) dataBytes);
+        out.writeRepeatedByte (0, 64);
+        file.getParentDirectory().createDirectory();
+        return file.replaceWithData (out.getData(), out.getDataSize());
+    }
+
+    /** 16 bit・モノラル・44.1 kHz の WAV（中身は、0.25 の 64 サンプル）に、付属の塊を 1 つ、データの塊の前に足したもの。
+        塊の長さの欄には `statedBytes` を書き、中身は `bodyBytes` バイトの 0。壊れたファイルの確かめ用。 */
+    bool writeWavWithChunk (const juce::File& file, const char* chunkId, juce::uint32 statedBytes, int bodyBytes)
+    {
+        juce::MemoryOutputStream out;
+        const int padded = bodyBytes + (bodyBytes & 1);
+        out.write ("RIFF", 4);
+        out.writeInt (4 + (8 + 16) + (8 + padded) + (8 + 128));
+        out.write ("WAVE", 4);
+        out.write ("fmt ", 4);
+        out.writeInt (16);
+        out.writeShort (1);
+        out.writeShort (1);
+        out.writeInt (44100);
+        out.writeInt (88200);
+        out.writeShort (2);
+        out.writeShort (16);
+        out.write (chunkId, 4);
+        out.writeInt ((int) statedBytes);
+        out.writeRepeatedByte (0, (size_t) padded);
+        out.write ("data", 4);
+        out.writeInt (128);
+        for (int i = 0; i < 64; ++i)
+            out.writeShort (8192);
+        file.getParentDirectory().createDirectory();
+        return file.replaceWithData (out.getData(), out.getDataSize());
+    }
+
+    /** 16 bit・モノラル・44.1 kHz の AIFF（中身は、0.25 の 64 サンプル）に、INST の塊を、音の塊の前に足したもの。
+        塊の長さの欄には `statedBytes` を書き、中身は 20 バイトの 0。 */
+    bool writeAiffWithInst (const juce::File& file, juce::uint32 statedBytes)
+    {
+        juce::MemoryOutputStream out;
+        out.write ("FORM", 4);
+        out.writeIntBigEndian (4 + (8 + 18) + (8 + 20) + (8 + 8 + 128));
+        out.write ("AIFF", 4);
+        out.write ("COMM", 4);
+        out.writeIntBigEndian (18);
+        out.writeShortBigEndian (1);
+        out.writeIntBigEndian (64);
+        out.writeShortBigEndian (16);
+        const unsigned char rate44100[10] = { 0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0 }; // 80 bit の浮動小数点
+        out.write (rate44100, 10);
+        out.write ("INST", 4);
+        out.writeIntBigEndian ((int) statedBytes);
+        out.writeRepeatedByte (0, 20);
+        out.write ("SSND", 4);
+        out.writeIntBigEndian (8 + 128);
+        out.writeIntBigEndian (0);
+        out.writeIntBigEndian (0);
+        for (int i = 0; i < 64; ++i)
+            out.writeShortBigEndian (8192);
+        file.getParentDirectory().createDirectory();
+        return file.replaceWithData (out.getData(), out.getDataSize());
+    }
+
+    bool allFinite (const juce::AudioBuffer<float>& buffer)
+    {
+        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+            for (int i = 0; i < buffer.getNumSamples(); ++i)
+                if (! std::isfinite (buffer.getSample (ch, i)))
+                    return false;
+        return true;
     }
 
     /** 4 秒ぶんの打点（全部の種類。強さもいろいろ。同じ時刻の打もある）。 */
@@ -1499,6 +1611,630 @@ namespace
             folder.createDirectory();
             runScreenChecks (work, folder, stemFile, hits);
             std::cout << "  " << text (folder.getFullPathName()) << std::endl;
+        }
+
+        // ------------------------------------------------------------------------------------------------------------
+        std::cout << "16. 壊れたファイル" << std::endl;
+        {
+           #if DRUM_WATCH_ALLOCATIONS
+            const int allocationsBefore = watchedAllocations.load(), freesBefore = watchedFrees.load();
+           #endif
+            const auto brokenFolder = work.getChildFile (drum::utf8 ("壊れたファイル"));
+            brokenFolder.createDirectory();
+            const auto deepText = [] (int depth) { return juce::String::repeatedString ("[", depth) + juce::String::repeatedString ("]", depth); };
+
+            // JSON を読む所の共通の守り（JsonFile.h）
+            check (drum::jsonDepth (R"({"a": [1, {"b": "[[[[{{{{"}], "c": '[[['})") == 3, "入れ子の深さ: 文字列の中のかっこは、数えない");
+            check (drum::jsonDepth (R"(["\"[[[[", "\\", [[]]])") == 3, "入れ子の深さ: 文字列の中の \\\" と \\\\ を読み飛ばす");
+            check (drum::jsonDepth ("") == 0 && drum::jsonDepth ("]]]][[") == 2, "入れ子の深さ: 空の文字列は 0。閉じるかっこが多くても、負にならない");
+            juce::var value;
+            const auto jsonFile = brokenFolder.getChildFile ("any.json");
+            jsonFile.replaceWithText (deepText (drum::maxJsonDepth));
+            auto read = drum::readJsonFile (jsonFile, value);
+            check (read.wasOk() && value.isArray(), "入れ子が " + std::to_string (drum::maxJsonDepth) + " 段の JSON は、読む");
+            jsonFile.replaceWithText (deepText (drum::maxJsonDepth + 1));
+            read = drum::readJsonFile (jsonFile, value);
+            check (read.failed() && read.getErrorMessage().contains (drum::utf8 ("入れ子が深すぎる")) && value.isVoid(),
+                   "入れ子が " + std::to_string (drum::maxJsonDepth + 1) + " 段の JSON は、断る: " + text (read.getErrorMessage()));
+            jsonFile.replaceWithText (deepText (100000));
+            read = drum::readJsonFile (jsonFile, value);
+            check (read.failed() && value.isVoid(), "入れ子が 10 万段の JSON は、読み手に渡さずに断る（渡すと、スタックがあふれる）: " + text (read.getErrorMessage()));
+            jsonFile.replaceWithText ("");
+            const bool refusedEmpty = drum::readJsonFile (jsonFile, value).failed();
+            const bool refusedMissing = drum::readJsonFile (brokenFolder.getChildFile ("no_such.json"), value).failed();
+            check (refusedEmpty && refusedMissing, "空のファイルと、無いファイルは、断る");
+            jsonFile.replaceWithText ("{\"a\": [1, 2");
+            read = drum::readJsonFile (jsonFile, value);
+            check (read.failed() && value.isVoid(), "途中で切れた JSON は、断る: " + text (read.getErrorMessage()));
+
+            // 項目（名前と値の組）の数。JUCE の読み手は、名前の違う項目が多いと、時間が、数の 2 乗で伸びる
+            check (drum::jsonShape (R"({"a": [1, {"b": ":::"}], "c": ':', "d\":": 2})").members == 4, "項目の数: 文字列の中の : は、数えない");
+            const auto pairsText = [] (juce::int64 pairs) // 同じ名前の項目 2 つの表を、並べたもの（読み手の時間は、数に比例）
+            {
+                juce::MemoryOutputStream out;
+                out << "[";
+                for (juce::int64 i = 0; i < pairs / 2; ++i)
+                    out << (i > 0 ? "," : "") << "{\"a\":1,\"b\":2}";
+                out << "]";
+                return out.toString();
+            };
+            jsonFile.replaceWithText (pairsText (drum::maxJsonMembers));
+            read = drum::readJsonFile (jsonFile, value);
+            check (read.wasOk() && value.isArray() && value.size() == (int) (drum::maxJsonMembers / 2),
+                   "項目が " + std::to_string (drum::maxJsonMembers) + " 個の JSON は、読む");
+            jsonFile.replaceWithText (pairsText (drum::maxJsonMembers + 2));
+            read = drum::readJsonFile (jsonFile, value);
+            check (read.failed() && read.getErrorMessage().contains (drum::utf8 ("項目が多すぎる")) && value.isVoid(),
+                   "項目が " + std::to_string (drum::maxJsonMembers + 2) + " 個の JSON は、断る: " + text (read.getErrorMessage()));
+            const auto manyNamesText = [] (int names) // 名前の違う項目が並んだ表（読み手に渡すと、時間が、数の 2 乗で伸びる）
+            {
+                juce::MemoryOutputStream out;
+                out << "{\"parts\": {";
+                for (int i = 0; i < names; ++i)
+                    out << (i > 0 ? "," : "") << "\"c" << i << "\":[]";
+                out << "}}";
+                return out.toString();
+            };
+
+            // kit.json の形
+            auto p = makeProcessor (bareKitJson);
+            const auto kitBefore = p->currentKit();
+            struct BadText
+            {
+                const char* name;
+                juce::String json;
+                const char* expected;
+            };
+            const BadText badKits[] = {
+                { "array", "[]", "kit.json を読めない" },
+                { "parts_array", "{\"parts\": []}", "parts が無い" },
+                { "parts_number", "{\"parts\": 3}", "parts が無い" },
+                { "deep", "{\"parts\": " + deepText (100000) + "}", "入れ子が深すぎる" },
+                { "many_names", manyNamesText (400000), "項目が多すぎる" },
+                { "empty", "", "kit.json を読めない" },
+                { "not_json", "hello", "kit.json を読めない" },
+                { "no_sounds", "{\"parts\": {\"kick\": [{\"files\": []}], \"snare\": 5, \"hihat\": [7, [8]]}}", "音が無い" },
+            };
+            for (const auto& bad : badKits)
+            {
+                const auto file = brokenFolder.getChildFile (juce::String ("kit_") + bad.name).getChildFile ("kit.json");
+                file.getParentDirectory().createDirectory();
+                file.replaceWithText (bad.json);
+                juce::String error;
+                const bool loaded = p->loadKit (file, error);
+                check (! loaded && error.contains (drum::utf8 (bad.expected)) && p->currentKit() == kitBefore,
+                       std::string ("壊れた kit.json は断る（") + bad.name + "。前のキットのまま）: " + text (error.substring (0, 60)));
+            }
+
+            // キットの音と、ステムの、壊れたヘッダー（JUCE の読み手は、ヘッダーの言う数を、そのまま返す）
+            const juce::int64 negativeBytes = -8;
+            struct BadWav
+            {
+                const char* name;
+                int channels, rate, bits;
+                juce::uint32 dataBytes;
+                const juce::int64* rf64DataBytes;
+                const char* expected;
+            };
+            const BadWav badWavs[] = {
+                { "channels_65535", 65535, 44100, 16, 64, nullptr, "ヘッダーが壊れている（チャンネル数" },
+                { "channels_200", 200, 44100, 8, 64, nullptr, "ヘッダーが壊れている（チャンネル数 200" },
+                { "rate_4MHz", 1, 4000000, 16, 64, nullptr, "ヘッダーが壊れている（サンプリング周波数" },
+                { "data_4GB", 1, 44100, 16, 0xffffffffu, nullptr, "長すぎる" },
+                { "data_2GB_8bit", 1, 8000, 8, 0x7fffffffu, nullptr, "長すぎる" },
+                { "rf64_negative", 1, 44100, 16, 0xffffffffu, &negativeBytes, "ヘッダーが壊れている（長さ -4" },
+            };
+            for (const auto& bad : badWavs)
+            {
+                // キットの音として
+                const auto badKitJson = writeTestKit (brokenFolder.getChildFile (juce::String ("wav_") + bad.name));
+                const bool wrote = writeRawWav (badKitJson.getSiblingFile ("kick.wav"), bad.channels, bad.rate, bad.bits, bad.dataBytes, bad.rf64DataBytes);
+                juce::String error;
+                const bool loaded = p->loadKit (badKitJson, error);
+                check (wrote && ! loaded && error.contains (drum::utf8 (bad.expected)) && p->currentKit() == kitBefore,
+                       std::string ("ヘッダーの壊れたキットの音は断る（") + bad.name + "。前のキットのまま）: " + text (error.upToFirstOccurrenceOf (":", false, false)));
+                // ステムとして（プレビューの読み手と、解析の読み手）
+                const auto badStem = badKitJson.getSiblingFile ("kick.wav");
+                p->setStemFile (badStem);
+                pumpUntil ([&p] { return ! p->stemLoading(); });
+                std::vector<double> monoSamples;
+                int monoRate = 0;
+                juce::String monoError;
+                const bool readForAnalysis = drum::readMono (badStem, monoSamples, monoRate, monoError);
+                check (p->stemAudio() == nullptr && p->stemMessage().contains (drum::utf8 (bad.expected)) && ! readForAnalysis
+                           && monoError.contains (drum::utf8 (bad.expected)),
+                       std::string ("ヘッダーの壊れたステムは、プレビューも解析も断る（") + bad.name + "）: " + text (p->stemMessage().upToFirstOccurrenceOf (":", false, false)));
+            }
+            p->setStemFile ({});
+
+            // 付属の塊（WAV の bext・smpl・inst・cue、AIFF の INST）の長さが桁外れのファイル: JUCE の読み手は、その長さの通りに確保して、
+            // 確かめずに読む（確保できないと、落ちる）ので、読み手を作る前に断る。ふつうの長さの塊は、今まで通り読む
+            struct BadChunk
+            {
+                const char* name;
+                const char* chunkId; // nullptr なら、AIFF の INST
+                juce::uint32 statedBytes;
+                const char* expected;
+            };
+            const BadChunk badChunks[] = {
+                { "bext_2GB", "bext", 0x7ffffff0u, "ヘッダーが壊れている（付属の塊 bext の長さ 2147483632 バイト" },
+                { "smpl_4GB", "smpl", 0xffffffffu, "ヘッダーが壊れている（付属の塊 smpl の長さ 4294967295 バイト" },
+                { "inst_1GB", "inst", 0x40000000u, "ヘッダーが壊れている（付属の塊 inst の長さ" },
+                { "cue_17MB", "cue ", 17u * 1024u * 1024u, "ヘッダーが壊れている（付属の塊 cue の長さ" },
+                { "aiff_inst_2GB", nullptr, 0x80000000u, "ヘッダーが壊れている（付属の塊 INST の長さ 2147483648 バイト" },
+            };
+            for (const auto& bad : badChunks)
+            {
+                const auto badKitJson = writeTestKit (brokenFolder.getChildFile (juce::String ("chunk_") + bad.name));
+                const auto soundName = juce::String (bad.chunkId != nullptr ? "kick.wav" : "kick.aiff");
+                const auto badSound = badKitJson.getSiblingFile (soundName);
+                const bool wrote = bad.chunkId != nullptr ? writeWavWithChunk (badSound, bad.chunkId, bad.statedBytes, 40)
+                                                           : writeAiffWithInst (badSound, bad.statedBytes);
+                if (bad.chunkId == nullptr)
+                    badKitJson.replaceWithText (badKitJson.loadFileAsString().replace ("kick.wav", "kick.aiff"));
+                juce::String error;
+                const bool loaded = p->loadKit (badKitJson, error);
+                check (wrote && ! loaded && error.contains (drum::utf8 (bad.expected)) && p->currentKit() == kitBefore,
+                       std::string ("付属の塊の長さが桁外れのキットの音は断る（") + bad.name + "。前のキットのまま）: " + text (error.upToFirstOccurrenceOf (":", false, false)));
+                p->setStemFile (badSound);
+                pumpUntil ([&p] { return ! p->stemLoading(); });
+                std::vector<double> monoSamples;
+                int monoRate = 0;
+                juce::String monoError;
+                const bool readForAnalysis = drum::readMono (badSound, monoSamples, monoRate, monoError);
+                check (p->stemAudio() == nullptr && p->stemMessage().contains (drum::utf8 (bad.expected)) && ! readForAnalysis
+                           && monoError.contains (drum::utf8 (bad.expected)),
+                       std::string ("付属の塊の長さが桁外れのステムは、プレビューも解析も断る（") + bad.name + "）");
+            }
+            {
+                // ふつうの長さの塊（bext 602 バイト、cue 28 バイト、長さ 0 の塊、奇数の長さの塊、AIFF の INST 20 バイト）は、断らない
+                const auto fineFolder = brokenFolder.getChildFile ("chunk_fine");
+                struct FineChunk
+                {
+                    const char* file;
+                    const char* chunkId;
+                    juce::uint32 bytes;
+                };
+                const FineChunk fineChunks[] = {
+                    { "bext.wav", "bext", 602 }, { "cue.wav", "cue ", 28 }, { "empty.wav", "smpl", 0 }, { "odd.wav", "junk", 7 }, { "inst.aiff", nullptr, 20 },
+                };
+                bool allRead = true;
+                std::string detail;
+                for (const auto& fine : fineChunks)
+                {
+                    const auto file = fineFolder.getChildFile (fine.file);
+                    const bool wrote = fine.chunkId != nullptr ? writeWavWithChunk (file, fine.chunkId, fine.bytes, (int) fine.bytes)
+                                                                : writeAiffWithInst (file, fine.bytes);
+                    std::vector<double> monoSamples;
+                    int monoRate = 0;
+                    juce::String monoError;
+                    const bool readFine = drum::readMono (file, monoSamples, monoRate, monoError);
+                    const bool right = wrote && readFine && monoRate == 44100 && monoSamples.size() == 64 && std::abs (monoSamples[10] - 0.25) < 1e-4
+                                       && drum::audioChunkProblem (file).isEmpty();
+                    if (! right)
+                        detail += std::string (" ") + fine.file + "（" + text (monoError) + "）";
+                    allRead = allRead && right;
+                }
+                check (allRead, "ふつうの長さの付属の塊のある WAV と AIFF は、今まで通り読む" + detail);
+            }
+            p->setStemFile ({});
+
+            // kit.json の数でない値（1e999 は、読むと無限大。±1e308 は、引き算で無限大）と、形の違う値: 使わない ＝ 書いていないキットと同じ音
+            const auto oddKitJson = writeTestKit (brokenFolder.getChildFile ("odd_numbers"));
+            auto oddText = oddKitJson.loadFileAsString();
+            const bool hasFiles = oddText.contains ("\"files\"");
+            oddText = oddText.replace ("\"files\"", "\"peaks_db\": [1e999], \"files\"");
+            oddText = oddText.replaceFirstOccurrenceOf ("{", "{\"level_range_db\": {\"kick\": [-1e308, 1e308], \"snare\": [-20, 1e999], \"hihat\": [-1e999, 0], "
+                                                                 "\"tom\": [\"a\", \"b\"], \"cymbal\": [5, -5]}, ");
+            oddKitJson.replaceWithText (oddText);
+            std::vector<Event> everyNote;
+            for (int strip = 0; strip < numStrips; ++strip)
+                for (int k = 0; k < 4; ++k)
+                    everyNote.push_back ({ (int) ((strip * 4 + k) * 0.25 * sampleRate), noteFor[strip], std::array<int, 4> { 1, 40, 100, 127 }[(size_t) k] });
+            const int everyNoteSamples = (int) (5.5 * sampleRate);
+            auto plain = makeProcessor (bareKitJson);
+            prepare (*plain, stereo, noAux);
+            const auto plainOut = render (*plain, everyNote, everyNoteSamples);
+            auto odd = std::make_unique<Processor>();
+            juce::String oddError;
+            const bool oddLoaded = odd->loadKit (oddKitJson, oddError);
+            prepare (*odd, stereo, noAux);
+            const auto oddOut = render (*odd, everyNote, everyNoteSamples);
+            check (hasFiles && oddLoaded && allFinite (oddOut) && peak (channel (plainOut, 0)) > 0.01 && maxDiff (oddOut, plainOut) <= 0.0,
+                   "kit.json のピークと強さの範囲が、数でない値・形の違う値のとき: 使わない（書いていないキットと、差 " + sci (maxDiff (oddOut, plainOut)) + "）" + text (oddError));
+
+            // キットのフォルダの source.json と mix.json
+            const auto sideKitJson = writeTestKit (brokenFolder.getChildFile ("side_files"));
+            const char* const badSources[] = { "[]", "\"text\"", "{\"stem\": 5}", "{\"stem\": \"relative.wav\"}", "{\"stem\": [1]}", "" };
+            bool sourcesOk = true;
+            for (const auto* source : badSources)
+            {
+                sideKitJson.getSiblingFile ("source.json").replaceWithText (source);
+                auto q = std::make_unique<Processor>();
+                juce::String error;
+                sourcesOk = sourcesOk && q->loadKit (sideKitJson, error) && q->stemFile() == juce::File();
+            }
+            sideKitJson.getSiblingFile ("source.json").replaceWithText ("{\"stem\": " + deepText (100000) + "}");
+            auto side = std::make_unique<Processor>();
+            juce::String sideError;
+            const bool sideLoaded = side->loadKit (sideKitJson, sideError);
+            check (sourcesOk && sideLoaded && side->stemFile() == juce::File(), "形の違う source.json・入れ子の深い source.json は、無いものとして読む（キットは読む）");
+            const BadText badMixes[] = { { "array", "[]", "" }, { "deep", deepText (100000), "入れ子が深すぎる" }, { "empty", "", "" }, { "not_json", "hello", "" } };
+            for (const auto& bad : badMixes)
+            {
+                side->kitMixFile().replaceWithText (bad.json);
+                juce::MemoryBlock stateBefore, stateAfter;
+                side->getStateInformation (stateBefore);
+                juce::String error;
+                const bool loaded = side->loadMixFromKit (error);
+                side->getStateInformation (stateAfter);
+                check (! loaded && error.isNotEmpty() && error.contains (drum::utf8 (bad.expected)) && stateAfter == stateBefore,
+                       std::string ("壊れた mix.json は断る（") + bad.name + "。設定は、そのまま）: " + text (error.substring (0, 50)));
+            }
+
+            // キットのフォルダの hits.mid: JUCE の MIDI の読み手は、テンポの変わり目が多いと（換算）、終わりの無い音が多いと
+            // （始まりと終わりの対を作る所）、時間が、数の 2 乗で伸びる。前のものは、換算の前に数えて断り、後のものは、対を作らせない
+            {
+                const auto midiBytes = [] (const juce::MemoryBlock& track)
+                {
+                    juce::MemoryOutputStream out;
+                    out.write ("MThd", 4);
+                    out.writeIntBigEndian (6);
+                    out.writeShortBigEndian (1); // 形式 1
+                    out.writeShortBigEndian (1); // トラック 1 本
+                    out.writeShortBigEndian (480);
+                    out.write ("MTrk", 4);
+                    out.writeIntBigEndian ((int) track.getSize());
+                    out.write (track.getData(), track.getSize());
+                    return out.getMemoryBlock();
+                };
+                const unsigned char tempoEvent[] = { 0x01, 0xff, 0x51, 0x03, 0x07, 0xa1, 0x20 }; // 1 刻み後に、テンポ 120
+                const unsigned char kickOn[] = { 0x01, 0x99, 0x24, 0x64 };                       // 1 刻み後に、キック（終わりは、書かない）
+                const unsigned char trackEnd[] = { 0x00, 0xff, 0x2f, 0x00 };
+                const auto repeated = [&trackEnd] (const unsigned char* event, size_t eventBytes, int count, const unsigned char* last, size_t lastBytes)
+                {
+                    juce::MemoryBlock track;
+                    for (int i = 0; i < count; ++i)
+                        track.append (event, eventBytes);
+                    track.append (last, lastBytes);
+                    track.append (trackEnd, sizeof (trackEnd));
+                    return track;
+                };
+                const auto midiFolder = brokenFolder.getChildFile ("midi");
+                midiFolder.createDirectory();
+                const auto writeBlock = [] (const juce::File& file, const juce::MemoryBlock& block) { return file.replaceWithData (block.getData(), block.getSize()); };
+                drum::HitList list;
+                juce::String error;
+
+                const auto fewTempos = midiFolder.getChildFile ("tempo_100.mid");
+                writeBlock (fewTempos, midiBytes (repeated (tempoEvent, sizeof (tempoEvent), 100, kickOn, sizeof (kickOn))));
+                const bool readFew = drum::readHitsMidi (fewTempos, list, error);
+                check (readFew && list.size() == 1 && std::abs (list[0].time - 101.0 / 960.0) < 1.0e-9,
+                       "テンポの変わり目が 100 個の MIDI は、読む（1 打、" + std::to_string (list.empty() ? -1.0 : list[0].time) + " 秒）" + text (error));
+
+                const auto manyTempos = midiFolder.getChildFile ("tempo_30000.mid");
+                writeBlock (manyTempos, midiBytes (repeated (tempoEvent, sizeof (tempoEvent), 30000, kickOn, sizeof (kickOn))));
+                error.clear();
+                const bool readMany = drum::readHitsMidi (manyTempos, list, error);
+                check (! readMany && list.empty() && error.contains (drum::utf8 ("変わり目が多すぎる")),
+                       "テンポの変わり目が 3 万個の MIDI は、換算の前に断る（換算に、数の 2 乗の時間が掛かる）: " + text (error.substring (0, 40)));
+
+                const auto unmatched = midiFolder.getChildFile ("unmatched_50000.mid");
+                writeBlock (unmatched, midiBytes (repeated (kickOn, sizeof (kickOn), 49999, kickOn, sizeof (kickOn))));
+                error.clear();
+                const bool readUnmatched = drum::readHitsMidi (unmatched, list, error);
+                check (readUnmatched && list.size() == 50000 && list.front().cls == 0 && std::abs (list.back().time - 50000.0 / 960.0) < 1.0e-9,
+                       "終わりの無い音が 5 万個の MIDI は、打点として読む（" + std::to_string (list.size()) + " 打。始まりと終わりの対は、作らせない）" + text (error));
+
+                const auto huge = midiFolder.getChildFile ("huge.mid");
+                writeBlock (huge, juce::MemoryBlock ((size_t) 2 * 1024 * 1024 + 1, true));
+                error.clear();
+                const bool readHuge = drum::readHitsMidi (huge, list, error);
+                check (! readHuge && list.empty() && error.contains (drum::utf8 ("大きすぎる")), "2 MB を超える MIDI は、断る: " + text (error.substring (0, 30)));
+                huge.deleteFile();
+
+                // キットのフォルダにあるとき: キットは読む。打点は、無いものとして読む
+                manyTempos.copyFileTo (sideKitJson.getSiblingFile ("hits.mid"));
+                auto withBadMidi = std::make_unique<Processor>();
+                juce::String kitError;
+                const bool kitLoaded = withBadMidi->loadKit (sideKitJson, kitError);
+                check (kitLoaded && withBadMidi->transcription().hits()->empty(), "読めない hits.mid のあるキットは、読む（打点は、無し）" + text (kitError));
+                sideKitJson.getSiblingFile ("hits.mid").deleteFile();
+            }
+
+            // 採譜モデルの json
+            // （features の数字が桁外れのものも: そのまま通すと、メモリが尽きるまで確保しに行く）
+            const auto modelWith = [] (const std::string& features)
+            { return "{\"features\": {" + features + "}, \"classes\": [\"kick\", \"snare\", \"hihat\"], \"threshold\": 0.5}"; };
+            const BadText badModels[] = { { "array", "[]", "採譜モデルの json を読めない" }, { "deep", "{\"features\": " + deepText (100000) + "}", "入れ子が深すぎる" },
+                                          { "empty", "", "採譜モデルの json を読めない" },
+                                          { "sr_1e9", modelWith ("\"sr\": 1000000000, \"n_fft\": 1024, \"hop\": 220, \"n_mels\": 64"), "features がおかしい" },
+                                          { "n_fft_2^30", modelWith ("\"sr\": 22050, \"n_fft\": 1073741824, \"hop\": 220, \"n_mels\": 64"), "features がおかしい" },
+                                          { "hop_2^30", modelWith ("\"sr\": 22050, \"n_fft\": 1024, \"hop\": 1073741824, \"n_mels\": 64"), "features がおかしい" },
+                                          { "n_mels_1e9", modelWith ("\"sr\": 22050, \"n_fft\": 1024, \"hop\": 220, \"n_mels\": 1000000000"), "features がおかしい" },
+                                          { "hop_0", modelWith ("\"sr\": 22050, \"n_fft\": 1024, \"hop\": 0, \"n_mels\": 64"), "features がおかしい" },
+                                          // コマが細かすぎる（1 秒に 1,000 コマより多い ＝ 推論が、その分だけ長く掛かる）
+                                          { "hop_22", modelWith ("\"sr\": 22050, \"n_fft\": 1024, \"hop\": 22, \"n_mels\": 64"), "features がおかしい" },
+                                          // 窓とメルの数は、上限（65,536 と 1,024）のすぐ上（採譜の段が、何分も掛かる・メモリを、何 GB も取りに行く）
+                                          { "n_fft_2^17", modelWith ("\"sr\": 22050, \"n_fft\": 131072, \"hop\": 220, \"n_mels\": 64"), "features がおかしい" },
+                                          { "n_mels_1025", modelWith ("\"sr\": 22050, \"n_fft\": 1024, \"hop\": 220, \"n_mels\": 1025"), "features がおかしい" } };
+            for (const auto& bad : badModels)
+            {
+                const auto file = brokenFolder.getChildFile (juce::String ("model_") + bad.name + ".json");
+                file.replaceWithText (bad.json);
+                drum::analysis::ModelInfo info;
+                juce::String error;
+                const bool readInfo = drum::readModelInfo (file, info, error);
+                check (! readInfo && error.contains (drum::utf8 (bad.expected)),
+                       std::string ("壊れた採譜モデルの json は断る（") + bad.name + "）: " + text (error.substring (0, 16)));
+            }
+            {
+                // ふつうの値（同梱の合成音のモデルと同じ）は、通る
+                const auto file = brokenFolder.getChildFile ("model_plain.json");
+                file.replaceWithText (modelWith ("\"sr\": 22050, \"n_fft\": 1024, \"hop\": 220, \"n_mels\": 64, \"f_min\": 30.0, \"f_max\": 11000.0"));
+                drum::analysis::ModelInfo info;
+                juce::String error;
+                const bool readInfo = drum::readModelInfo (file, info, error);
+                check (readInfo && info.features.sampleRate == 22050 && info.features.fftSize == 1024 && info.features.hop == 220 && info.features.numMels == 64
+                           && info.classes.size() == 3,
+                       "ふつうの採譜モデルの json は、読める" + std::string (readInfo ? "" : "（" + text (error.substring (0, 40)) + "）"));
+                // 上限ちょうど・上限の手前（窓 65,536、メル 1,024、1 秒に 958 コマ）も、通る
+                file.replaceWithText (modelWith ("\"sr\": 22050, \"n_fft\": 65536, \"hop\": 23, \"n_mels\": 1024"));
+                error.clear();
+                const bool readFine = drum::readModelInfo (file, info, error);
+                check (readFine && info.features.hop == 23 && info.features.fftSize == 65536 && info.features.numMels == 1024,
+                       "上限いっぱいの json（窓 65,536、メル 1,024、1 秒に 958 コマ）は、読める" + std::string (readFine ? "" : "（" + text (error.substring (0, 40)) + "）"));
+            }
+
+            // 間引きと対数メルは、途中で止められる（渡した関数が false を返したら、そこで止まって、もう呼ばない）
+            {
+                std::vector<double> tone ((size_t) 44100);
+                for (size_t i = 0; i < tone.size(); ++i)
+                    tone[i] = 0.5 * std::sin (0.05 * (double) i);
+                int calls = 0;
+                const drum::analysis::KeepGoing stopAtThird = [&calls] { return ++calls < 3; };
+                const auto resampled = drum::analysis::resampleTo (tone, 44100, 22050, stopAtThird);
+                const int resampleCalls = calls;
+                calls = 0;
+                const auto mel = drum::analysis::logMel (tone, drum::analysis::FeatureConfig(), stopAtThird);
+                const int melCalls = calls;
+                const auto whole = drum::analysis::logMel (tone, drum::analysis::FeatureConfig());
+                calls = 0;
+                const auto watched = drum::analysis::logMel (tone, drum::analysis::FeatureConfig(), [&calls] { ++calls; return true; });
+                check (resampled.empty() && resampleCalls == 3 && mel.data.empty() && mel.numFrames == 0 && melCalls == 3,
+                       "間引きと対数メルは、止めると、そこで止まる（呼んだ数 " + std::to_string (resampleCalls) + "、" + std::to_string (melCalls) + "）");
+                check (whole.numFrames > 0 && calls == whole.numFrames && watched.data == whole.data,
+                       "止めなければ、結果は、関数を渡さないときと同じ（" + std::to_string (whole.numFrames) + " コマ。コマごとに 1 回呼ぶ）");
+            }
+
+            // 状態: 壊れたキットを指している（開いたときに、落ちない。仮の音で鳴らして、場所は覚えておく）
+            juce::MemoryBlock stateBlock;
+            plain->getStateInformation (stateBlock);
+            for (const char* name : { "kit_array", "kit_deep", "wav_channels_65535", "wav_rf64_negative" })
+            {
+                auto xml = juce::AudioProcessor::getXmlFromBinary (stateBlock.getData(), (int) stateBlock.getSize());
+                const auto badPath = brokenFolder.getChildFile (name).getChildFile ("kit.json").getFullPathName();
+                bool restoredSafely = xml != nullptr;
+                if (xml != nullptr)
+                {
+                    xml->setAttribute ("kitPath", badPath);
+                    juce::MemoryBlock block;
+                    juce::AudioProcessor::copyXmlToBinary (*xml, block);
+                    auto r = std::make_unique<Processor>();
+                    r->setStateInformation (block.getData(), (int) block.getSize());
+                    prepare (*r, stereo, noAux);
+                    const auto out = render (*r, everyNote, 8192);
+                    restoredSafely = r->currentKitFile() == juce::File() && r->missingKitPath() == badPath && r->currentKit() != nullptr && allFinite (out);
+                }
+                check (restoredSafely, std::string ("状態が、壊れたキットを指していても、開ける（") + name + "。仮の音で鳴らし、場所は覚えておく）");
+            }
+
+            // 状態: パラメータの値が、数でない（value=\"nan\"）。そのパラメータは、既定値に戻る ＝ 音は、既定の設定と同じ
+            {
+                auto xml = juce::AudioProcessor::getXmlFromBinary (stateBlock.getData(), (int) stateBlock.getSize());
+                int changed = 0;
+                if (xml != nullptr)
+                    for (auto* child : xml->getChildIterator())
+                        if (child->hasAttribute ("value"))
+                        {
+                            child->setAttribute ("value", changed % 3 == 0 ? "nan" : (changed % 3 == 1 ? "-nan" : "NaN"));
+                            ++changed;
+                        }
+                juce::MemoryBlock block;
+                if (xml != nullptr)
+                    juce::AudioProcessor::copyXmlToBinary (*xml, block);
+                auto r = std::make_unique<Processor>();
+                r->setStateInformation (block.getData(), (int) block.getSize());
+                bool valuesAreDefaults = changed == r->getParameters().size();
+                auto fresh = std::make_unique<Processor>();
+                for (auto* parameter : r->getParameters())
+                    if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*> (parameter))
+                    {
+                        const float restoredValue = r->getState().getRawParameterValue (withId->paramID)->load();
+                        valuesAreDefaults = valuesAreDefaults && std::isfinite (restoredValue)
+                                            && juce::exactlyEqual (restoredValue, fresh->getState().getRawParameterValue (withId->paramID)->load());
+                    }
+                prepare (*r, stereo, noAux);
+                const auto out = render (*r, everyNote, everyNoteSamples);
+                check (valuesAreDefaults && r->currentKitFile() == bareKitJson && allFinite (out) && maxDiff (out, plainOut) <= 0.0,
+                       "状態のパラメータの値が数でない（" + std::to_string (changed) + " 個）とき: 既定値に戻り、音は、既定の設定と同じ（差 " + sci (maxDiff (out, plainOut)) + "）");
+
+                // パラメータが、数でない値を持ってしまったとき（ホストや画面から入った場合）: その項目は使わず、音に、数でない値を出さない
+                for (auto* parameter : r->getParameters())
+                    if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*> (parameter))
+                        r->getState().getRawParameterValue (withId->paramID)->store (std::numeric_limits<float>::quiet_NaN());
+                const auto nanOut = render (*r, everyNote, everyNoteSamples);
+                check (allFinite (nanOut) && peak (channel (nanOut, 0)) > 0.01, "パラメータが数でない値を持っていても、音に、数でない値を出さない（無音にもしない）");
+            }
+
+            // 状態: JUCE の XML の読み手が落ちる・固まる形（深い入れ子、「<」で始まる実体の名前、処理命令、DTD、コメント、
+            // ASCII でない字）と、保存が固まる形（多すぎる属性）は、読む前に断る（状態は、変えない）。StateXml.h
+            {
+                const auto blobOf = [] (const std::string& stateText)
+                {
+                    juce::MemoryBlock block;
+                    {
+                        juce::MemoryOutputStream out (block, false);
+                        out.writeInt (0x21324356);
+                        out.writeInt ((int) stateText.size());
+                        out.write (stateText.data(), stateText.size());
+                        out.writeByte (0);
+                    }
+                    return block;
+                };
+                const auto textOf = [] (const juce::MemoryBlock& block)
+                {
+                    return block.getSize() > 9 ? std::string (static_cast<const char*> (block.getData()) + 8, block.getSize() - 9) : std::string();
+                };
+                const auto repeated = [] (const std::string& piece, int count)
+                {
+                    std::string all;
+                    all.reserve (piece.size() * (size_t) count);
+                    for (int i = 0; i < count; ++i)
+                        all += piece;
+                    return all;
+                };
+
+                // プラグインが書く状態の形（場所に、日本語と、XML の記号が入っていても）
+                const auto oddPath = drum::utf8 ("/無い フォルダ/it's \"<a>\" & b=c/kit.json");
+                juce::MemoryBlock oddBlock;
+                {
+                    auto xml = juce::AudioProcessor::getXmlFromBinary (stateBlock.getData(), (int) stateBlock.getSize());
+                    if (xml != nullptr)
+                    {
+                        xml->setAttribute ("kitPath", oddPath);
+                        juce::AudioProcessor::copyXmlToBinary (*xml, oddBlock);
+                    }
+                }
+                const auto oddStateText = textOf (oddBlock);
+                int openTagEnds = 0, names = 0;
+                bool ascii = ! oddStateText.empty();
+                for (size_t i = 0; i < oddStateText.size(); ++i)
+                {
+                    ascii = ascii && static_cast<unsigned char> (oddStateText[i]) < 0x80;
+                    if (oddStateText[i] == '>' && (i == 0 || oddStateText[i - 1] != '/'))
+                        ++openTagEnds;
+                    if (oddStateText[i] == '<' || oddStateText[i] == '=')
+                        ++names;
+                }
+                // パラメータ 1 つに、「<」が 1 つと「=」が 2 つ。ほかに、頭・根の始まりと終わりの「<」が 3 つ、頭の「=」が 2 つ、根の属性の「=」が
+                // 2 つ（このキットは、打点が無い。あれば 3 つと、打点の文字列の終わりの詰め物が 0〜2 個）、場所の中の 1 つ（b=c）
+                const int parameterCount = plain->getParameters().size();
+                check (ascii && openTagEnds == 3 && names == 3 * parameterCount + 8 && 10 * names < drum::maxStateNames
+                           && oddStateText.find ("<!") == std::string::npos && oddStateText.rfind ("<?") == 0 && blobOf (oddStateText) == oddBlock,
+                       "プラグインが書く状態の形: ASCII だけ、「<!」は無い、「<?」は頭だけ、「/」の後でない「>」は " + std::to_string (openTagEnds) + " つ（上限 "
+                           + std::to_string (drum::maxStateOpenTags) + "）、「<」と「=」は " + std::to_string (names) + " 個（上限 " + std::to_string (drum::maxStateNames) + "）");
+                juce::String problem;
+                const auto oddXml = drum::readStateXml (oddBlock.getData(), (int) oddBlock.getSize(), &problem);
+                const auto oddByJuce = juce::AudioProcessor::getXmlFromBinary (oddBlock.getData(), (int) oddBlock.getSize());
+                check (oddXml != nullptr && oddByJuce != nullptr && oddXml->getStringAttribute ("kitPath") == oddPath && oddXml->isEquivalentTo (oddByJuce.get(), false),
+                       "その状態は、守りを通って、JUCE の読み方と同じ木になる（場所の、日本語と記号も戻る）" + text (problem));
+
+                // 断る形
+                const auto stateText = textOf (stateBlock);
+                const auto closeAt = stateText.rfind ("</STATE>");
+                const auto openAt = stateText.find ("<STATE");
+                const auto withInside = [&] (const std::string& inside) { return closeAt == std::string::npos ? std::string() : std::string (stateText).insert (closeAt, inside); };
+                const auto withBeforeRoot = [&] (const std::string& before) { return openAt == std::string::npos ? std::string() : std::string (stateText).insert (openAt, before); };
+                const auto withRootAttributes = [&] (int count)
+                {
+                    std::string attributes;
+                    for (int i = 0; i < count; ++i)
+                        attributes += " x" + std::to_string (i) + "=\"\"";
+                    return openAt == std::string::npos ? std::string() : std::string (stateText).insert (openAt + 6, attributes);
+                };
+                struct BadState
+                {
+                    const char* name;
+                    std::string stateText;
+                    const char* expected;
+                };
+                const BadState badStates[] = {
+                    { "入れ子 2,000 段", withInside (repeated ("<a>", 2000) + repeated ("</a>", 2000)), "子を持つ要素が多すぎる" },
+                    { "「<」で始まる実体の名前の中の、入れ子 2,000 段", withInside ("&" + repeated ("<a>", 2000) + ";"), "子を持つ要素が多すぎる" },
+                    { "要素の中の処理命令と字", withInside ("<?x?> t"), "処理命令" },
+                    { "DTD", withInside ("&e;").insert (openAt == std::string::npos ? 0 : openAt, "<!DOCTYPE STATE [<!ENTITY e \"<a>&e;</a>\">]>"), "DTD" },
+                    { "コメント", withInside ("<!-- c -->"), "コメント" },
+                    { "CDATA", withInside ("<![CDATA[ c ]]>"), "CDATA" },
+                    { "根の前の処理命令", withBeforeRoot ("<?x?>"), "処理命令" },
+                    { "ASCII でない字（長すぎる形の UTF-8 の「<」）", withInside (repeated ("\xc0\xbc" "a>", 2000)), "ASCII でない字" },
+                    { "根の属性 5,000 個", withRootAttributes (5000), "属性が多すぎる" },
+                    { "名前の違う要素 2 万個", withInside ([] { std::string all; for (int i = 20000; --i >= 0;) all += "<t" + std::to_string (i) + "/>"; return all; }()), "要素と属性が多すぎる" },
+                };
+                auto guarded = std::make_unique<Processor>();
+                guarded->setStateInformation (stateBlock.getData(), (int) stateBlock.getSize());
+                juce::MemoryBlock guardedBefore;
+                guarded->getStateInformation (guardedBefore);
+                for (const auto& bad : badStates)
+                {
+                    const auto block = blobOf (bad.stateText);
+                    problem.clear();
+                    const bool refused = ! bad.stateText.empty() && drum::readStateXml (block.getData(), (int) block.getSize(), &problem) == nullptr
+                                         && problem.contains (drum::utf8 (bad.expected));
+                    juce::MemoryBlock after;
+                    if (refused) // 断れなかったときは、渡さない（落ちるか、固まる）
+                    {
+                        guarded->setStateInformation (block.getData(), (int) block.getSize());
+                        guarded->getStateInformation (after);
+                    }
+                    check (refused && after == guardedBefore && guarded->currentKitFile() == bareKitJson,
+                           std::string ("わざと作った状態は、読む前に断る（") + bad.name + "。状態は、そのまま）: " + text (problem));
+                }
+
+                // 上限の手前は、読む（入れ子 30 段 ＝ 「>」 63 個。根の属性 4,000 個。属性 1 つの要素 9,000 個 ＝ 「<」と「=」 18,000 個あまり）
+                const std::pair<const char*, std::string> nearLimits[] = {
+                    { "入れ子 30 段", withInside (repeated ("<a>", 30) + repeated ("</a>", 30)) },
+                    { "根の属性 4,000 個", withRootAttributes (4000) },
+                    { "属性 1 つの要素 9,000 個", withInside (repeated ("<P a=\"1\"/>", 9000)) },
+                };
+                for (const auto& [name, nearText] : nearLimits)
+                {
+                    const auto block = blobOf (nearText);
+                    problem.clear();
+                    const bool readable = drum::readStateXml (block.getData(), (int) block.getSize(), &problem) != nullptr;
+                    auto r = std::make_unique<Processor>();
+                    r->setStateInformation (block.getData(), (int) block.getSize());
+                    juce::MemoryBlock saved;
+                    r->getStateInformation (saved);
+                    auto again = std::make_unique<Processor>();
+                    again->setStateInformation (saved.getData(), (int) saved.getSize());
+                    check (readable && r->currentKitFile() == bareKitJson && again->currentKitFile() == bareKitJson,
+                           std::string ("上限の手前の状態は、読める（") + name + "。保存して、読み直せる）" + text (problem));
+                }
+
+                // 打点の多い状態（10 万打 ＝ 10 分の曲でありそうな数の、何倍か）は、守りを通る。打点は、属性 1 つに詰めてあるので、要素と属性の
+                // 数に入らない（打点を、1 打 1 要素の形で保存するように変えると、ここが通らなくなる ＝ StateXml.h の上限を見直す合図）
+                {
+                    const int manyCount = 100000;
+                    drum::HitList many;
+                    many.reserve ((size_t) manyCount);
+                    for (int i = 0; i < manyCount; ++i)
+                        many.push_back ({ i / 160.0, i % 5, 1 + i % 127 });
+                    auto xml = juce::AudioProcessor::getXmlFromBinary (guardedBefore.getData(), (int) guardedBefore.getSize());
+                    juce::MemoryBlock block;
+                    if (xml != nullptr)
+                    {
+                        xml->setAttribute ("hits", drum::encodeHits (many));
+                        juce::AudioProcessor::copyXmlToBinary (*xml, block);
+                    }
+                    problem.clear();
+                    const bool readable = xml != nullptr && drum::readStateXml (block.getData(), (int) block.getSize(), &problem) != nullptr;
+                    auto r = std::make_unique<Processor>();
+                    juce::MemoryBlock saved;
+                    if (readable)
+                    {
+                        r->setStateInformation (block.getData(), (int) block.getSize());
+                        r->getStateInformation (saved);
+                    }
+                    auto again = std::make_unique<Processor>();
+                    again->setStateInformation (saved.getData(), (int) saved.getSize());
+                    check (readable && r->transcription().size() == manyCount && again->transcription().size() == manyCount,
+                           "打点 10 万個の状態（" + std::to_string (block.getSize() / 1024) + " KB）は、守りを通る（保存して、読み直せる）" + text (problem));
+                }
+            }
+           #if DRUM_WATCH_ALLOCATIONS
+            check (watchedAllocations.load() == allocationsBefore && watchedFrees.load() == freesBefore, "この節の processBlock の中でも、メモリを確保も解放もしていない");
+           #endif
         }
 
         std::cout << (failures == 0 ? "合格" : "不合格（× の数: " + std::to_string (failures) + "）") << std::endl;

@@ -111,6 +111,7 @@ set(DRUM_PLUGIN_SOURCES
     Source/Handoff.h
     Source/HitLaneView.cpp
     Source/HitLaneView.h
+    Source/JsonFile.h
     Source/KitModel.cpp
     Source/KitModel.h
     Source/KitPage.cpp
@@ -127,6 +128,7 @@ set(DRUM_PLUGIN_SOURCES
     Source/Preview.h
     Source/SampleEngine.cpp
     Source/SampleEngine.h
+    Source/StateXml.h
     Source/StemAnalysis.cpp
     Source/StemAnalysis.h
     Source/StemAudio.cpp

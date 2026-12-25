@@ -24,6 +24,9 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
 - 断るステムが 1 本: 数でない値（NaN、無限大）の入った 32 bit 浮動小数点の WAV（書き出しに失敗した音）。Python（`load_mono`）も
   C++（`readMono`）も、読む所で、同じ数を数えて断り、結果のフォルダを作らない（`run` だけが確かめる。2026-12-25。そのまま解析すると、
   C++ は、エラー無しで、全部の音が無音のキットを書いていた）。
+- 断るモデルが 1 つ: 出力が、単精度の浮動小数点ではない（8 bit の整数の）モデル。Python（`transcribe_onnx`）も C++（`Transcriber::run`）も、
+  採譜の所で、同じ理由の文で断り、結果のフォルダを作らない（`run` だけが確かめる。2026-12-25。C++ は、出力を単精度の数として読むので、
+  そのまま通すと、確保の外を読む）。モデルは、このファイルの中の 191 バイト（重みの無い、3 つの演算だけのもの。学習したモデルではない）。
 - ステムと結果は、名前に日本語の入ったフォルダに置く（Windows で、日本語のパスをそのまま扱えることも確かめる）。
 - `--stems-dir data/egmd_stems`（`drums.wav` のあるフォルダの集まり）を付けると、本物の録音でも比べる
   （`--max-stems` 本、頭から `--stem-seconds` 秒）。
@@ -64,6 +67,12 @@ SCALE_STEM = ("wide_stereo_48000", "stereo_48000", "PCM_16", 8.0, "wav", 0.3)
 REFUSED_STEM = ("not_numbers_stereo_48000", "stereo_48000", 4.0)
 REFUSED_COUNT = 3
 REFUSED_TEXT = "数でない値"
+# 断るモデル: 出力が 8 bit の整数のモデル（入力 [1, コマ, メル] → メルの平均 → 3 つ並べる → 8 bit の整数にする。重みは無い。
+# `onnx.helper` で作ったものの、バイト列。opset 13、ir_version 8）。json は、元のモデルの features に、種類 3 つ
+REFUSED_MODEL_NAME = "uint8_output"
+REFUSED_MODEL_BASE64 = ("CAgSADqyAQoyCgNtZWwSAW0iClJlZHVjZU1lYW4qCwoEYXhlc0ACoAEHKg8KCGtlZXBkaW1zGAGgAQIKIQoBbQoBbQoBbRIBYyIGQ29uY2F0KgsKBGF4aXMYAqABAgob"
+                        "CgFjEgVwcm9icyIEQ2FzdCoJCgJ0bxgCoAECEgFnWhsKA21lbBIUChIIARIOCgIIAQoDEgFUCgMSAU1iHAoFcHJvYnMSEwoRCAISDQoCCAEKAxIBVAoCCANCBAoAEA0=")
+REFUSED_MODEL_TEXT = "単精度の浮動小数点ではない"
 
 
 def python_reference(wav: Path, model: Path, out_dir: Path) -> dict:
@@ -133,14 +142,42 @@ def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_ste
         print(f"{name}: Python が、数でない値の入った音を、断らずに読んだ")
         return 1
     refused = [{"name": name, "file": f"{name}.wav", "count": REFUSED_COUNT}]
+    # 出力の型の違うモデル: Python は、採譜の所で断る（C++ が断ることは、run が確かめる）。ステムは、最初の合成のステム
+    bad_model = refused_model(work, model)
+    y, sr = load_mono(str(folder / stems[0]["file"]), None)
+    try:
+        transcribe_onnx(y, sr, bad_model)
+    except ValueError as e:
+        if REFUSED_MODEL_TEXT not in str(e):
+            print(f"{bad_model.name}: Python が断った文に、理由（{REFUSED_MODEL_TEXT}）が無い: {e}")
+            return 1
+        print(f"書き出した: {bad_model.name}（出力が 8 bit の整数のモデル）、Python: 採譜の所で断る")
+    else:
+        print(f"{bad_model.name}: Python が、出力の型の違うモデルを、断らずに採譜した")
+        return 1
+    refused_models = [{"name": REFUSED_MODEL_NAME, "model": str(bad_model), "file": stems[0]["file"]}]
     for stem in stems:
         info = python_reference(folder / stem["file"], Path(stem.get("model") or model), folder / f"python_{stem['name']}")
         stem.update(info)
         print(f"書き出した: {stem['file']}（{info['seconds']:.1f} 秒、{info['sr']} Hz、{stem['channels']} ch、{stem['subtype']}）、"
               f"Python: 打 {info['hits']}、キットの音 {info['kit']}、所要 {info['elapsed']:.1f} 秒")
-    (work / "pipeline_stems.json").write_text(json.dumps({"model": str(model), "stems": stems, "refused": refused}, ensure_ascii=False, indent=2),
+    (work / "pipeline_stems.json").write_text(json.dumps({"model": str(model), "stems": stems, "refused": refused, "refused_models": refused_models},
+                                                         ensure_ascii=False, indent=2),
                                               encoding="utf-8")
     return 0
+
+
+def refused_model(work: Path, model: Path) -> Path:
+    """断るモデル（出力が 8 bit の整数）と、その json を、作業フォルダの `refused_model/` に置いて、そのパスを返す。"""
+    import base64
+
+    out = work / "refused_model" / f"{REFUSED_MODEL_NAME}.onnx"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(base64.b64decode(REFUSED_MODEL_BASE64))
+    meta = {"features": json.loads(model.with_suffix(".json").read_text(encoding="utf-8"))["features"], "classes": ["kick", "snare", "hihat"],
+            "threshold": 0.5}
+    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
 
 
 def compare(work: Path, stem: dict) -> tuple[bool, str]:
@@ -190,24 +227,33 @@ def cmd_run(work: Path, model: Path, tool: Path, seed: int, stems_dir: Path | No
             print(f"{tool.name} が失敗した（{name}、終了コード {r.returncode}）")
             return 1
     for stem in json.loads((work / "pipeline_stems.json").read_text(encoding="utf-8"))["refused"]:
-        problem = refusal_problem(tool, folder / stem["file"], folder / f"cpp_{stem['name']}", model, stem["count"])
+        problem = refusal_problem(tool, folder / stem["file"], folder / f"cpp_{stem['name']}", model, (REFUSED_TEXT, f"{stem['count']} 個"),
+                                  "数でない値の入った音")
         if problem:
             print(f"{stem['file']}: {problem}")
             return 1
         print(f"{stem['file']}: Python も C++ も、読む所で断る（数でない値が {stem['count']} 個）")
+    for bad in json.loads((work / "pipeline_stems.json").read_text(encoding="utf-8"))["refused_models"]:
+        problem = refusal_problem(tool, folder / bad["file"], folder / f"cpp_{bad['name']}", Path(bad["model"]), (REFUSED_MODEL_TEXT,),
+                                  "出力の型の違うモデル")
+        if problem:
+            print(f"{Path(bad['model']).name}: {problem}")
+            return 1
+        print(f"{Path(bad['model']).name}: Python も C++ も、採譜の所で断る（出力が、単精度の浮動小数点ではない）")
     return cmd_check(work)
 
 
-def refusal_problem(tool: Path, wav: Path, out_dir: Path, model: Path, count: int) -> str:
-    """数でない値の入ったステムを、C++ のプログラムが断るか（断るなら空の文字列。断らないなら、何が違うか）。"""
+def refusal_problem(tool: Path, wav: Path, out_dir: Path, model: Path, texts: tuple[str, ...], what: str) -> str:
+    """断るはずの入力（`what`: 数でない値の入った音、出力の型の違うモデル）を、C++ のプログラムが断るか（断るなら空の文字列。断らないなら、
+    何が違うか）。断った文に、`texts` の全部が入っていること。"""
     import subprocess
 
     r = subprocess.run([str(tool), str(wav), str(out_dir), "--model", str(model)], capture_output=True)
     said = r.stderr.decode("utf-8", errors="replace")  # C++ は、Windows でも UTF-8 で書く（Tools/Console.h）
     if r.returncode == 0:
-        return f"{tool.name} が、数でない値の入った音を、断らずに解析した"
-    if REFUSED_TEXT not in said or f"{count} 個" not in said:
-        return f"{tool.name} が断った文に、数でない値の数（{count} 個）が無い（終了コード {r.returncode}）: {said.strip()[:300]}"
+        return f"{tool.name} が、{what}を、断らずに解析した"
+    if any(t not in said for t in texts):
+        return f"{tool.name} が断った文に、理由（{'、'.join(texts)}）が無い（終了コード {r.returncode}）: {said.strip()[:300]}"
     if (out_dir / "kit.json").exists():
         return f"{tool.name} が、断ったのに、キットを書いた"
     return ""

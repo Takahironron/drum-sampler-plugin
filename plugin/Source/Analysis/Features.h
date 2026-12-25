@@ -10,11 +10,17 @@
 // Python と突き合わせる検査は analysis/transcribe_parity.py（CI: transcribe-parity）。変えるときは両方を変える。
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
 namespace drum::analysis
 {
+    /** 途中で止めるための関数: 続けるなら true を返す。空なら、止めない。
+        false が返ったら、呼んだ処理（間引き、対数メル）は、そこで止めて、空の結果を返す（結果は、使わない。止まったことは、
+        呼んだ側が、自分の関数が false を返したことで知る）。 */
+    using KeepGoing = std::function<bool()>;
+
     /** 対数メルの設定。モデルの json の "features" と同じ（Python の `FeatureConfig`）。 */
     struct FeatureConfig
     {
@@ -46,11 +52,12 @@ namespace drum::analysis
         float probability = 0.0f;
     };
 
-    /** `scipy.signal.resample_poly (x, up, down)` と同じ（多相の FIR。up と down は約分して使う）。 */
-    std::vector<double> resamplePoly (const std::vector<double>& x, int up, int down);
+    /** `scipy.signal.resample_poly (x, up, down)` と同じ（多相の FIR。up と down は約分して使う）。
+        `keepGoing` は、出力の 4,096 サンプルごとに呼ぶ。 */
+    std::vector<double> resamplePoly (const std::vector<double>& x, int up, int down, const KeepGoing& keepGoing = {});
 
     /** `sampleRate` の音を `targetRate` に直す（同じなら そのまま返す）。 */
-    std::vector<double> resampleTo (const std::vector<double>& x, int sampleRate, int targetRate);
+    std::vector<double> resampleTo (const std::vector<double>& x, int sampleRate, int targetRate, const KeepGoing& keepGoing = {});
 
     /** 入力の音量をそろえる倍率: `x` の最大値（絶対値）を `targetDbfs` にする。音が無い（最大値が 1e-6 ＝ −120 dBFS 以下）ときは 1。
         Python の `input_gain`（物差しは peak）と同じ式（目標の振幅 ÷ いまの最大値）。 */
@@ -59,8 +66,8 @@ namespace drum::analysis
     /** [numMels × (fftSize/2 + 1)] の三角のメルフィルタ（行優先）。 */
     std::vector<double> melFilterbank (const FeatureConfig& config);
 
-    /** 対数メル。入力は `config.sampleRate` のモノラル。 */
-    LogMel logMel (const std::vector<double>& x, const FeatureConfig& config);
+    /** 対数メル。入力は `config.sampleRate` のモノラル。`keepGoing` は、コマごとに呼ぶ。 */
+    LogMel logMel (const std::vector<double>& x, const FeatureConfig& config, const KeepGoing& keepGoing = {});
 
     /** 確率（行優先の [numFrames × numClasses]）から打点を拾う。`thresholds` は種類ごと（足りない分は 0.5）。時刻の順に返す。 */
     std::vector<Onset> pickHits (const float* probabilities, int numFrames, int numClasses, const FeatureConfig& config,

@@ -1,5 +1,6 @@
 #include "MixFile.h"
 
+#include "JsonFile.h"
 #include "Text.h"
 
 #include <cmath>
@@ -143,7 +144,7 @@ namespace kit
             return false;
         }
         juce::var parsed;
-        const auto result = juce::JSON::parse (file.loadFileAsString(), parsed);
+        const auto result = drum::readJsonFile (file, parsed);
         if (result.failed())
         {
             error = drum::utf8 ("ミックスの設定を読めない: ") + file.getFullPathName() + drum::utf8 ("（") + result.getErrorMessage() + drum::utf8 ("）");

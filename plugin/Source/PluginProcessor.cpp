@@ -1,11 +1,23 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 #include "Analysis/MidiFile.h"
+#include "JsonFile.h"
+#include "StateXml.h"
 #include "Text.h"
 
 #include <cmath>
 
 using drum::utf8;
+
+/** キットのフォルダの source.json（プラグインの解析が書く）にある、元のステムの場所。無い・読めない・絶対の場所でないなら、空。 */
+static juce::File stemFromSourceJson (const juce::File& kitJson)
+{
+    juce::var source;
+    if (drum::readJsonFile (kitJson.getSiblingFile ("source.json"), source).failed())
+        return {};
+    const auto path = source.getProperty ("stem", juce::var()).toString();
+    return path.isNotEmpty() && juce::File::isAbsolutePath (path) ? juce::File (path) : juce::File();
+}
 
 DrumSamplerAudioProcessor::DrumSamplerAudioProcessor()
     // 出力: メインと、種類ごとの個別の出力（並びは種類の番号の順。既定では無効で、使うときにホストが有効にする）
@@ -140,15 +152,7 @@ bool DrumSamplerAudioProcessor::loadKit (const juce::File& kitJson, juce::String
     rewindPreview();
     transcript.reset (readKitHits());
     hitsChanged (false);
-    juce::File stem;
-    const auto source = kitJson.getSiblingFile ("source.json");
-    if (source.existsAsFile())
-    {
-        const auto path = juce::JSON::parse (source).getProperty ("stem", juce::var()).toString();
-        if (path.isNotEmpty() && juce::File::isAbsolutePath (path))
-            stem = juce::File (path);
-    }
-    setStemFile (stem);
+    setStemFile (stemFromSourceJson (kitJson));
     return true;
 }
 
@@ -560,8 +564,9 @@ bool DrumSamplerAudioProcessor::isBusesLayoutSupported (const BusesLayout& layou
 float DrumSamplerAudioProcessor::masterGainNow() const noexcept
 {
     // パラメータの値は 0.1 dB の刻みに丸めて使う（ホストが持つ値は、0 dB が -0.0000038 のように少しずれていることがある。
-    // そのまま使うと、既定の設定でも、音がちょうど 1 倍にならない）
-    return juce::Decibels::decibelsToGain (std::round (gainParam->load() * 10.0f) / 10.0f);
+    // そのまま使うと、既定の設定でも、音がちょうど 1 倍にならない）。数でない値（NaN）は、0 dB として読む（MixParameters.cpp の read と同じ理由）
+    const float db = gainParam->load();
+    return std::isfinite (db) ? juce::Decibels::decibelsToGain (std::round (db * 10.0f) / 10.0f) : 1.0f;
 }
 
 kit::Mixer::Destination DrumSamplerAudioProcessor::busDestination (juce::AudioBuffer<float>& buffer, int bus) const noexcept
@@ -727,7 +732,8 @@ void DrumSamplerAudioProcessor::getStateInformation (juce::MemoryBlock& destData
 
 void DrumSamplerAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    auto xml = getXmlFromBinary (data, sizeInBytes);
+    // 読む前に、形を確かめる（わざと作った状態で、JUCE の XML の読み手が落ちる・固まるのを避ける。StateXml.h）
+    auto xml = drum::readStateXml (data, sizeInBytes);
     if (xml == nullptr || ! xml->hasTagName ("STATE"))
         return;
     auto tree = juce::ValueTree::fromXml (*xml);
@@ -739,6 +745,11 @@ void DrumSamplerAudioProcessor::setStateInformation (const void* data, int sizeI
     tree.removeProperty ("kitPath", nullptr);
     tree.removeProperty ("stemPath", nullptr);
     tree.removeProperty ("hits", nullptr);
+    // 値が数でないパラメータ（value="nan" など。壊れた状態）は、木から外す（そのパラメータは、既定値に戻る）。
+    // JUCE は、範囲の外の値を端に寄せるが、NaN は、そのままパラメータに入れる
+    for (int i = tree.getNumChildren(); --i >= 0;)
+        if (const auto child = tree.getChild (i); child.hasProperty ("value") && ! std::isfinite (static_cast<double> (child.getProperty ("value"))))
+            tree.removeChild (i, nullptr);
     state.replaceState (tree);
 
     // パラメータは、ここまでで戻った。キット・打点・ステムは、メッセージスレッドで読み込む（ホストによっては、この関数を
@@ -812,12 +823,8 @@ void DrumSamplerAudioProcessor::applyRestoredState (const RestoredState& restore
     juce::File stem;
     if (restored.stemPath.isNotEmpty() && juce::File::isAbsolutePath (restored.stemPath))
         stem = juce::File (restored.stemPath);
-    else if (kitFile != juce::File() && kitFile.getSiblingFile ("source.json").existsAsFile())
-    {
-        const auto sourcePath = juce::JSON::parse (kitFile.getSiblingFile ("source.json")).getProperty ("stem", juce::var()).toString();
-        if (sourcePath.isNotEmpty() && juce::File::isAbsolutePath (sourcePath))
-            stem = juce::File (sourcePath);
-    }
+    else if (kitFile != juce::File())
+        stem = stemFromSourceJson (kitFile);
     setStemFile (stem);
 }
 

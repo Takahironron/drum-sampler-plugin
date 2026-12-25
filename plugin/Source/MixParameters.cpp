@@ -1,5 +1,7 @@
 #include "MixParameters.h"
 
+#include "AudioFileChecks.h"
+
 #include <cmath>
 
 namespace drum::mix
@@ -128,6 +130,11 @@ namespace drum::mix
         {
             const auto& i = items[(size_t) k];
             const float v = values[(size_t) k]->load (std::memory_order_relaxed);
+            // 数でない値（NaN）は、使わない（その項目は、StripSettings の初めの値のまま）。JUCE は、範囲の外の値を端に寄せるが、NaN は
+            // そのまま通す（壊れた状態の value="nan" や、ホストのオートメーションから入りうる）。通すと、EQ とコンプの係数が NaN に
+            // なって、出力の全部が NaN になる
+            if (drum::isNonFinite (v))
+                continue;
             if (i.number != nullptr)
                 s.*(i.number) = tidy (v, i.decimals);
             else if (i.flag != nullptr)

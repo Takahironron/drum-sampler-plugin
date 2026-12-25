@@ -110,7 +110,7 @@ namespace drum::analysis
         double melToHz (double m) { return 700.0 * (std::pow (10.0, m / 2595.0) - 1.0); }
     }
 
-    std::vector<double> resamplePoly (const std::vector<double>& x, int up, int down)
+    std::vector<double> resamplePoly (const std::vector<double>& x, int up, int down, const KeepGoing& keepGoing)
     {
         const int g = std::gcd (up, down);
         up /= g;
@@ -134,6 +134,8 @@ namespace drum::analysis
         std::vector<double> y (static_cast<size_t> (numOut), 0.0);
         for (long long i = 0; i < numOut; ++i)
         {
+            if ((i & 4095) == 0 && keepGoing && ! keepGoing())
+                return {};
             const long long centre = (i + preRemove) * down - prePad - halfLen;
             // 入力 x[k] は位置 k·up にある。フィルタの係数 h[halfLen + d] が掛かるのは位置 centre − d（|d| ≤ halfLen）
             const long long kLo = std::max (-floorDiv (-(centre - halfLen), up), 0LL); // ceil((centre − halfLen) / up)
@@ -149,12 +151,12 @@ namespace drum::analysis
         return y;
     }
 
-    std::vector<double> resampleTo (const std::vector<double>& x, int sampleRate, int targetRate)
+    std::vector<double> resampleTo (const std::vector<double>& x, int sampleRate, int targetRate, const KeepGoing& keepGoing)
     {
         if (sampleRate == targetRate)
             return x;
         const int g = std::gcd (sampleRate, targetRate);
-        return resamplePoly (x, targetRate / g, sampleRate / g);
+        return resamplePoly (x, targetRate / g, sampleRate / g, keepGoing);
     }
 
     double inputGain (const std::vector<double>& x, double targetDbfs)
@@ -188,7 +190,7 @@ namespace drum::analysis
         return fb;
     }
 
-    LogMel logMel (const std::vector<double>& x, const FeatureConfig& config)
+    LogMel logMel (const std::vector<double>& x, const FeatureConfig& config, const KeepGoing& keepGoing)
     {
         const int n = config.fftSize;
         const int hop = config.hop;
@@ -243,6 +245,12 @@ namespace drum::analysis
         std::vector<double> power (static_cast<size_t> (numBins));
         for (int t = 0; t < numFrames; ++t)
         {
+            if (keepGoing && ! keepGoing())
+            {
+                LogMel stopped;
+                stopped.numMels = config.numMels;
+                return stopped;
+            }
             const long long start = static_cast<long long> (t) * hop - n / 2; // 元の信号での位置
             for (int i = 0; i < n; ++i)
             {

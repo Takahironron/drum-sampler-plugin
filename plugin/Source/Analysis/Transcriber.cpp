@@ -58,9 +58,13 @@ namespace drum::analysis
             const char* inputNames[] = { impl_->inputName.c_str() };
             const char* outputNames[] = { impl_->outputName.c_str() };
             auto outputs = impl_->session->Run (Ort::RunOptions { nullptr }, inputNames, &input, 1, outputNames, 1);
-            const auto outShape = outputs[0].GetTensorTypeAndShapeInfo().GetShape(); // [1, frames, classes]
+            const auto outInfo = outputs[0].GetTensorTypeAndShapeInfo();
+            const auto outShape = outInfo.GetShape(); // [1, frames, classes]
             if (outShape.size() != 3 || outShape[0] != 1 || outShape[2] != static_cast<int64_t> (info_.classes.size()))
                 throw std::runtime_error ("ONNX Runtime: モデルの出力の形が [1, frames, classes] ではない");
+            // 出力は、単精度の数として読む。型が違うモデル（8 bit の出力など）を、そのまま読むと、確保の外を読む
+            if (outInfo.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+                throw std::runtime_error ("ONNX Runtime: モデルの出力が、単精度の浮動小数点ではない");
             numFramesOut = static_cast<int> (outShape[1]);
             const float* data = outputs[0].GetTensorData<float>();
             return std::vector<float> (data, data + static_cast<size_t> (outShape[1] * outShape[2]));
@@ -71,17 +75,32 @@ namespace drum::analysis
         }
     }
 
-    Transcription Transcriber::transcribe (const std::vector<double>& mono, int sampleRate) const
+    Transcription Transcriber::transcribe (const std::vector<double>& mono, int sampleRate, const KeepGoing& keepGoing) const
     {
         Transcription out;
-        auto x = resampleTo (mono, sampleRate, info_.features.sampleRate);
-        if (info_.levelInput)
+        // 間引きと対数メルの間も、止められる（モデルの json の数字が極端だと、ここが何分も掛かる）。推論（run）の間は、止められない。
+        // 一度 false が返ったら、もう呼ばない
+        bool stopped = false;
+        const KeepGoing check = keepGoing ? KeepGoing ([&keepGoing, &stopped]
+                                                       {
+                                                           if (! stopped && ! keepGoing())
+                                                               stopped = true;
+                                                           return ! stopped;
+                                                       })
+                                          : KeepGoing();
+        auto x = resampleTo (mono, sampleRate, info_.features.sampleRate, check);
+        if (! stopped && info_.levelInput)
         {
             const double gain = inputGain (x, info_.inputLevelDbfs);
             for (auto& v : x)
                 v *= gain;
         }
-        const auto features = logMel (x, info_.features);
+        const auto features = stopped ? LogMel() : logMel (x, info_.features, check);
+        if (stopped)
+        {
+            out.cancelled = true;
+            return out;
+        }
         out.probabilities = run (features, out.numFrames);
         out.hits = pickHits (out.probabilities.data(), out.numFrames, static_cast<int> (info_.classes.size()), info_.features, info_.thresholds);
         return out;

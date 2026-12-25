@@ -29,6 +29,7 @@ namespace drum::analysis
         std::vector<Onset> hits;
         int numFrames = 0;
         std::vector<float> probabilities; // 行優先の [numFrames × classes]
+        bool cancelled = false;           // `keepGoing` が false を返して、途中で止めた（ほかの中身は、空）
     };
 
     class Transcriber
@@ -48,7 +49,7 @@ namespace drum::analysis
         std::vector<float> run (const LogMel& features, int& numFramesOut) const;
 
         /** `sampleRate` のモノラルの音 → 打点。間引き、入力の音量をそろえる（`info().levelInput` のとき）、対数メル、推論、打点を拾う、を順に行う。 */
-        Transcription transcribe (const std::vector<double>& mono, int sampleRate) const;
+        Transcription transcribe (const std::vector<double>& mono, int sampleRate, const KeepGoing& keepGoing = {}) const;
 
     private:
         struct Impl;

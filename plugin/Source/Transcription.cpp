@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace drum
 {
@@ -45,6 +46,18 @@ namespace drum
         }
 
         constexpr int bytesPerHit = 10;
+
+        // hits.mid を読む所の守り（壊れたファイル・わざと作ったファイルで、固まらないように。2026-12-25）。
+        // JUCE の MIDI の読み手には、時間が、数の 2 乗で伸びる所が 2 つある（クラウドの Linux、ふつうのビルドで測った）:
+        //  - テンポの換算（convertTimestampTicksToSeconds）は、イベント 1 つごとに、テンポと拍子の変わり目を、頭から順に見る
+        //    （変わり目 2 万個・140 KB で 1.5 秒、8 万個・560 KB で 23 秒。トラック 200 本 × 500 個・700 KB では 70 秒）
+        //  - 音の始まりと終わりの対を作る所（updateMatchedPairs）は、終わりの無い音が続くと、足りない終わりを、並びの途中に
+        //    差し込む（同じ音の始まり 20 万個・800 KB で 6 秒、40 万個・1.6 MB で 36 秒）
+        // 解析が書く hits.mid は、テンポが 1 つで、10 分の曲でも 200 KB に届かない。
+        // 大きさの上限は 2 MB。JUCE の読み手は、イベント 1 つごとに 200 バイトほどを使う（測った値: イベント 270 万個・8.1 MB の
+        // ファイルで、3 秒、メモリ 490 MB）。JUCE の配列は、伸ばすときに、確保できたかを確かめない（メモリが足りないと、落ちる）
+        constexpr juce::int64 maxHitsMidiBytes = 2 * 1024 * 1024;
+        constexpr double maxTempoWork = 1.0e8; // イベントの数 × テンポと拍子の変わり目の数。1e8 で、0.4 秒ほど
     }
 
     void sortHits (HitList& hits)
@@ -60,36 +73,69 @@ namespace drum
     bool readHitsMidi (const juce::File& file, HitList& hits, juce::String& error)
     {
         hits.clear();
-        juce::FileInputStream in (file);
-        if (! in.openedOk())
+        try
         {
-            error = utf8 ("MIDI ファイルを開けない: ") + file.getFullPathName();
-            return false;
-        }
-        juce::MidiFile midi;
-        if (! midi.readFrom (in))
-        {
-            error = utf8 ("MIDI ファイルとして読めない: ") + file.getFullPathName();
-            return false;
-        }
-        midi.convertTimestampTicksToSeconds();
-        for (int t = 0; t < midi.getNumTracks(); ++t)
-        {
-            const auto* track = midi.getTrack (t);
-            for (int i = 0; i < track->getNumEvents(); ++i)
+            if (file.getSize() > maxHitsMidiBytes)
             {
-                const auto& message = track->getEventPointer (i)->message;
-                if (! message.isNoteOn())
-                    continue;
-                const char* const name = kit::KitModel::classForNote (message.getNoteNumber());
-                const int cls = name != nullptr ? analysis::classIndex (name) : -1;
-                if (cls < 0)
-                    continue;
-                hits.push_back ({ cleanTime (message.getTimeStamp()), cls, juce::jlimit (1, 127, (int) message.getVelocity()) });
+                error = utf8 ("MIDI ファイルが大きすぎる（") + juce::String (maxHitsMidiBytes / (1024 * 1024)) + utf8 (" MB まで）: ") + file.getFullPathName();
+                return false;
             }
+            juce::FileInputStream in (file);
+            if (! in.openedOk())
+            {
+                error = utf8 ("MIDI ファイルを開けない: ") + file.getFullPathName();
+                return false;
+            }
+            juce::MidiFile midi;
+            // 音の始まりと終わりの対は、作らせない（打点にするのは、音の始まりだけ。対を作る処理は、終わりの無い音が多いと、固まる）
+            if (! midi.readFrom (in, false))
+            {
+                error = utf8 ("MIDI ファイルとして読めない: ") + file.getFullPathName();
+                return false;
+            }
+            // テンポの換算の手間を、先に数える（換算は、イベント 1 つごとに、テンポと拍子の変わり目を、頭から順に見る）
+            juce::int64 events = 0, tempoChanges = 0;
+            for (int t = 0; t < midi.getNumTracks(); ++t)
+            {
+                const auto* track = midi.getTrack (t);
+                events += track->getNumEvents();
+                for (int i = 0; i < track->getNumEvents(); ++i)
+                {
+                    const auto& message = track->getEventPointer (i)->message;
+                    if (message.isTempoMetaEvent() || message.isTimeSignatureMetaEvent())
+                        ++tempoChanges;
+                }
+            }
+            if ((double) events * (double) tempoChanges > maxTempoWork)
+            {
+                error = utf8 ("MIDI ファイルの、テンポと拍子の変わり目が多すぎる（") + juce::String (tempoChanges) + utf8 (" 個）: ") + file.getFullPathName();
+                return false;
+            }
+            midi.convertTimestampTicksToSeconds();
+            for (int t = 0; t < midi.getNumTracks(); ++t)
+            {
+                const auto* track = midi.getTrack (t);
+                for (int i = 0; i < track->getNumEvents(); ++i)
+                {
+                    const auto& message = track->getEventPointer (i)->message;
+                    if (! message.isNoteOn())
+                        continue;
+                    const char* const name = kit::KitModel::classForNote (message.getNoteNumber());
+                    const int cls = name != nullptr ? analysis::classIndex (name) : -1;
+                    if (cls < 0)
+                        continue;
+                    hits.push_back ({ cleanTime (message.getTimeStamp()), cls, juce::jlimit (1, 127, (int) message.getVelocity()) });
+                }
+            }
+            sortHits (hits);
+            return true;
         }
-        sortHits (hits);
-        return true;
+        catch (const std::bad_alloc&)
+        {
+            hits.clear();
+            error = utf8 ("メモリが足りなくて、MIDI ファイルを読めない: ") + file.getFullPathName();
+            return false;
+        }
     }
 
     juce::String encodeHits (const HitList& hits)

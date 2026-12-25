@@ -4,6 +4,7 @@
 #include "Analysis/Analyzer.h"
 #include "Analysis/OnnxRuntimeLoader.h"
 #include "AudioFileChecks.h"
+#include "JsonFile.h"
 #include "Text.h"
 
 #include <algorithm>
@@ -32,10 +33,13 @@ namespace drum
 
     bool readModelInfo (const juce::File& jsonFile, analysis::ModelInfo& info, juce::String& error)
     {
-        const auto root = juce::JSON::parse (jsonFile);
-        if (! root.isObject())
+        juce::var root;
+        const auto read = readJsonFile (jsonFile, root);
+        if (root.getDynamicObject() == nullptr) // isObject() は、配列でも true を返す
         {
             error = utf8 ("採譜モデルの json を読めない（.onnx と同じ名前の .json が隣に要る）: ") + jsonFile.getFullPathName();
+            if (read.failed())
+                error += utf8 ("（") + read.getErrorMessage() + utf8 ("）");
             return false;
         }
         const auto features = root["features"];
@@ -49,7 +53,14 @@ namespace drum
             info.features.fMax = static_cast<double> (features.getProperty ("f_max", info.features.fMax));
             info.features.logScale = static_cast<double> (features.getProperty ("log_scale", info.features.logScale));
         }
+        // 上限は、壊れた json を見分けるための、広い値（ふつうのモデルは、届かない: 22050 Hz、窓 1024、コマ 220、メル 64）。
+        // 桁外れの値を通すと、メモリが尽きるまで確保しに行くか、採譜の段が、何分も掛かる（2026-12-25 に測った: 16 秒のステムで、
+        // 窓が 2^20 だと 162 秒、コマが 1 サンプルだと 21 秒）。窓は 65,536（2^16）まで、メルは 1,024 まで（メルのフィルタの表は、
+        // メルの数 × 窓の半分。上限いっぱいで 270 MB）、コマの数は、1 秒に 1,000 まで（ふつうは 100。コマが細かいと、推論が、
+        // その分だけ長く掛かり、推論の間は、中止が効かない）
         if (info.features.sampleRate <= 0 || info.features.fftSize <= 0 || info.features.hop <= 0 || info.features.numMels <= 0
+            || info.features.sampleRate > 768000 || info.features.fftSize > (1 << 16) || info.features.hop > (1 << 20) || info.features.numMels > 1024
+            || static_cast<juce::int64> (info.features.hop) * 1000 < info.features.sampleRate
             || ! (info.features.logScale > 0.0))
         {
             error = utf8 ("採譜モデルの json の features がおかしい: ") + jsonFile.getFullPathName();
@@ -102,6 +113,12 @@ namespace drum
 
     bool readMono (const juce::File& file, std::vector<double>& mono, int& sampleRate, juce::String& error, double maxSeconds)
     {
+        // 付属の塊の長さを、読み手を作る前に確かめる（読み手は、書いてある長さの通りに確保して、確かめずに読む。AudioFileChecks.h の 4）
+        if (const auto chunkProblem = audioChunkProblem (file); chunkProblem.isNotEmpty())
+        {
+            error = chunkProblem + file.getFullPathName();
+            return false;
+        }
         juce::AudioFormatManager formats;
         formats.registerBasicFormats();
         std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
@@ -110,19 +127,19 @@ namespace drum
             error = unreadableAudioMessage() + file.getFullPathName();
             return false;
         }
+        // ヘッダーの言う形（チャンネル数、サンプリング周波数、長さ）を、確保の前に確かめる（壊れたヘッダーは、桁外れの値を言う。
+        // 長すぎるファイルも、ここで断る。AudioFileChecks.h の 3）
+        if (const auto problem = audioShapeProblem (*reader, maxSeconds); problem.isNotEmpty())
+        {
+            error = problem + file.getFullPathName();
+            return false;
+        }
         const int numChannels = static_cast<int> (reader->numChannels);
         const juce::int64 numSamples = reader->lengthInSamples;
         sampleRate = static_cast<int> (std::lround (reader->sampleRate));
         if (numChannels <= 0 || numSamples <= 0 || sampleRate <= 0)
         {
             error = utf8 ("音が入っていない: ") + file.getFullPathName();
-            return false;
-        }
-        const double seconds = static_cast<double> (numSamples) / sampleRate;
-        if (seconds > maxSeconds)
-        {
-            error = utf8 ("長すぎる（") + juce::String (seconds / 60.0, 1) + utf8 (" 分。") + juce::String (maxSeconds / 60.0, 0) + utf8 (" 分まで）: ")
-                    + file.getFullPathName();
             return false;
         }
 
@@ -254,7 +271,11 @@ namespace drum
             std::vector<analysis::Hit> hits;
             {
                 const analysis::Transcriber transcriber (modelBytes.getData(), modelBytes.getSize(), info, request.numThreads);
-                const auto transcription = transcriber.transcribe (mono, sampleRate);
+                // 間引きと対数メルの間も、進み具合の関数を呼ぶ（中止を見る。ふつうのモデルでは、この段は数秒だが、json の数字が
+                // 極端だと、何分も掛かる）
+                const auto transcription = transcriber.transcribe (mono, sampleRate, [&wanted] { return wanted (AnalysisStage::transcribing, readEnd); });
+                if (transcription.cancelled)
+                    return;
                 hits.reserve (transcription.hits.size());
                 for (const auto& onset : transcription.hits)
                 {

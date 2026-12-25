@@ -46,8 +46,15 @@ namespace kit
     public:
         static constexpr double velocityRangeDb = 30.0;  // 範囲の指定が無いとき: 最も大きい音から、この幅までを強さで表す
         static constexpr double defaultLeadSeconds = 0.002;
+        // 壊れたファイルを見分けるための、広い上限（ふつうのキットは、届かない）: 音 1 つの長さ、
+        // kit.json に書いてある dB の値（ピーク、強さの範囲）の絶対値
+        static constexpr double maxSoundSeconds = 600.0;
+        static constexpr double maxDbMagnitude = 1000.0;
 
-        // kit.json を読み、WAV をメモリに載せる。失敗したら false と理由。
+        // kit.json を読み、WAV をメモリに載せる。失敗したら false と理由（このキットの中身は、変わらない）。
+        // 壊れた kit.json や音声ファイル（項目の形が違う、入れ子が深すぎる、ヘッダーの言う長さやチャンネル数が桁外れ、数でない値、
+        // メモリの確保の失敗）は、落ちずに断る。kit.json のピークと強さの範囲は、数（絶対値が maxDbMagnitude 以下）でなければ、
+        // 使わない（ピークは、音から測る。強さの範囲は、既定）＝ そのまま使うと、音の倍率が、数でない値になって、ホストに出る
         bool loadFromJson (const juce::File& kitJson, juce::String& error);
 
         // コードで合成した仮のキット（kit.json が無いときの既定）
@@ -70,6 +77,8 @@ namespace kit
         static int noteForClass (const juce::String& cls) noexcept;
 
     private:
+        bool loadFromJsonOrThrow (const juce::File& kitJson, juce::String& error);
+
         std::vector<Part> parts_;
         juce::String name_;
         double leadSec_ = 0.0;

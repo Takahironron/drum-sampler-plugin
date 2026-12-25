@@ -15,6 +15,7 @@
 //   2. 途中で中止すると、すぐ止まり、キット・打点・元のステムは前のまま、結果のフォルダはできない
 //   3. 解析の途中でプロセッサーを壊しても（DAW でプラグインを閉じる場面）、止まるのを待って、落ちない
 //   4. 採譜モデルが無い、ステムが音声ファイルでない、のときは、理由の付いた失敗になる
+//   6. 採譜の段（間引き、対数メル）の途中でも、中止が効く（進み具合の関数が false を返したら、そこで止まる）
 //   5. （`--check-settings`）選んだ採譜モデルの場所（日本語の入ったパス）を、別のプロセッサーも読める。先に作ってあった
 //      プロセッサーも、まだ選んでいなければ読み直す
 //
@@ -22,6 +23,7 @@
 #include <juce_audio_utils/juce_audio_utils.h>
 
 #include "../Source/PluginProcessor.h"
+#include "../Source/StemAnalysis.h"
 #include "../Source/Text.h"
 #include "../Source/Transcription.h"
 #include "Console.h"
@@ -300,6 +302,32 @@ namespace
         check (destroySeconds < 5.0, "止まるのを待って壊れる（" + number (destroySeconds, 2) + " 秒）");
         pumpFor (0.3); // 壊した後に、残っていた知らせが届いても落ちない
         check (! job3.getChildFile ("kit.json").exists(), "結果のフォルダはできない");
+
+        std::cout << "6. 採譜の段の途中で中止する" << std::endl;
+        {
+            // 解析の関数を、じかに呼ぶ。進み具合の関数は、採譜の段の 50 回目の知らせで、false を返す。採譜の段は、間引きと対数メルの
+            // 間も、この関数を呼ぶ（段の頭の 1 回しか呼ばなければ、50 回目は来ないので、解析は、最後まで進む ＝ ここが × になる）
+            drum::StemAnalysisRequest request;
+            request.stem = stem;
+            request.model = model;
+            request.outputDir = work.getChildFile ("job6");
+            int transcribingCalls = 0, callsAfterStop = 0;
+            bool stopRequested = false;
+            const auto result = drum::analyzeStem (request, [&] (drum::AnalysisStage stage, double)
+            {
+                if (stopRequested)
+                {
+                    ++callsAfterStop;
+                    return false;
+                }
+                if (stage == drum::AnalysisStage::transcribing && ++transcribingCalls == 50)
+                    stopRequested = true;
+                return ! stopRequested;
+            });
+            check (result.cancelled && ! result.ok && transcribingCalls == 50 && callsAfterStop == 0,
+                   "採譜の段の 50 回目の知らせで止めると、そこで止まる（その後の知らせ " + std::to_string (callsAfterStop) + " 回）" + text (result.error));
+            check (! request.outputDir.getChildFile ("kit.json").exists(), "結果のフォルダは、できない");
+        }
 
         if (checkSettings)
         {
