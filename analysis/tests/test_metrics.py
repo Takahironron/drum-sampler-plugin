@@ -340,3 +340,36 @@ def test_hits_at_same_position_edges():
     # 2 つのキックの間のタム: 前のキックに近い打、後ろのキックに近い打、どちらからも遠い打
     hits = [Hit(1.0, "kick", 100), Hit(1.2, "kick", 100), Hit(1.02, "tom_low", 90), Hit(1.18, "tom_low", 90), Hit(1.1, "tom_low", 90)]
     assert hits_at_same_position(hits) == (2, 3)
+
+
+def test_open_hihat_outcomes_sorts_what_the_transcriber_put_there():
+    """正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの: ハイハットだけ／両方／シンバルだけ／どちらも無い。"""
+    from drumeval.metrics import open_hihat_outcomes
+
+    ref = [Hit(1.0, "hihat_open", 90), Hit(2.0, "hihat_open", 90), Hit(3.0, "hihat_open", 90), Hit(4.0, "hihat_open", 90),
+           Hit(5.0, "hihat_closed", 90),  # クローズは、数えない
+           Hit(6.0, "hihat_open", 90), Hit(6.01, "crash", 100),  # 正解に、シンバルが同じ位置にある: 数えない（シンバルが出て、正しい）
+           Hit(7.0, "hihat_open", 90), Hit(7.2, "ride", 100)]  # 正解のシンバルが、離れている: 数える
+    est = [Hit(1.03, "hihat_closed", 80),  # ハイハットだけ（細かい種類は、問わない）
+           Hit(2.0, "hihat", 80), Hit(1.96, "crash", 80),  # 両方
+           Hit(3.04, "ride", 80),  # シンバルだけ
+           Hit(4.06, "hihat", 80), Hit(4.0, "snare", 80),  # 60 ms 離れたハイハットと、スネア: どちらも無い
+           Hit(5.0, "cymbal", 80), Hit(6.0, "cymbal", 80),
+           Hit(7.0, "hihat_open", 80), Hit(7.2, "ride", 80)]  # 離れたシンバルは、その位置のものと数えない
+    want = {"hits": 5, "hihat": 2, "both": 1, "cymbal": 1, "none": 1}
+    assert open_hihat_outcomes(ref, est) == want
+    assert open_hihat_outcomes(iter(ref), iter(est[::-1])) == want  # 1 回しか読めない入力でも、順が違っても、同じ
+    assert sum(v for k, v in want.items() if k != "hits") == want["hits"]
+    assert open_hihat_outcomes(ref, est, tolerance=0.07)["none"] == 0  # 幅を広げると、60 ms 離れたハイハットが入る
+    assert open_hihat_outcomes(ref, []) == {"hits": 5, "hihat": 0, "both": 0, "cymbal": 0, "none": 5}
+
+
+def test_open_hihat_outcomes_needs_fine_labels():
+    """細かい種類の無い正解（疑似正解 ＝ 粗い 5 種類だけ）と、オープンのハイハットの無い曲では、数える打が無い。"""
+    from drumeval.metrics import open_hihat_outcomes
+
+    zero = {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}
+    assert open_hihat_outcomes([], [Hit(1.0, "cymbal", 80)]) == zero
+    assert open_hihat_outcomes([Hit(1.0, "hihat", 90), Hit(2.0, "hihat_closed", 90), Hit(3.0, "hihat_pedal", 90)], [Hit(1.0, "cymbal", 80)]) == zero
+    # 正解のオープンのハイハットが、全部、正解のシンバルと同じ位置: 数える打が無い
+    assert open_hihat_outcomes([Hit(1.0, "hihat_open", 90), Hit(1.0, "crash", 90)], [Hit(1.0, "cymbal", 80)]) == zero

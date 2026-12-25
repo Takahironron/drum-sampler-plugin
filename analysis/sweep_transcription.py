@@ -16,8 +16,9 @@
 出す表:
 1. 曲ごとの音量（最大値、p95 ＝ 約 10 ms ごとの RMS の上から 5% の値）と、M0-1（そのまま／音量をそろえたとき）。
 2. 入力の条件ごとの F（モデルのしきい値）。条件は、そのまま、一律に下げる（`gain:-12`）、最大値をそろえる（`peak:-15`）、
-   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。最後の列は、採譜の打のうち、キックと同じ位置のタムの数
-   （`metrics.hits_at_same_position`。正解が要らない。採譜が、1 つの音を、キックとタムの両方として出している疑い。2026-12-25）。`squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
+   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。終わりの 2 つの列は、(a) 採譜の打のうち、キックと同じ位置のタムの数
+   （`metrics.hits_at_same_position`。正解が要らない。採譜が、1 つの音を、キックとタムの両方として出している疑い。2026-12-25）と、(b) 正解のオープンのハイハットの
+   位置に、採譜が出したもの（`metrics.open_hihat_outcomes`。細かい種類のある正解の曲だけ。2026-12-25）。`squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
    そろえる（録ったままのドラムを、曲から分けたステムの音に寄せる。正解つきの標本で、圧縮した音での崩れ方を見る。2026-12-23）。
 3. しきい値ごとの F（`--sweep-at` の条件ごと。既定は、そのまま・`peak:-15`・`p95:-30`）。
 
@@ -41,7 +42,7 @@ from drumeval.augment import squash  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
 from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
-from drumeval.metrics import hits_at_same_position  # noqa: E402
+from drumeval.metrics import hits_at_same_position, open_hihat_outcomes  # noqa: E402
 from drumeval.stems import read_stem_songs  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -85,12 +86,16 @@ class Tally:
         self.pooled = {c: [0, 0, 0] for c in classes}
         self.per_song: list[dict[str, float]] = []  # 曲ごとの {種類: F}（ラベルのある種類だけ）
         self.tom_at_kick = [0, 0]  # キックと同じ位置のタム、タムの打（推定の打だけで数える。正解もラベルも要らない）
+        # 正解のオープンのハイハットの位置に出たもの（`metrics.open_hihat_outcomes`。細かい種類のある正解だけ）
+        self.open_hihat = {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}
 
     def add(self, ref, est, labeled: tuple[str, ...]) -> None:
         est = list(est)
         n_at, n_tom = hits_at_same_position(est)
         self.tom_at_kick[0] += n_at
         self.tom_at_kick[1] += n_tom
+        for k, n in open_hihat_outcomes(ref, est).items():
+            self.open_hihat[k] += n
         st = transcription_scores(ref, est, self.classes)
         f = {}
         for c in self.classes:
@@ -125,6 +130,10 @@ class Tally:
     def tom_at_kick_cell(self) -> str:
         n_at, n_tom = self.tom_at_kick
         return f"{n_at}／{n_tom}" if n_tom else "—"
+
+    def open_hihat_cell(self) -> str:
+        oh = self.open_hihat
+        return f"{oh['hihat']}／{oh['both']}／{oh['cymbal']}／{oh['none']}" if oh["hits"] else "—"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -218,15 +227,19 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2. 入力の条件ごとの F
     lines += ["## 2. 入力の音量ごとの F（モデルのしきい値）", "",
-              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 |", "|---|" + "---|" * (len(classes) + 3)]
+              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い） |", "|---|" + "---|" * (len(classes) + 4)]
     for cond in conditions:
         t = at_model[cond]
-        lines.append(f"| {condition_name(cond)} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} | {np.nanmean(t.m0_per_song()):.3f} | {t.tom_at_kick_cell()} |")
+        lines.append(f"| {condition_name(cond)} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} | {np.nanmean(t.m0_per_song()):.3f} | {t.tom_at_kick_cell()} | {t.open_hihat_cell()} |")
     lines += ["", "- 数えた正解の打: " + "、".join(f"{c} {at_model['gain:0'].pooled[c][0]}" for c in classes),
               "- 「キックと同じ位置のタム」は、採譜の打のうち、キックの打と同じ位置（30 ms 以内）にあるタムの数（全部の曲の合計。打点だけで数える ＝ 正解が要らない。"
               "疑似正解の曲でも、全部の打を数える）。本物の演奏では、少ない（E-GMD の正解で、タムが 5 打以上の演奏の 9 割が、タムの 36% 以下）。"
               "多いときは、採譜が、1 つの音を、キックとタムの両方として出している疑いがある（音の大きいステムで出やすい ＝ 入力の音量で、数が変わるかを見る。"
-              "`docs/phase0/結果/2026-12-25_打の強さの正しさ.md` の 16）", ""]
+              "`docs/phase0/結果/2026-12-25_打の強さの正しさ.md` の 16）",
+              "- 「オープンのハイハットの位置」は、正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの（全部の曲の合計。"
+              "ハイハットだけ／ハイハットとシンバルの両方／シンバルだけ／どちらも無い。正解に、シンバルが同じ位置にある打は、数えない。"
+              "正解に、細かい種類のある曲だけ ＝ 疑似正解の曲は、入らない）。シンバルが出ると、書き出した MIDI では、その位置に、シンバルの"
+              "ノートがある。v6 は、生音のキットで出す（`docs/phase0/結果/2026-12-25_パート分けの調べ_打の音の行き先と直せる範囲.md` の 10.4）", ""]
 
     # 3. しきい値ごとの F
     lines += ["## 3. しきい値ごとの F", ""]

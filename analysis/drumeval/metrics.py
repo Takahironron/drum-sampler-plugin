@@ -153,6 +153,48 @@ def hits_at_same_position(hits: Iterable[Hit], cls: str = "tom", other: str = "k
     return int(np.sum(np.minimum(np.abs(a - before), np.abs(a - after)) <= tolerance)), int(a.size)
 
 
+OPEN_HIHAT_CLASS = "hihat_open"  # 正解の細かい種類の名前（`labels.FINE_TO_COARSE`）
+
+
+def open_hihat_outcomes(reference: Iterable[Hit], estimated: Iterable[Hit], tolerance: float = ONSET_TOLERANCE_SEC) -> dict[str, int]:
+    """正解のオープンのハイハットの位置（`tolerance` 秒以内）に、採譜が出したものの数。
+
+    戻り値: `{"hits": 数えた正解のオープンのハイハット, "hihat": ハイハットだけ, "both": ハイハットとシンバルの両方,
+    "cymbal": シンバルだけ, "none": どちらも無い}`（hits は、あとの 4 つの和）。
+
+    v6 は、生音のキットのオープンのハイハットに、シンバルを出すことがある（2026-12-25 に見つけた。StemGMD の 20 曲の 96 打で、
+    ハイハットだけ 58、両方 22、シンバルだけ 6、どちらも無い 10。E-GMD の音では、55 打のうち 55 が、ハイハットだけ）。書き出した MIDI
+    では、オープンのハイハットの位置に、シンバルのノートがある（か、何も無い）。切り出したキットのまま鳴らす分には、パート分けが、
+    その音を、打のあるパートに入れるので、鳴る ＝ 距離には、出にくい（`docs/phase0/結果/2026-12-25_パート分けの調べ_打の音の行き先と
+    直せる範囲.md` の 10.4 節）。採譜モデルどうしを比べる数。
+
+    - 正解に、細かい種類（`hihat_open`）がある標本にだけ、数が出る。疑似正解（区分 A）には、細かい種類が無い ＝ hits が 0。
+    - 正解に、シンバルが同じ位置にある打は、数えない（その位置のシンバルは、正しい）。
+    - 推定の打は、粗い 5 種類にまとめて見る（クローズとオープンを分けない）。
+    """
+    reference, estimated = list(reference), list(estimated)  # 何回かなめるので、1 回しか読めない入力でも、同じ答えにする
+    out = {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}
+    open_t = np.array(sorted(h.time for h in reference if h.cls == OPEN_HIHAT_CLASS), dtype=np.float64)
+    if open_t.size == 0:
+        return out
+
+    def near(times: np.ndarray, others: list[float]) -> np.ndarray:
+        """`times` のそれぞれに、`others` のどれかが、tolerance 以内にあるか。"""
+        b = np.array(sorted(others), dtype=np.float64)
+        if b.size == 0:
+            return np.zeros(times.size, dtype=bool)
+        i = np.searchsorted(b, times)
+        before, after = b[np.clip(i - 1, 0, b.size - 1)], b[np.clip(i, 0, b.size - 1)]
+        return np.minimum(np.abs(times - before), np.abs(times - after)) <= tolerance
+
+    open_t = open_t[~near(open_t, [h.time for h in reference if to_coarse(h.cls) == "cymbal"])]
+    hh = near(open_t, [h.time for h in estimated if to_coarse(h.cls) == "hihat"])
+    cy = near(open_t, [h.time for h in estimated if to_coarse(h.cls) == "cymbal"])
+    out.update(hits=int(open_t.size), hihat=int(np.sum(hh & ~cy)), both=int(np.sum(hh & cy)), cymbal=int(np.sum(~hh & cy)),
+               none=int(np.sum(~hh & ~cy)))
+    return out
+
+
 def m0_transcription_score(
     reference: Iterable[Hit],
     estimated: Iterable[Hit],

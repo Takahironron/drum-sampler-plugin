@@ -326,3 +326,88 @@ def test_tom_at_kick_line_names_songs_with_a_high_share():
     assert s["pooled_tom_at_kick"] == {"at_kick": 6, "hits": 13}
     assert s["per_song"]["a01"]["midi_tom_at_kick"] == 0.125 and "midi_tom_at_kick" not in s["per_song"]["a06"]
     assert s["means"]["midi_tom_at_kick"] == 0.5625 and s["counts"]["midi_tom_at_kick"] == 2
+
+
+def test_open_hihat_outcomes_in_table_summary_and_json(tmp_path):
+    """正解のオープンのハイハットの位置に、採譜が出したもの（`metrics.open_hihat_outcomes`）: 表の欄、まとめの行、JSON。オープンの
+    ハイハットの無い曲には、出ない。採譜の打（モデルの出力そのまま）と、MIDI にする打の、両方で数える。"""
+    import json
+
+    import soundfile as sf
+
+    from drumeval import Hit
+
+    sr, beat = 22050, 0.6
+    rng = np.random.default_rng(3)
+
+    def at(bar: int, beats: float) -> float:
+        return 0.1 + (bar * 4 + beats) * beat
+
+    def groove(bars: int, open_bars: tuple[int, ...]) -> list[Hit]:
+        hits = []
+        for bar in range(bars):
+            hits += [Hit(at(bar, 0), "kick", 110), Hit(at(bar, 2), "kick", 100), Hit(at(bar, 1), "snare", 105), Hit(at(bar, 3), "snare", 95)]
+            hits += [Hit(at(bar, k + 0.5), "hihat_open" if bar in open_bars and k == 1 else "hihat_closed", 80) for k in range(4)]
+        return hits
+
+    def make(song_id: str, truth: list[Hit], est: list[Hit]) -> None:
+        song = tmp_path / "stems" / song_id
+        song.mkdir(parents=True)
+        x = render(truth, sr=sr, duration=max(h.time for h in truth) + 1.0)
+        sf.write(song / "drums.wav", (x + 1e-4 * rng.standard_normal(x.size)).astype(np.float32), sr)
+        save_hits_csv(sorted(truth, key=lambda h: h.time), song / "hits.csv")
+        (tmp_path / "est").mkdir(exist_ok=True)
+        save_hits_csv(sorted(est, key=lambda h: h.time), tmp_path / "est" / f"{song_id}.csv")
+
+    # o01: 小節 0〜3 の 1.5 拍目が、オープンのハイハット。採譜は、そこに、ハイハットだけ／ハイハットとシンバル／シンバルだけ／何も無い
+    truth = groove(8, (0, 1, 2, 3))
+    est = [h for h in truth if h.cls != "hihat_open"]
+    est += [Hit(at(0, 1.5), "hihat_closed", 80), Hit(at(1, 1.5), "hihat_closed", 80), Hit(at(1, 1.5) + 0.01, "crash", 80), Hit(at(2, 1.5), "crash", 80)]
+    make("o01", truth, est)
+    make("o02", groove(8, ()), groove(8, ()) + [Hit(at(0, 1.5), "crash", 80)])  # オープンのハイハットが無い: クローズの位置のシンバルは、数えない
+    out, summary_path = tmp_path / "r.md", tmp_path / "r.json"
+    script = Path(__file__).resolve().parents[1] / "run_eval.py"
+    r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--est-dir", str(tmp_path / "est"), "--parts", "nmfd", "--start", "0",
+                        "--out", str(out), "--json", str(summary_path)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lines = out.read_text(encoding="utf-8").splitlines()
+    heads = [h.strip() for h in lines[2].split("|")[1:-1]]
+    col_est = "正解のオープンのハイハットの位置に出た打（ハイハットだけ/両方/シンバルだけ/無い。採譜の打）"
+    col_midi = "正解のオープンのハイハットの位置に出た打（同じ順。MIDI にする打）"
+    cells = {}
+    for ln in lines[4:6]:
+        row = dict(zip(heads, [v.strip() for v in ln.split("|")[1:-1]]))
+        cells[row["曲ID"]] = (row[col_est], row[col_midi])
+    assert cells["o01"][0] == "1/1/1/1" and cells["o02"] == ("", "")
+    midi = [int(v) for v in cells["o01"][1].split("/")]
+    assert len(midi) == 4 and sum(midi) == 4  # MIDI にする打は、合わせ直しと、音の無い打の除外の後（数は、同じ 4 打を分ける）
+    line = next(ln for ln in lines if ln.startswith("- 正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの"))
+    assert "採譜の打 ＝ ハイハットだけ 1、ハイハットとシンバルの両方 1、シンバルだけ 1、どちらも無い 1（4 打。シンバルが出た打 2／4 ＝ 50.0%）" in line
+    assert "。MIDI にする打 ＝ ハイハットだけ " in line
+    s = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert s["pooled_open_hihat"] == {"hits": 4, "hihat": 1, "both": 1, "cymbal": 1, "none": 1}
+    assert s["pooled_midi_open_hihat"] == dict(zip(("hits", "hihat", "both", "cymbal", "none"), [4, *midi]))
+    assert s["per_song"]["o01"]["open_hihat_cymbal"] == 0.5 and "open_hihat_cymbal" not in s["per_song"]["o02"]
+    assert s["per_song"]["o01"]["midi_open_hihat_cymbal"] == (midi[1] + midi[2]) / 4 and s["counts"]["open_hihat_cymbal"] == 1
+
+
+def test_open_hihat_line_is_left_out_without_open_hihats():
+    """まとめの行: 数える打のある曲が無ければ、行を出さない。MIDI にする打の数が無い回（`--parts nmfd` でない回）は、採譜の打だけ。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import run_eval
+
+    def values(hihat: int, both: int, cymbal: int, none: int) -> dict:
+        return {"hits": hihat + both + cymbal + none, "hihat": hihat, "both": both, "cymbal": cymbal, "none": none}
+
+    assert run_eval.open_hihat_line([]) is None and run_eval.open_hihat_line([{"id": "a00"}]) is None
+    assert run_eval.pooled_open_hihat([{"id": "a00"}]) == {}
+    rows = [{"id": "a01", "open_hihat_values": values(5, 2, 1, 2)}, {"id": "a02", "open_hihat_values": values(3, 0, 0, 0)}, {"id": "a03"}]
+    line = run_eval.open_hihat_line(rows)
+    assert "採譜の打 ＝ ハイハットだけ 8、ハイハットとシンバルの両方 2、シンバルだけ 1、どちらも無い 2（13 打。シンバルが出た打 3／13 ＝ 23.1%）。採譜が、" in line
+    assert "MIDI にする打 ＝" not in line
+    rows[0]["midi_open_hihat_values"] = values(6, 2, 1, 1)
+    assert "。MIDI にする打 ＝ ハイハットだけ 6、ハイハットとシンバルの両方 2、シンバルだけ 1、どちらも無い 1（10 打。" in run_eval.open_hihat_line(rows)
+    s = run_eval.summary(rows)
+    assert s["pooled_open_hihat"] == values(8, 2, 1, 2) and s["pooled_midi_open_hihat"] == values(6, 2, 1, 1)
+    assert s["per_song"]["a01"]["open_hihat_cymbal"] == 0.3 and s["per_song"]["a02"]["open_hihat_cymbal"] == 0.0
+    assert "open_hihat_cymbal" not in s["per_song"]["a03"] and s["means"]["open_hihat_cymbal"] == 0.15
