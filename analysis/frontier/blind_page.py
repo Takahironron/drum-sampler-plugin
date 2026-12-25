@@ -24,6 +24,8 @@ import html
 import io
 import json
 import sys
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -175,24 +177,32 @@ def clip_uri(v: np.ndarray, sr: int, mp3: bool = False) -> str:
     return f"data:audio/{'mpeg' if mp3 else kind};base64," + base64.b64encode(encode(v, sr, kind)).decode("ascii")
 
 
+def song_trials(job: tuple) -> list[tuple]:
+    """1 曲分の、問の候補: (曲, 始まりの秒, サンプリング周波数, 元の音, {名前: 鳴らした音}, 組)。"""
+    d, pairs, original, per_song, seconds = job
+    out = []
+    for A, B in pairs:
+        f = {t: d / f"rerender_midi_{t}.wav" for t in (A, B)}
+        if not (d / f"{original}.wav").exists() or not all(p.exists() for p in f.values()):
+            continue
+        x, sr = load(d / f"{original}.wav")
+        y = {t: load(p)[0] for t, p in f.items()}
+        if x.ndim == 2 or any(v.ndim == 2 for v in y.values()):
+            x, y = both(x), {t: both(v) for t, v in y.items()}
+        n = min(len(x), *(len(v) for v in y.values()))
+        y = {t: v[:n] * gain_to(line(x[:n], sr), line(v[:n], sr), sr) for t, v in y.items()}
+        for t0 in windows(x[:n], y[A], y[B], sr, per_song, seconds):
+            i, j = int(t0 * sr), min(int((t0 + seconds) * sr), n)
+            out.append((d.name, t0, sr, x[i:j].copy(), {t: v[i:j].copy() for t, v in y.items()}, (A, B)))  # 切り出した分だけを持つ（曲の全体を残さない）
+    return out
+
+
 def make(a) -> int:
     rng = np.random.default_rng(a.seed)
     pairs = [(a.first, a.second)] + [tuple(p.split(":")) for p in a.also]
-    trials = []
-    for d in sorted(p for p in a.stems.iterdir() if p.is_dir()):
-        for A, B in pairs:
-            f = {t: d / f"rerender_midi_{t}.wav" for t in (A, B)}
-            if not (d / f"{a.original}.wav").exists() or not all(p.exists() for p in f.values()):
-                continue
-            x, sr = load(d / f"{a.original}.wav")
-            y = {t: load(p)[0] for t, p in f.items()}
-            if x.ndim == 2 or any(v.ndim == 2 for v in y.values()):
-                x, y = both(x), {t: both(v) for t, v in y.items()}
-            n = min(len(x), *(len(v) for v in y.values()))
-            y = {t: v[:n] * gain_to(line(x[:n], sr), line(v[:n], sr), sr) for t, v in y.items()}
-            for t0 in windows(x[:n], y[A], y[B], sr, a.per_song, a.seconds):
-                i, j = int(t0 * sr), min(int((t0 + a.seconds) * sr), n)
-                trials.append((d.name, t0, sr, x[i:j], {t: v[i:j] for t, v in y.items()}, (A, B)))
+    jobs = [(d, pairs, a.original, a.per_song, a.seconds) for d in sorted(p for p in a.stems.iterdir() if p.is_dir())]
+    with ProcessPoolExecutor(a.jobs) if a.jobs > 1 else nullcontext() as ex:
+        trials = [t for part in (ex.map(song_trials, jobs) if ex else map(song_trials, jobs)) for t in part]
     if a.questions:  # 組ごとに、くじで減らす
         keep = []
         for p in pairs:
@@ -311,6 +321,7 @@ def main() -> int:
     m.add_argument("--seed", type=int, default=0)
     m.add_argument("--also", action="append", default=[], help="ほかに混ぜる組（fr1:fr2 の形）")
     m.add_argument("--questions", type=int, default=0, help="組ごとの問の数の上限（くじで減らす。0 は減らさない）")
+    m.add_argument("--jobs", type=int, default=1, help="同時に読む曲の数（曲の全体から作るときは、4 くらいに）")
     m.add_argument("--mp3", action="store_true", help="音を MP3 にする（大きさは 4 分の 1 ほど）")
     m.add_argument("--single", action="store_true", help="音を埋め込んだ 1 つのファイルにする")
     m.add_argument("--reveal", action="store_true", help="答え終わった後に、その場で答え合わせを見られるようにする")

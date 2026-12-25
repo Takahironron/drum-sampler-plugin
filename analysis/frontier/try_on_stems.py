@@ -20,7 +20,11 @@
   スネア 3、ハイハット 3、タム 6、シンバル 7）。どの音を鳴らすかを、MIDI のノートでも選べる。キットの音の数は、ほぼ同じ
 `--adapt` を付けると、`rerender_midi_fr4.wav`（fr3 ＋ 採譜を、その曲の音に合わせ直したもの。PyTorch と、`.onnx` の隣の `.best.pt` が要る）も書く。
 
-1 曲 1〜2 分。上書きするのは、ここに挙げた名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
+`--whole` を付けると、60 秒の切り出しではなく、**曲のドラムの最初から最後まで**でキットを作って鳴らす。名前は `fw0`・`fw1`・`fw1t`（ステレオなら `fw1s`・`fw1ts` も）、
+元は `original_cut_whole.wav`（と `original_cut_whole_stereo.wav`）。60 秒だと、キットの音の数に対して打が少なく、打の多くを「その打自身の音」で鳴らせてしまい、直した形が
+実際より良く聞こえる。製品と同じ条件で聞くのは、こちら。`fw1t` の音の数は、曲の長さに合わせて増やす（4 分で 96）。
+
+60 秒なら 1 曲 1〜2 分、`--whole` なら 4 分の曲で 5〜10 分（`--jobs 4` で、4 曲ずつ同時に）。上書きするのは、ここに挙げた名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
 """
 
 from __future__ import annotations
@@ -29,6 +33,8 @@ import argparse
 import os
 import sys
 import time
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -51,6 +57,7 @@ from frontier.spread import fit_spread, items_of  # noqa: E402
 from frontier.stereo import joined, split, stereo_kits  # noqa: E402
 
 SOUNDS = 48  # 段の表を持たせるときの、種類ごとの音の数（表が無いと、増やした分の多くは、どの強さでも鳴らない）
+SOUNDS_PER_SEC = 96 / 240  # `--whole` のときの、曲の長さに合わせた音の数（4 分で 96。段は 127 なので、それが上限）
 COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
 
@@ -71,8 +78,17 @@ def stereo_cut(song: Path, x: np.ndarray, sr: int) -> np.ndarray | None:
     return X if np.max(np.abs(X[:, 0] - X[:, 1])) > 1e-3 * np.max(np.abs(X)) else None
 
 
-def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | None = None, more: bool = False):
-    """(名前, 鳴らした音) を順に返す。`X` は、同じ区間のステレオの元（無ければ None）。`more` なら、fr2 と fr3 も。"""
+def whole_stem(song: Path) -> tuple[np.ndarray, int, np.ndarray | None]:
+    """曲のフォルダのドラムの、最初から最後まで: (モノラル, サンプリング周波数, ステレオ。モノラルの曲では None)。"""
+    import soundfile as sf
+
+    X, sr = sf.read(str(find_stem(song)), dtype="float64", always_2d=True)
+    x, X = X.mean(axis=1), X[:, :2]
+    return x, sr, X if X.shape[1] == 2 and np.max(np.abs(X[:, 0] - X[:, 1])) > 1e-3 * np.max(np.abs(X)) else None
+
+
+def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | None = None, more: bool = False, sounds: int = SOUNDS):
+    """(名前, 鳴らした音) を順に返す。`X` は、同じ区間のステレオの元（無ければ None）。`more` なら、fr2 と fr3 も。`sounds` は、段の表を持たせるときの音の数。"""
     dur = x.size / sr
 
     def steps(raw: list[Hit]):
@@ -84,7 +100,7 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
     hs1, kit1, _ = fit(x, sr, b, steps=())
     yield "fr1", render_notes(hs1, kit1, dur)
-    k = ordered(build(a.parts, a.sep_stats, raw, sr, kit_size=SOUNDS).kit)
+    k = ordered(build(a.parts, a.sep_stats, raw, sr, kit_size=sounds).kit)
     R = fit_spread(x, sr, k, items_of(b.hits, k))
     hst = R.result()[0]
     yield "fr1t", render_midi(hst, R.expanded(), duration=dur)
@@ -109,45 +125,66 @@ def level_to(x: np.ndarray, y: np.ndarray, sr: int) -> np.ndarray:
     return (y * min(gain_to(x, y.reshape(len(y), -1).mean(axis=1), sr), 0.99 / (np.max(np.abs(y)) + 1e-9))).astype(np.float32)
 
 
-def main() -> int:
+def one_song(job: tuple) -> tuple[str, dict, dict, float]:
+    """1 曲分の WAV を書き、(曲, 種類ごとの距離, 左右を別々に測った「耳」, 秒) を返す。"""
     import soundfile as sf
 
+    d, model, adapt, more, whole = job
+    t0, name0 = time.time(), "original_cut_whole" if whole else "original_cut"
+    os.environ["FRONTIER_MODEL"] = str(model)
+    if whole:
+        x, sr, X = whole_stem(d)
+        sf.write(d / f"{name0}.wav", x.astype(np.float32), sr)
+    else:
+        x, sr = read(d / "original_cut.wav")
+        X = stereo_cut(d, x, sr)
+    if X is not None:
+        sf.write(d / f"{name0}_stereo.wav", X.astype(np.float32), sr)
+    rows: dict[str, dict[str, float]] = {}
+    sides: dict[str, float] = {}
+    mono = {}
+    sounds = int(np.clip(round(SOUNDS_PER_SEC * x.size / sr), SOUNDS, 127)) if whole else SOUNDS
+    for name, y in renders(x, sr, model, adapt, X, more, sounds):
+        name = name.replace("fr", "fw") if whole else name
+        sf.write(d / f"rerender_midi_{name}.wav", level_to(x, y, sr), sr)
+        if y.ndim == 2:  # ステレオは、左右をつないで、別に測る（モノラルにした音は、元になった fr1・fr1t と同じ）
+            both = lambda v: measure(joined(X, sr), joined(v, sr), sr)["ear"]  # noqa: E731
+            sides = sides or {"元をモノラルに": both(np.stack([x, x], axis=1))}
+            sides.update({n: both(np.stack([v, v], axis=1)) for n, v in mono.items() if n not in sides})
+            sides[name] = both(y)
+            continue
+        mono[name] = y
+        rows[name] = measure(x, y, sr)
+    return d.name, rows, sides, time.time() - t0
+
+
+def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stems", type=Path)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--songs", default="", help="a01,a03 のように、曲を絞る")
+    ap.add_argument("--whole", action="store_true", help="60 秒の切り出しではなく、曲の最初から最後までで作る（fw0・fw1・fw1t …）")
+    ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる曲の数")
     ap.add_argument("--more", action="store_true", help="段の表を使わない形（fr2）と、ノートを増やした形（fr3）も書く")
     ap.add_argument("--adapt", action="store_true")
     ap.add_argument("--out", type=Path, default=None, help="表を書く Markdown")
     a = ap.parse_args()
     if not a.model.exists():
         ap.error(f"採譜モデルが無い: {a.model}")
-    os.environ["FRONTIER_MODEL"] = str(a.model)
     want = {s for s in a.songs.split(",") if s}
-    dirs = [d for d in sorted(p for p in a.stems.iterdir() if p.is_dir()) if (d / "original_cut.wav").exists() and (not want or d.name in want)]
+    ready = (lambda d: find_stem(d) is not None) if a.whole else (lambda d: (d / "original_cut.wav").exists())
+    dirs = [d for d in sorted(p for p in a.stems.iterdir() if p.is_dir()) if (not want or d.name in want) and ready(d)]
     if not dirs:
-        ap.error(f"{a.stems} の下に、original_cut.wav のある曲のフォルダが無い（先に run_eval.py --render）")
+        ap.error(f"{a.stems} の下に、" + ("ドラムの WAV のある曲のフォルダが無い" if a.whole else "original_cut.wav のある曲のフォルダが無い（先に run_eval.py --render）"))
     table: dict[str, dict[str, dict[str, float]]] = {}
     stereo: dict[str, dict[str, float]] = {}
-    for d in dirs:
-        t0 = time.time()
-        x, sr = read(d / "original_cut.wav")
-        table[d.name] = {}
-        X = stereo_cut(d, x, sr)
-        if X is not None:
-            sf.write(d / "original_cut_stereo.wav", X.astype(np.float32), sr)
-        mono = {}
-        for name, y in renders(x, sr, a.model, a.adapt, X, a.more):
-            sf.write(d / f"rerender_midi_{name}.wav", level_to(x, y, sr), sr)
-            if y.ndim == 2:  # ステレオは、左右をつないで、別に測る（モノラルにした音は、元になった fr1・fr1t と同じ）
-                both = lambda v: measure(joined(X, sr), joined(v, sr), sr)["ear"]  # noqa: E731
-                row = stereo.setdefault(d.name, {"元をモノラルに": both(np.stack([x, x], axis=1))})
-                row.update({n: both(np.stack([v, v], axis=1)) for n, v in mono.items() if n not in row})
-                row[name] = both(y)
-                continue
-            mono[name] = y
-            table[d.name][name] = measure(x, y, sr)
-        print(f"{d.name}: " + "  ".join(f"{n} {r['ear']:.3f}" for n, r in table[d.name].items()) + f"（耳 ＝ 聞こえ＋抜け＋余分。{time.time() - t0:.0f} 秒）", flush=True)
+    jobs = [(d, a.model, a.adapt, a.more, a.whole) for d in dirs]
+    with ProcessPoolExecutor(max(a.jobs, 1)) if a.jobs > 1 else nullcontext() as ex:
+        for name, rows, sides, sec in (ex.map(one_song, jobs) if ex else map(one_song, jobs)):
+            table[name] = rows
+            if sides:
+                stereo[name] = sides
+            print(f"{name}: " + "  ".join(f"{n} {r['ear']:.3f}" for n, r in rows.items()) + f"（耳 ＝ 聞こえ＋抜け＋余分。{sec:.0f} 秒）", flush=True)
     names = list(next(iter(table.values())))
     lines = ["| 曲 | " + " | ".join(f"{n} {label}" for _, label in COLUMNS[:2] for n in names) + " |", "|---" * (1 + 2 * len(names)) + "|"]
     for s, r in table.items():

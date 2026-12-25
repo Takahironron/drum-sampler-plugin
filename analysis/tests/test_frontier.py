@@ -19,6 +19,7 @@ from drumeval.synth import render  # noqa: E402
 from frontier.earrender import EarRenderer, Item  # noqa: E402
 from frontier.exp3_graft import graft  # noqa: E402
 from frontier.exp6_refit import refit_levels  # noqa: E402
+from frontier.exp24_noself import NoSelf, render_items  # noqa: E402
 from frontier.exp8_select import choose  # noqa: E402
 from frontier.exp9_notes import fit_notes, rand_index  # noqa: E402
 from frontier.final import ordered  # noqa: E402
@@ -28,6 +29,7 @@ from frontier.percept import compare  # noqa: E402
 from frontier.polish import polish  # noqa: E402
 from frontier.spread import fit_spread, items_of  # noqa: E402
 from frontier.stereo import fit_gains, note_sounds, pan_and_gain, separate_stereo, split, stereo_kits  # noqa: E402
+from frontier.try_on_stems import one_song  # noqa: E402
 
 SR = 22050
 
@@ -442,3 +444,54 @@ def test_offsets_cross_check_finds_the_far_one_and_the_ones_to_bring_back():
     text = report(own, public)
     assert "両方で使える 5 本" in text and "中央 +1.3 ms" in text and "10 ms より離れているもの 1 本" in text and keys[4] in text
     assert "公開の一覧に値があるもの 1 本（うち、自分たちの値も 10 ms 以内で合うもの 1 本）" in text
+
+
+def test_without_its_own_sound_each_hit_borrows_another():
+    """「その打自身の音」を使わせない測り方（実験 24）: どの打も、ほかの打の音で鳴る。使わせれば、書き出した MIDI とキットの音と同じ。"""
+    sounds = [_tone(60 + 8 * k, 0.05 + 0.01 * k, 0.3, amp=0.4 * 0.93**k, seed=k) for k in range(8)]
+    kit = _kit({"kick": sounds})
+    times = [0.1 + 0.35 * k for k in range(len(sounds))]
+    kit.parts["kick"][0].source_times[:] = times
+    x = np.zeros(int(3.2 * SR))
+    for t, a in zip(times, sounds):
+        n = int(round(t * SR)) - int(round(0.002 * SR))
+        x[n : n + a.size] += a
+    items = lambda: [Item("kick", t, p) for t, p in zip(times, kit.parts["kick"][0].peaks_db)]  # noqa: E731
+    for allow in (True, False):
+        R = NoSelf(x, kit, SR, allow=allow, onset=1.0)
+        R.load(items())
+        R.sweep()
+        R.fit_table("kick")
+        R.sweep()
+        own = NoSelf(x, kit, SR).own
+        mine = [own["kick", round(i.time, 6)] == R.seat(i)[0] for i in R.every()]
+        y = render_items(R, 3.2)
+        if allow:
+            assert all(mine)
+            np.testing.assert_allclose(y, render_midi(R.result()[0], R.expanded(), duration=3.2), atol=1e-12)
+            best = compare(x, y, SR)["loudness"]
+        else:
+            assert not any(mine)
+            assert compare(x, y, SR)["loudness"] > 5 * best
+
+
+def test_whole_song_mode_uses_the_stem_from_start_to_end(tmp_path):
+    """`try_on_stems.py --whole`: 切り出しではなく、曲のフォルダのドラムの最初から最後までで作り、名前を分ける。書いた後も、曲のドラムの WAV は見つかる。"""
+    sf = pytest.importorskip("soundfile")
+    pytest.importorskip("onnxruntime")
+    from drumeval.stems import find_stem
+
+    model = Path(__file__).resolve().parents[1] / "models" / "crnn_synth_v0.onnx"
+    hits = [Hit(0.3 + 0.25 * k, ("kick", "hihat", "snare", "hihat")[k % 4], 100) for k in range(24)]
+    x = render(hits, sr=SR, duration=6.8)
+    x = 0.5 * x / np.max(np.abs(x))
+    side = 0.2 * np.roll(x, 37)
+    song = tmp_path / "a01"
+    song.mkdir()
+    sf.write(song / "mix_drums_take1.wav", np.stack([x + side, x - side], axis=1).astype(np.float32), SR, subtype="FLOAT")
+    name, rows, sides, _ = one_song((song, model, False, False, True))
+    assert name == "a01" and list(rows) == ["fw0", "fw1", "fw1t"] and {"fw1s", "fw1ts"} <= set(sides)
+    for f in ("original_cut_whole", "original_cut_whole_stereo", *(f"rerender_midi_{t}" for t in ("fw0", "fw1", "fw1t", "fw1s", "fw1ts"))):
+        assert abs(sf.info(str(song / f"{f}.wav")).frames - x.size) <= 1
+    assert not list(song.glob("*_fr*.wav")) and find_stem(song).name == "mix_drums_take1.wav"
+    assert rows["fw1"]["ear"] <= rows["fw0"]["ear"] + 0.02
