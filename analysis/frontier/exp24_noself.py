@@ -9,6 +9,7 @@
 
     python frontier/exp24_noself.py --sets real --limit 16     # 本物の曲（正解なし）
     python frontier/exp24_noself.py --sets samples             # StemGMD 12 曲 ＋ E-GMD 14 本（はじめの 30 秒）
+    （--stay 0.001 で、強さを動かしにくくした形。製品に入れるなら、こちら）
 """
 import argparse
 import json
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, list_song_dirs, load_song, pmap  # noqa: E402
 from frontier.earrender import base_class  # noqa: E402
 from frontier.exp1_bakeoff import files, read  # noqa: E402
+from frontier.exp6_refit import STAY  # noqa: E402
 from frontier.exp11_real import METHOD  # noqa: E402
 from frontier.exp12_final import ear  # noqa: E402
 from frontier.final import ordered  # noqa: E402
@@ -116,7 +118,7 @@ def restored(x, renders: dict, hits, sr) -> list[dict]:
 
 
 def one(arg):
-    corpus, path, allow, seconds = arg
+    corpus, path, allow, seconds, stay = arg
     if corpus == "real":
         X, sr = read(Path(path))
         x, name, s = X.mean(axis=1), Path(path).parent.name, None
@@ -135,12 +137,12 @@ def one(arg):
         for w in (0.0, 1.0):  # `fit_spread` と同じ順
             R.onset = w
             for _ in range(2):
-                if R.sweep() < 0.02 * max(len(R.every()), 1):
+                if R.sweep(stay) < 0.02 * max(len(R.every()), 1):
                     break
         Y[names[1]] = render_items(R, dur)
         for _ in range(2):
             n = sum(R.fit_table(c) for c in R.pools)
-            R.sweep()
+            R.sweep(stay)
             if n == 0:
                 break
         Y[names[2]] = render_items(R, dur)
@@ -156,14 +158,15 @@ def main() -> int:
     ap.add_argument("--limit", type=int)
     ap.add_argument("--seconds", type=float, default=30.0)
     ap.add_argument("--allow", action="store_true", help="自分の音も使わせる（比べる相手。いままでの実験と同じ条件）")
+    ap.add_argument("--stay", type=float, default=STAY, help="強さが、測った大きさから離れる罰（製品に入れるなら 0.001。実験 26）")
     a = ap.parse_args()
     jobs = []
     for c in ("stemgmd", "egmdci") if a.sets == "samples" else (a.sets,):
         F = [str(p) for (_, m), p in sorted(files().items()) if m == METHOD] if c == "real" else [str(d) for _, d in list_song_dirs((c,))]
-        jobs += [(c, f, a.allow, a.seconds) for f in (F[:: max(len(F) // a.limit, 1)][: a.limit] if a.limit else F)]
+        jobs += [(c, f, a.allow, a.seconds, a.stay) for f in (F[:: max(len(F) // a.limit, 1)][: a.limit] if a.limit else F)]
     res = pmap(one, jobs)
     (WORK / "results").mkdir(parents=True, exist_ok=True)
-    (WORK / "results" / f"exp24_{a.sets}{'_allow' if a.allow else ''}{a.limit or ''}.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+    (WORK / "results" / f"exp24_{a.sets}{'_allow' if a.allow else ''}{a.limit or ''}{'' if a.stay == STAY else f'_stay{a.stay:g}'}.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
     print(f"== {a.sets}（{len(res)} 曲）、自分の音は{'使える' if a.allow else '使えない'}。自分の音で鳴った打 " + "、".join(f"{k} {np.mean([r[4][k] for r in res]):.0%}" for k in res[0][4]))
     base = np.array([[r[2]["いま"][m] for m in ("耳", "stft")] for r in res])
     for k in FORMS:

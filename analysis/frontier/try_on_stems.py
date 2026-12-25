@@ -22,9 +22,10 @@
 
 `--whole` を付けると、60 秒の切り出しではなく、**曲のドラムの最初から最後まで**でキットを作って鳴らす。名前は `fw0`・`fw1`・`fw1t`（ステレオなら `fw1s`・`fw1ts` も）、
 元は `original_cut_whole.wav`（と `original_cut_whole_stereo.wav`）。60 秒だと、キットの音の数に対して打が少なく、打の多くを「その打自身の音」で鳴らせてしまい、直した形が
-実際より良く聞こえる。製品と同じ条件で聞くのは、こちら。`fw1t` の音の数は、曲の長さに合わせて増やす（4 分で 96）。
+実際より良く聞こえる。製品と同じ条件で聞くのは、こちら。`fw1t` の音の数は、曲の長さに合わせて増やす（4 分で 96）。強さは、`fr` の形より動かしにくくしてある（製品に入れるときの形。
+`docs/research/フロンティア研究/実験/5_鳴らした音で直す.md` の 5 の (b2)）。
 
-60 秒なら 1 曲 1〜2 分、`--whole` なら 4 分の曲で 5〜10 分（`--jobs 4` で、4 曲ずつ同時に）。上書きするのは、ここに挙げた名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
+60 秒なら 1 曲 1〜2 分。`--whole` なら、4 分の曲で 5〜8 分と、メモリ 3.3 GB ほど（3 分の音で測った 203 秒・2.5 GB からの見込み）。`--jobs 2` で、2 曲ずつ同時に走る。上書きするのは、ここに挙げた名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
 """
 
 from __future__ import annotations
@@ -50,6 +51,7 @@ from drumeval.labels import Hit  # noqa: E402
 from drumeval.stems import find_stem  # noqa: E402
 from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
+from frontier.exp6_refit import KEEP, STAY  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
 from frontier.notes import GM_NOTES, render_notes  # noqa: E402
@@ -87,8 +89,9 @@ def whole_stem(song: Path) -> tuple[np.ndarray, int, np.ndarray | None]:
     return x, sr, X if X.shape[1] == 2 and np.max(np.abs(X[:, 0] - X[:, 1])) > 1e-3 * np.max(np.abs(X)) else None
 
 
-def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | None = None, more: bool = False, sounds: int = SOUNDS):
-    """(名前, 鳴らした音) を順に返す。`X` は、同じ区間のステレオの元（無ければ None）。`more` なら、fr2 と fr3 も。`sounds` は、段の表を持たせるときの音の数。"""
+def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | None = None, more: bool = False, sounds: int = SOUNDS, stay: float = STAY):
+    """(名前, 鳴らした音) を順に返す。`X` は、同じ区間のステレオの元（無ければ None）。`more` なら、fr2 と fr3 も。`sounds` は、段の表を持たせるときの音の数。
+    `stay` は、強さが、測った大きさから離れる罰。"""
     dur = x.size / sr
 
     def steps(raw: list[Hit]):
@@ -98,10 +101,10 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
     raw = transcribe_onnx(x, sr, model)
     a, b = steps(raw)
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
-    hs1, kit1, _ = fit(x, sr, b, steps=())
+    hs1, kit1, _ = fit(x, sr, b, steps=(), stay=stay)
     yield "fr1", render_notes(hs1, kit1, dur)
     k = ordered(build(a.parts, a.sep_stats, raw, sr, kit_size=sounds).kit)
-    R = fit_spread(x, sr, k, items_of(b.hits, k))
+    R = fit_spread(x, sr, k, items_of(b.hits, k), stay=stay)
     hst = R.result()[0]
     yield "fr1t", render_midi(hst, R.expanded(), duration=dur)
     if X is not None:
@@ -144,7 +147,7 @@ def one_song(job: tuple) -> tuple[str, dict, dict, float]:
     sides: dict[str, float] = {}
     mono = {}
     sounds = int(np.clip(round(SOUNDS_PER_SEC * x.size / sr), SOUNDS, 127)) if whole else SOUNDS
-    for name, y in renders(x, sr, model, adapt, X, more, sounds):
+    for name, y in renders(x, sr, model, adapt, X, more, sounds, KEEP if whole else STAY):
         name = name.replace("fr", "fw") if whole else name
         sf.write(d / f"rerender_midi_{name}.wav", level_to(x, y, sr), sr)
         if y.ndim == 2:  # ステレオは、左右をつないで、別に測る（モノラルにした音は、元になった fr1・fr1t と同じ）
@@ -164,7 +167,7 @@ def main() -> int:
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--songs", default="", help="a01,a03 のように、曲を絞る")
     ap.add_argument("--whole", action="store_true", help="60 秒の切り出しではなく、曲の最初から最後までで作る（fw0・fw1・fw1t …）")
-    ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる曲の数")
+    ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる曲の数（`--whole` の 4 分の曲で、1 曲あたりメモリ 3.3 GB ほど）")
     ap.add_argument("--more", action="store_true", help="段の表を使わない形（fr2）と、ノートを増やした形（fr3）も書く")
     ap.add_argument("--adapt", action="store_true")
     ap.add_argument("--out", type=Path, default=None, help="表を書く Markdown")

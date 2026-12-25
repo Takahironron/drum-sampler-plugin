@@ -21,6 +21,7 @@ from drumeval.extract import Kit, level_for_velocity
 from .earrender import EarRenderer, Item, base_class
 from .exp3_graft import graft
 from .exp8_select import choose, in_order, seat_use, swap, swap_gain
+from .exp6_refit import STAY
 from .exp9_notes import refit_notes
 from .notes import build_kit_by_notes, split_segments
 from .percept import band_centers
@@ -73,10 +74,11 @@ def polished(R: EarRenderer, kit: Kit, strengths=(1.0, 0.5)) -> dict[tuple[str, 
 
 
 def fit(x: np.ndarray, sr: int, b, steps=STEPS, onset: float = 1.0, total: int = 24, seed: int = 0, stages: dict | None = None,
-        notes: dict[str, int] | None = None):
+        notes: dict[str, int] | None = None, stay: float = STAY):
     """`kits.build` の結果 → (打, キット, 記録)。`stages` に辞書を渡すと、段ごとの（打, キット, 秒）も入れる。
 
     `notes`（種類 → 数）を渡すと、奏法の数を音のまとまりで決めずに、必ずその数に分ける。
+    `stay` は、強さが、測った大きさから離れる罰（`exp6_refit.STAY`。製品に入れるなら、10 倍の `KEEP`）。
     """
     t0 = time.time()
     if not any(h.cls in b.kit.level_range for h in b.hits):  # 鳴らす打が無い（無音、打が 1 つも採れなかった）
@@ -108,16 +110,16 @@ def fit(x: np.ndarray, sr: int, b, steps=STEPS, onset: float = 1.0, total: int =
 
     if onset:  # まず大きさだけで合わせ、それから立ち上がりも見る（はじめから両方を見ると、1 打ずつ動かす探し方が途中で止まる）
         R.onset = 0.0
-        refit_notes(R)
+        refit_notes(R, stay=stay)
         R.onset = onset
-    refit_notes(R)
+    refit_notes(R, stay=stay)
     keep("奏法" if "奏法" in steps else "強さ")
     rng = np.random.default_rng(seed)
     if "音" in steps:
         for _ in range(2):
             kit, n = choose(R, kit, segs, rng)
             info["入れ替え"] = info.get("入れ替え", 0) + n
-            refit_notes(R)
+            refit_notes(R, stay=stay)
             if n == 0:
                 break
         keep("音")

@@ -6,7 +6,7 @@
 出力フォルダの中:
     now/    いまの解析のまま（analyze_stem.py と同じもの）
     refit/  打の強さを、「鳴らした音」と「元の音」の聞こえの差が減るように選び直し、強さの段ごとに「どの音を鳴らすか」の表を持たせたもの
-            （`try_on_stems.py` の fr1t と同じ。キットの音は種類ごとに 48。音そのものには、手を付けない）
+            （`try_on_stems.py --whole` の fw1t と同じ直し方。キットの音は種類ごとに 48。音そのものには、手を付けない）
 どれも kit.json・hits.mid・analysis.json・preview_midi.wav。プラグインの「kit.json を読む」で開き、「再現」を聞き比べる。
 キットと MIDI の約束（1 種類に 1 ノート、強さに一番近い大きさの音が鳴る）は変わらない。打点の時刻と種類も同じ。段の表は、大きさを合わせた音の写しとして
 書くので、WAV の数は増える（種類ごとに 24 → 100 前後）。
@@ -31,6 +31,7 @@ from drumeval.analyzer import Analysis, analyze, save_analysis  # noqa: E402
 from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 from frontier.compare_renders import measure  # noqa: E402
+from frontier.exp6_refit import KEEP  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
 from frontier.spread import fit_spread, items_of  # noqa: E402
@@ -49,6 +50,7 @@ def main() -> int:
     ap.add_argument("--seconds", type=float, default=0.0, help="0 で最後まで")
     ap.add_argument("--only-levels", action="store_true", help="強さだけを直す")
     ap.add_argument("--sounds", type=int, default=SOUNDS, help="表を持たせるときの、種類ごとの音の数")
+    ap.add_argument("--stay", type=float, default=KEEP, help="強さが、測った大きさから離れる罰（既定は、製品に入れるときの値。2026-12-25 までの記録の数字は 0.0001）")
     a = ap.parse_args()
     x, sr = load_mono(str(a.wav), None)
     x = np.asarray(x, dtype=np.float64)[int(a.start * sr) :]
@@ -61,10 +63,10 @@ def main() -> int:
     t1 = time.time()
     b = build(now.parts, now.sep_stats, raw, sr)
     if a.only_levels:
-        hs, kit, _ = fit(x, sr, b, steps=())
+        hs, kit, _ = fit(x, sr, b, steps=(), stay=a.stay)
     else:
         k = ordered(build(now.parts, now.sep_stats, raw, sr, kit_size=a.sounds).kit)
-        R = fit_spread(x, sr, k, items_of(b.hits, k))
+        R = fit_spread(x, sr, k, items_of(b.hits, k), stay=a.stay)
         hs, kit = R.result()[0], R.expanded()
     t2 = time.time()
     done = Analysis(sr, now.duration, hs, [None] * len(hs), kit, {}, {**now.timings, "鳴らした音で直す": t2 - t1}, now.model, now.n_dropped)

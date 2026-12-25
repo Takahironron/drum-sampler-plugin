@@ -20,6 +20,7 @@ from frontier.earrender import EarRenderer, Item  # noqa: E402
 from frontier.exp3_graft import graft  # noqa: E402
 from frontier.exp6_refit import refit_levels  # noqa: E402
 from frontier.exp24_noself import NoSelf, render_items  # noqa: E402
+from frontier.exp26_levels import errors  # noqa: E402
 from frontier.exp8_select import choose  # noqa: E402
 from frontier.exp9_notes import fit_notes, rand_index  # noqa: E402
 from frontier.final import ordered  # noqa: E402
@@ -495,3 +496,26 @@ def test_whole_song_mode_uses_the_stem_from_start_to_end(tmp_path):
         assert abs(sf.info(str(song / f"{f}.wav")).frames - x.size) <= 1
     assert not list(song.glob("*_fr*.wav")) and find_stem(song).name == "mix_drums_take1.wav"
     assert rows["fw1"]["ear"] <= rows["fw0"]["ear"] + 0.02
+
+
+def test_level_errors_count_only_matched_hits_and_ignore_a_common_offset():
+    """強さの外れた打（実験 26）: 当たった打だけを比べ、種類ごとの全体のずれは数えず、同時に鳴った打で分ける。"""
+    n = int(6.0 * SR)
+    parts = {"kick": np.zeros(n), "hihat": np.zeros(n)}
+    truth, est = [], []
+    for k in range(8):
+        t = 0.3 + 0.6 * k
+        truth.append(Hit(t, "hihat", 100))
+        db = -10.0 - k
+        parts["hihat"][int(round(t * SR)) : int(round(t * SR)) + 400] = 10 ** (db / 20)
+        est.append(("hihat", t + 0.01, db - 7.0 + (5.0 if k == 2 else 0.0)))  # 全体に 7 dB 小さく測る。3 打目だけ、5 dB 大きすぎる
+        if k % 2 == 0:
+            truth.append(Hit(t, "kick", 100))
+            parts["kick"][int(round(t * SR)) : int(round(t * SR)) + 400] = 0.5
+            est.append(("kick", t, -6.0))
+    est.append(("hihat", 0.6, 0.0))  # 正解の無い所の打は、比べない
+    e = errors(truth, parts, est, SR)
+    assert set(e) == {"hihat"}  # キックは 4 打しか無く、中央値が決まらないので、出さない
+    d = np.array([q for q, _ in e["hihat"]])
+    assert d.size == 8 and abs(d[2] - 5.0) < 0.05 and np.max(np.abs(np.delete(d, 2))) < 0.05
+    assert [g for _, g in e["hihat"]] == ["キックと同時", "ひとり"] * 4

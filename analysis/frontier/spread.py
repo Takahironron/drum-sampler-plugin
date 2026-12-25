@@ -162,21 +162,22 @@ def items_of(hits, kit: Kit) -> list[Item]:
     return [Item(h.cls, h.time, level_for_velocity(h.velocity, kit.level_range[h.cls])) for h in hits if h.cls in kit.level_range]
 
 
-def fit_spread(x, sr, kit: Kit, items: list[Item], rounds: int = 2, notes: bool = False, reach_db: float = REACH_DB, start: str = "nearest") -> Spread:
+def fit_spread(x, sr, kit: Kit, items: list[Item], rounds: int = 2, notes: bool = False, reach_db: float = REACH_DB, start: str = "nearest", stay: float = 1e-4) -> Spread:
     """強さを選び直し、段の表も、打の求めに合わせて置き直す（強さと交互に `rounds` 回）。
 
     `start` は、はじめの表: "nearest" ＝ いまの約束と同じ（目標に一番近い音）、"even" ＝ 打を見ずに、大きさの近い音を順に散らす。
+    `stay` は、強さが、測った大きさから離れる罰（`exp6_refit.STAY`。製品に入れるなら、10 倍の `KEEP`）。
     """
     R = Spread(x, kit, sr, reach_db=reach_db, start=start, onset=1.0)
     R.load(items)
     for w in (0.0, 1.0):  # まず大きさだけで、次に立ち上がりも（`final.fit` と同じ）
         R.onset = w
         for _ in range(2):
-            if R.sweep(notes=notes) < 0.02 * max(len(items), 1):
+            if R.sweep(stay, notes) < 0.02 * max(len(items), 1):
                 break
     for _ in range(rounds):
         n = sum(R.fit_table(c) for c in R.pools)
-        R.sweep(notes=notes)
+        R.sweep(stay, notes)
         if n == 0:
             break
     return R
