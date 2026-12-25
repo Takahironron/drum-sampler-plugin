@@ -151,6 +151,8 @@ def _counts(hits: list[Hit]) -> str:
 
 
 CHOKE_POLICIES: dict[str, bool | set[str]] = {"all": True, "hihat": {"hihat"}, "none": False}
+# 「種類ごとの距離（本当のパートの録音が相手）」で、本当のパートの録音を、無音（その種類が鳴っていない）とみなす RMS
+TRUE_PART_MIN_RMS = 1e-4
 
 
 def parse_kit_size(text: str) -> dict[str, int]:
@@ -578,6 +580,15 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                 part_d[c] = (part_stft_distance(ref_c, y_c), part_stft_distance(ref_c, y_cc), part_stft_distance(ref_c, y_sc))
             row["part_dist_values"] = part_d
             row["part_dist"] = " ".join(f"{c[:2]}{m:.2f}/{cc:.2f}/{sf_:.2f}" for c, (m, cc, sf_) in part_d.items())
+            if nmfd_hits and truth_path and ref is not None and sl_parts:
+                # 種類ごとの距離（本当のパートの録音が相手）: 上の距離は、相手が、その回のパートの音（キットを切り出した元）なので、
+                # パート分けや採譜を変えると、相手も変わる ＝ 2 つの回の数字の差は、「元の音に、どちらが近いか」を表さない（2026-12-25 に、
+                # パート分けを差し替えた比べで、向きが逆に出た）。こちらは、同じ「その種類だけを MIDI で鳴らした音」を、本当のパート別の
+                # 録音と比べる（相手が変わらない）。条件は「強さの外れた打」と同じ（正解の打と、本当のパートの録音がある標本だけ）。
+                part_true = {c: part_stft_distance(sl_parts[c][0], y_by_cls[c]) for c in part_d
+                             if c in sl_parts and np.sqrt(np.mean(sl_parts[c][0] ** 2)) >= TRUE_PART_MIN_RMS}
+                row["part_dist_true_values"] = part_true
+                row["part_dist_true"] = " ".join(f"{c[:2]}{v:.2f}" for c, v in part_true.items())
             if render:
                 import csv as _csv
 
@@ -658,7 +669,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
             "dropped", "second_pass", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
-            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "midi_tom_at_kick", "level_off", "part_dist", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
+            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "midi_tom_at_kick", "level_off", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
@@ -673,6 +684,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "キックと同じ位置のタム／タムの打（MIDI にする打）",
              "強さの外れた打（3 dB 超／6 dB 超／比べた打。本当のパートの録音がある標本だけ）",
              "種類ごとの距離（その種類だけを鳴らした音 vs そのパートの音。MIDI だけ／方式 C／自己再現）",
+             "種類ごとの距離（MIDI だけ。本当のパートの録音が相手。ある標本だけ）",
              "C の損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "STFT（自己再現）", "パートの和 vs 元",
              "帯域の差 dB: パートの和 − 元（残差に落ちた分）", "帯域の差 dB: 自己再現 − 元（音量をそろえた後）", "帯域の差 dB: 方式 C − 元（音量をそろえた後）",
              "帯域の差 dB: MIDI だけで鳴らす − 元（音量をそろえた後）",
@@ -791,6 +803,18 @@ def to_markdown(rows: list[dict], title: str) -> str:
             lines.append("- 種類ごとの距離の平均（MIDI だけ／方式 C／自己再現）: " + "、".join(txt) + "。その種類だけを鳴らした音と、そのパートの音（キットを切り出した元。"
                          "自前のパート分けならその出力）との距離。混ざった音の距離では埋もれる、キックやスネアだけの違いを見る。MIDI だけが方式 C より大きい種類は、"
                          "MIDI に無い情報（打ごとの音色と、位置の合わせ直し）に頼っていた分。")
+        ptv = [r["part_dist_true_values"] for r in rows if r.get("part_dist_true_values")]
+        if ptv:
+            txt = []
+            for c in ("kick", "snare", "hihat", "tom", "cymbal"):
+                v = [p[c] for p in ptv if c in p]
+                if v:
+                    txt.append(f"{c} {np.mean(v):.3f}（{len(v)} 曲）")
+            lines.append("- 種類ごとの距離の平均（MIDI だけ。本当のパートの録音が相手）: " + "、".join(txt) + "。その種類だけを MIDI で鳴らした音と、"
+                         "本当のパート別の録音（分け直したステムでは、分ける前の音）との距離。上の行の距離は、相手が、その回のパートの音なので、"
+                         "パート分けや採譜を変えると、相手も変わる。**パート分けや採譜の違う 2 つの回を、種類ごとに比べるときは、こちらを見る**"
+                         "（相手が変わらない）。正解の打と、本当のパートの録音がある標本だけに出る。その種類のパートが、どちらかに無い曲"
+                         "（採譜が出さなかった種類、正解に無い種類）は、入らない ＝ 曲の数が違う 2 つの回は、同じ曲だけで比べる。")
         lines.append("- 方式 C は、特徴（音量・減衰・明るさ・帯域のエネルギー）で代表を選び、選んだ音の立ち上がりを元に相互相関で合わせて置く。"
                      "方式 D は、先頭 0.25 秒の対数メル（埋め込み）で代表を選ぶ。WAV は rerender_parts.wav（C）と rerender_parts_embed.wav（D）。")
     fx = [(r["fx_before"], r["fx_after"]) for r in rows if "fx_after" in r]
@@ -838,6 +862,8 @@ def summary(rows: list[dict]) -> dict:
 
     - `stft_*`、`m0_1`: 表と同じ値。
     - `part_dist_midi_<種類>`／`part_dist_c_<種類>`／`part_dist_self_<種類>`: 種類ごとの距離（MIDI だけ／方式 C／自己再現）。
+    - `part_dist_true_<種類>`: 種類ごとの距離（MIDI だけ。相手は、本当のパートの録音。正解の打と、本当のパートの録音がある標本だけ）。
+      パート分けや採譜の違う 2 つの回を、種類ごとに比べるときは、こちら（上の 3 つは、相手が、その回のパートの音）。
     - `midi_offsets_<種類>`: 位置が 5 ms 以上ずれる打の割合。
     - `midi_short_<種類>`: 短く鳴る打の割合（`extract.short_ringing_hits`）。曲をまたいで足した数は `pooled_short`（`short`・`hits`）。
     - `midi_double_<種類>`: 2 つ鳴る打の割合（`extract.double_sounding_hits`。スネアとハイハット）。足した数は `pooled_double`（`double`・`hits`）。
@@ -858,6 +884,8 @@ def summary(rows: list[dict]) -> dict:
         v: dict[str, float] = {k: float(r[k]) for k in SUMMARY_KEYS if isinstance(r.get(k), (int, float))}
         for c, (d_midi, d_c, d_self) in (r.get("part_dist_values") or {}).items():
             v[f"part_dist_midi_{c}"], v[f"part_dist_c_{c}"], v[f"part_dist_self_{c}"] = float(d_midi), float(d_c), float(d_self)
+        for c, d_true in (r.get("part_dist_true_values") or {}).items():
+            v[f"part_dist_true_{c}"] = float(d_true)
         for c, frac in (r.get("midi_offsets_values") or {}).items():
             v[f"midi_offsets_{c}"] = float(frac)
         for c, (n_short, n_hits) in (r.get("midi_short_values") or {}).items():

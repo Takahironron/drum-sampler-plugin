@@ -169,7 +169,8 @@ def test_product_path_writes_midi_only_render_and_matching_midi(tmp_path):
 
 def test_level_off_needs_truth_hits_and_true_part_recordings(tmp_path):
     """強さの外れた打（打の大きさを、本当のパート別の録音での大きさと比べる）は、正解の打と、本当のパートの録音が、両方ある曲にだけ出る。
-    パート別ステムだけの曲（区分 A の形。分離の道具の出力で、本当の大きさではない）と、正解だけの曲には、出ない。"""
+    パート別ステムだけの曲（区分 A の形。分離の道具の出力で、本当の大きさではない）と、正解だけの曲には、出ない。
+    種類ごとの距離（MIDI だけ。本当のパートの録音が相手）も、同じ条件で出る。"""
     import json
 
     import soundfile as sf
@@ -231,6 +232,23 @@ def test_level_off_needs_truth_hits_and_true_part_recordings(tmp_path):
     assert s["per_song"]["s01"]["level_off3_kick"] == got["ki"][0] / got["ki"][2] and s["counts"]["level_off3_kick"] == 1
     assert s["per_song"]["s01"]["level_off6_hihat"] == got["hi"][1] / got["hi"][2]
     assert not any(k.startswith("level_off") for sid in ("s02", "s03") for k in s["per_song"][sid])
+    # 種類ごとの距離（本当のパートの録音が相手）: 同じ条件の曲にだけ出る。表、まとめの行、JSON が同じ値
+    head_true = "種類ごとの距離（MIDI だけ。本当のパートの録音が相手。ある標本だけ）"
+    cells_true = {}
+    for ln in lines[4:7]:
+        row = dict(zip(heads, [v.strip() for v in ln.split("|")[1:-1]]))
+        cells_true[row["曲ID"]] = row[head_true]
+    assert cells_true["s02"] == "" and cells_true["s03"] == "", cells_true
+    got_true = {t[:2]: float(t[2:]) for t in cells_true["s01"].split()}
+    assert set(got_true) == {"ki", "sn", "hi"}, cells_true
+    for short, cls in (("ki", "kick"), ("sn", "snare"), ("hi", "hihat")):
+        d_true, d_own = s["per_song"]["s01"][f"part_dist_true_{cls}"], s["per_song"]["s01"][f"part_dist_midi_{cls}"]
+        assert abs(d_true - got_true[short]) < 0.006 and s["counts"][f"part_dist_true_{cls}"] == 1 and s["means"][f"part_dist_true_{cls}"] == d_true
+        # 重なりの無い合成の音を、正解の打から分けると、パートの音は、本当の録音と、ほぼ同じ ＝ 2 つの相手での距離も、近い
+        assert 0.0 < d_true < 3.0 and abs(d_true - d_own) < 0.5, (cls, d_true, d_own)
+    assert not any(k.startswith("part_dist_true") for sid in ("s02", "s03") for k in s["per_song"][sid])
+    line_true = next(ln for ln in lines if ln.startswith("- 種類ごとの距離の平均（MIDI だけ。本当のパートの録音が相手）: "))
+    assert f"kick {s['means']['part_dist_true_kick']:.3f}（1 曲）" in line_true and "tom" not in line_true.split("。")[0]
 
 
 def test_tom_at_kick_is_counted_from_the_hits_alone(tmp_path):

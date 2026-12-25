@@ -61,6 +61,7 @@ def test_default_tolerances_by_metric_name():
     assert check_regression.default_tolerance("level_off3_kick") == 0.02 and check_regression.default_tolerance("level_off3_hihat") == 0.04
     assert check_regression.default_tolerance("midi_offsets_snare") == 0.02 and check_regression.default_tolerance("midi_offsets_hihat") == 0.04
     assert check_regression.default_tolerance("part_dist_midi_hihat") == 0.05 and check_regression.default_tolerance("part_dist_midi_tom") == 0.03
+    assert check_regression.default_tolerance("part_dist_true_hihat") == 0.05 and check_regression.default_tolerance("part_dist_true_kick") == 0.03
     assert check_regression.default_tolerance("stft_midi") == 0.03 and check_regression.default_tolerance("知らない指標") == 0.03
 
 
