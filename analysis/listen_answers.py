@@ -18,6 +18,10 @@
   似た違いが並ぶ（独立ではない）ので、曲ごとに、どちらが多いかも数える。
 - 距離との突き合わせ: A か B と答えたか所で、その 3 秒の「元との距離」（`listen.json` の `dist_a`・`dist_b`）の小さい方と、
   答えが、同じ向きかを数える（距離が、聞こえ方と合うかの材料。2026-12-23 の聞き比べでは、合わなかった）。
+- 打の違いの種類ごと: か所を、2 つの回の打の違い（`listen.json` の `only_a`・`only_b` ＝ そのか所の中の、片方にだけある打）で
+  3 つに分けて、答えを数える。打は同じ（音だけが違う）／片方にだけある打が、どれも、ほかの種類の打と同時／離れた打がある。
+  採譜の 2 段目の聞き比べで、「スネアの位置に足したハイハット」のか所と、「何も無い所に足したハイハット」のか所の、
+  どちらが、どう聞こえたかを分けて見るため（2026-12-25。足した打の当たりの割合は、この 2 つで違う）。
 """
 
 from __future__ import annotations
@@ -28,9 +32,12 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from listen_diff import ANSWER_HEADING, KEY_LABEL, mmss, answer_area, hits_text, list_key, parse_answers  # noqa: E402
+from listen_diff import ANSWER_HEADING, KEY_LABEL, SAME_TIME_SEC, mmss, answer_area, hits_text, list_key, parse_answers  # noqa: E402
 
 HEARD = ("a", "b", "same", "unknown", "none")
+HIT_KINDS = ("same_hits", "with_other", "apart", "no_midi")  # か所の、2 つの回の打の違いの種類（`hit_kind`）
+HIT_KIND_JA = {"same_hits": "打は同じ（音だけが違う）", "with_other": "片方にだけある打が、どれも、ほかの種類の打と同時",
+               "apart": "片方にだけある打に、ほかの種類の打から離れたものがある", "no_midi": "打点の MIDI が無い"}
 
 
 def heard_side(value: str | None, order: list[str]) -> str:
@@ -53,6 +60,20 @@ def closer_by_distance(spot: dict) -> str | None:
     return "a" if spot["dist_a"] < spot["dist_b"] else "b"
 
 
+def hit_kind(spot: dict) -> str:
+    """そのか所の、2 つの回の打の違いの種類（`listen.json` の `only_a`・`only_b` ＝ そのか所の中の、片方にだけある打から）。
+
+    "same_hits"（片方にだけある打が無い）・"with_other"（あって、どれも、同じ回のほかの種類の打と同時）・
+    "apart"（ほかの種類の打から離れたものがある）・"no_midi"（打点の MIDI が無くて、比べていない）。
+    """
+    if "only_a" not in spot or "only_b" not in spot:
+        return "no_midi"
+    only = [*spot["only_a"], *spot["only_b"]]
+    if not only:
+        return "same_hits"
+    return "with_other" if all(h["with_other"] for h in only) else "apart"
+
+
 def summarize(listen: dict, parsed: dict) -> dict:
     """一覧（`listen.json`）と、読んだ答え（`parse_answers`）から、数えた結果を作る。"""
     answers, notes = parsed["answers"], parsed["notes"]
@@ -65,7 +86,7 @@ def summarize(listen: dict, parsed: dict) -> dict:
             value = answers.get((s["id"], r["n"]))
             row = {"n": r["n"], "song_sec": r["song_sec"], "order": r["order"], "answer": value, "heard": heard_side(value, r["order"]),
                    "by_distance": closer_by_distance(r), "dist_a": r["dist_a"], "dist_b": r["dist_b"], "score": r["score"],
-                   "notes": notes.get((s["id"], r["n"]), [])}
+                   "hit_kind": hit_kind(r), "notes": notes.get((s["id"], r["n"]), [])}
             for key in ("only_a", "only_b"):
                 if key in r:
                     row[key] = r[key]
@@ -75,10 +96,12 @@ def summarize(listen: dict, parsed: dict) -> dict:
         songs.append({"id": s["id"], "clip_sec": s.get("clip_sec", listen["clip_sec"]), "count": count, "lean": lean, "spots": rows})
     total = {h: sum(s["count"][h] for s in songs) for h in HEARD}
     decided = [row for s in songs for row in s["spots"] if row["heard"] in ("a", "b") and row["by_distance"]]
+    by_hits = {k: {h: sum(1 for s in songs for row in s["spots"] if row["hit_kind"] == k and row["heard"] == h) for h in HEARD} for k in HIT_KINDS}
     return {"a": listen["a"], "b": listen["b"], "name": listen["name"], "blind": listen["blind"], "seed": listen["seed"], "key": list_key(listen),
             "key_checked": parsed["key"] is not None, "songs": songs, "total": total,
             "lean": {k: sum(1 for s in songs if s["lean"] == k) for k in ("a", "b", "even")},
             "distance": {"decided": len(decided), "agree": sum(1 for row in decided if row["heard"] == row["by_distance"])},
+            "by_hits": by_hits,
             "problems": parsed["problems"], "unread": parsed["unread"]}
 
 
@@ -115,8 +138,20 @@ def to_markdown(res: dict, source: str) -> str:
         c = s["count"]
         lines.append(f"| {s['id']} | {len(s['spots'])} | {c['a']} | {c['b']} | {c['same']} | {c['unknown']} | {c['none']} |")
     t = res["total"]
-    lines += [f"| 合計 | {sum(t.values())} | {t['a']} | {t['b']} | {t['same']} | {t['unknown']} | {t['none']} |", "",
-              "## か所ごと", "",
+    lines += [f"| 合計 | {sum(t.values())} | {t['a']} | {t['b']} | {t['same']} | {t['unknown']} | {t['none']} |", ""]
+    n_kind = {k: sum(res["by_hits"][k].values()) for k in HIT_KINDS}
+    if n_kind["same_hits"] + n_kind["with_other"] + n_kind["apart"]:  # 打点の MIDI のあるか所が、1 つでもあれば
+        lines += ["## 打の違いの種類ごと", "",
+                  "- か所を、2 つの回の打の違い（打点の MIDI の比べ ＝ 下の表の「にだけある打」）で分けて、答えを数えたもの。"
+                  f"「同時」は、同じ回の、ほかの種類の打と {SAME_TIME_SEC * 1000:g} ms 以内（例: スネアの位置にだけある、ハイハットの打）。", "",
+                  f"| か所の種類 | か所 | A（{a}）が近い | B（{b}）が近い | 同じ | 分からない | 答えなし |", "|---|---|---|---|---|---|---|"]
+        for k in HIT_KINDS:
+            if k == "no_midi" and not n_kind[k]:
+                continue
+            c = res["by_hits"][k]
+            lines.append(f"| {HIT_KIND_JA[k]} | {n_kind[k]} | {c['a']} | {c['b']} | {c['same']} | {c['unknown']} | {c['none']} |")
+        lines.append("")
+    lines += ["## か所ごと", "",
               "- 「順」は、そのか所で、元の後に鳴らした順（1 つ目 → 2 つ目）。「距離で近い方」は、そのか所の「元との距離」が小さい方"
               "（かっこの中は、A の距離／B の距離）。「にだけある打」は、打点の MIDI の比べ（— は、MIDI が無い）。", "",
               f"| 曲 | か所 | 曲の中の位置 | 順 | 答え | 元に近いと聞こえた方 | 距離で近い方 | {a} にだけある打 | {b} にだけある打 | 書いたこと |",

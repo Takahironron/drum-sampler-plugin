@@ -80,6 +80,15 @@ def test_closer_by_distance():
     assert la.closer_by_distance({"dist_a": 1.2, "dist_b": 1.2}) is None
 
 
+def test_hit_kind_sorts_a_spot_by_its_hit_differences():
+    hat = {"cls": "hihat", "time": 1.0, "in_clip": 0.1, "velocity": 80, "with_other": True}
+    alone = {**hat, "with_other": False}
+    assert la.hit_kind({"only_a": [], "only_b": []}) == "same_hits"
+    assert la.hit_kind({"only_a": [], "only_b": [hat, hat]}) == "with_other" and la.hit_kind({"only_a": [hat], "only_b": []}) == "with_other"
+    assert la.hit_kind({"only_a": [], "only_b": [hat, alone]}) == "apart" and la.hit_kind({"only_a": [alone], "only_b": [hat]}) == "apart"
+    assert la.hit_kind({}) == "no_midi" and la.hit_kind({"only_a": []}) == "no_midi"  # 打点の MIDI が無い回は、比べていない
+
+
 def _listen(blind=True):
     spot = lambda n, t, order, da, db, **kw: {"n": n, "song_sec": t, "file_sec": 0.0, "score": 0.05, "order": order, "dist_a": da, "dist_b": db, **kw}  # noqa: E731
     hat = {"cls": "hihat", "time": 1.0, "in_clip": 0.1, "velocity": 80, "with_other": True}
@@ -109,6 +118,10 @@ def test_summarize_counts_spots_songs_and_agreement_with_the_distance():
     assert [r["heard"] for r in rows] == ["b", "b", "same"] and [r["by_distance"] for r in rows] == ["a", "b", None]
     assert rows[0]["notes"] == ["1 つ目が近い"] and rows[0]["only_b"][0]["cls"] == "hihat" and "only_a" not in res["songs"][1]["spots"][0]
     assert res["key"] == ld.list_key(listen) and res["key_checked"] is False
+    # 打の違いの種類ごと: a1 の 1・2 は、ほかの種類の打と同時のハイハットだけ。3 は、打が同じ。a10 と s2 は、打点の MIDI が無い
+    assert [r["hit_kind"] for r in rows] == ["with_other", "with_other", "same_hits"]
+    assert res["by_hits"] == {"same_hits": {"a": 0, "b": 0, "same": 1, "unknown": 0, "none": 0}, "with_other": {"a": 0, "b": 2, "same": 0, "unknown": 0, "none": 0},
+                              "apart": {"a": 0, "b": 0, "same": 0, "unknown": 0, "none": 0}, "no_midi": {"a": 1, "b": 0, "same": 0, "unknown": 1, "none": 1}}
     # 同じ数の曲と、距離が同じか所（突き合わせに入れない）
     even = la.summarize(listen, ld.parse_answers("a1: 1=1 2=1 3=1", {"a1": [1, 2, 3]}, blind=True))
     assert even["songs"][0]["count"] == {"a": 1, "b": 2, "same": 0, "unknown": 0, "none": 0} and even["distance"] == {"decided": 2, "agree": 0}
@@ -130,6 +143,14 @@ def test_markdown_shows_the_order_next_to_the_answer_and_the_words():
     assert "| a10 | 1 | 0:02.0〜0:05.0 | A（x） → B（y） | 1 | A（x） | A（x）（1.00／2.00） | — | — |  |" in md  # 打点の MIDI が無い回
     assert "| s2 | 1 | 0:03.0〜0:06.0 | A（x） → B（y） | — | — | A（x）（1.00／1.10） | — | — |  |" in md
     assert "| a1 | 3 | 0 | 2 | 1 | 0 | 0 |" in md and "| 合計 | 6 | 1 | 2 | 1 | 1 | 1 |" in md
+    # 打の違いの種類ごとの表（曲ごとの表と、か所ごとの表の間）。離れた打のあるか所は、無くても、0 の行を出す
+    assert md.index("## 曲ごと") < md.index("## 打の違いの種類ごと") < md.index("## か所ごと") and "ほかの種類の打と 30 ms 以内" in md
+    assert "| 打は同じ（音だけが違う） | 1 | 0 | 0 | 1 | 0 | 0 |" in md and "| 片方にだけある打が、どれも、ほかの種類の打と同時 | 2 | 0 | 2 | 0 | 0 | 0 |" in md
+    assert "| 片方にだけある打に、ほかの種類の打から離れたものがある | 0 | 0 | 0 | 0 | 0 | 0 |" in md and "| 打点の MIDI が無い | 3 | 1 | 0 | 0 | 1 | 1 |" in md
+    no_midi = la.to_markdown(la.summarize({**listen, "songs": listen["songs"][1:]}, ld.parse_answers("a10: 1=1 2=?", {"a10": [1, 2], "s2": [1]}, blind=True)), "listen.md")
+    assert "打の違いの種類ごと" not in no_midi and "## か所ごと" in no_midi  # 打点の MIDI が、どのか所にも無ければ、表を出さない
+    with_midi = la.to_markdown(la.summarize({**listen, "songs": listen["songs"][:1]}, ld.parse_answers("a1: 1=1", {"a1": [1, 2, 3]}, blind=True)), "listen.md")
+    assert "## 打の違いの種類ごと" in with_midi and "打点の MIDI が無い |" not in with_midi  # 全部のか所に MIDI があれば、その行は出さない
     assert "## 読めなかった所" in md and "か所 9 は、一覧に無い" in md and "## 読まなかった行" in md and "- ほかの行" in md
     clean = la.to_markdown(la.summarize(listen, ld.parse_answers(f"{ld.KEY_LABEL}: {ld.list_key(listen)}\na1: 1=1", {"a1": [1, 2, 3]}, blind=True)), "listen.md")
     assert "読めなかった所" not in clean and "読まなかった行" not in clean and "確かめていない" not in clean
