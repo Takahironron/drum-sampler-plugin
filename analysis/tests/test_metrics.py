@@ -364,6 +364,29 @@ def test_open_hihat_outcomes_sorts_what_the_transcriber_put_there():
     assert open_hihat_outcomes(ref, []) == {"hits": 5, "hihat": 0, "both": 0, "cymbal": 0, "none": 5}
 
 
+def test_open_hihat_outcomes_can_count_only_hits_played_in_a_row():
+    """`after_open_sec`: 続けて叩かれるオープンのハイハット（1 つ前のハイハットの打もオープンで、その秒数以内）だけを数える。"""
+    from drumeval.metrics import OPEN_HIHAT_RUN_SEC, open_hihat_outcomes
+
+    ref = [Hit(1.0, "hihat_open", 90),  # 最初の打: 前が無い
+           Hit(1.5, "hihat_open", 90), Hit(2.0, "hihat_open", 90),  # 続けて叩かれる打
+           Hit(2.4, "kick", 100),  # ほかの種類の打は、間にあっても、関係ない
+           Hit(2.5, "hihat_open", 90),  # 続けて叩かれる打
+           Hit(3.0, "hihat_pedal", 60),  # ペダルで閉じる
+           Hit(3.5, "hihat_open", 90),  # 前が、ペダル: 数えない
+           Hit(4.5, "hihat_open", 90),  # 前のオープンから、ちょうど 1 秒: 数える
+           Hit(6.0, "hihat_open", 90),  # 前のオープンから 1.5 秒: 数えない
+           Hit(6.5, "hihat_open", 90), Hit(6.5, "crash", 100)]  # 続けて叩かれるが、正解に、シンバルが同じ位置にある: 数えない
+    est = [Hit(1.5, "hihat", 80), Hit(2.0, "cymbal", 80), Hit(2.5, "hihat", 80), Hit(2.5, "ride", 80), Hit(3.5, "crash", 80), Hit(6.0, "crash", 80)]
+    assert OPEN_HIHAT_RUN_SEC == 1.0
+    assert open_hihat_outcomes(ref, est, after_open_sec=OPEN_HIHAT_RUN_SEC) == {"hits": 4, "hihat": 1, "both": 1, "cymbal": 1, "none": 1}
+    assert open_hihat_outcomes(ref, est, after_open_sec=0.4)["hits"] == 0  # 幅を狭めると、続けて叩かれる打は、無い
+    assert open_hihat_outcomes(ref, est)["hits"] == 7  # 選択肢を付けなければ、全部のオープンのハイハット（8 打から、正解のシンバルと同じ位置の 1 打を除く）
+    # 細かい種類の無い「hihat」の打は、オープンとは数えない（前の打としても）
+    coarse = [Hit(1.0, "hihat", 90), Hit(1.5, "hihat_open", 90), Hit(2.0, "hihat_open", 90)]
+    assert open_hihat_outcomes(coarse, [], after_open_sec=1.0) == {"hits": 1, "hihat": 0, "both": 0, "cymbal": 0, "none": 1}
+
+
 def test_open_hihat_outcomes_needs_fine_labels():
     """細かい種類の無い正解（疑似正解 ＝ 粗い 5 種類だけ）と、オープンのハイハットの無い曲では、数える打が無い。"""
     from drumeval.metrics import open_hihat_outcomes

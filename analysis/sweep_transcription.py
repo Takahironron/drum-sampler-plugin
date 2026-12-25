@@ -18,7 +18,8 @@
 2. 入力の条件ごとの F（モデルのしきい値）。条件は、そのまま、一律に下げる（`gain:-12`）、最大値をそろえる（`peak:-15`）、
    p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。終わりの 2 つの列は、(a) 採譜の打のうち、キックと同じ位置のタムの数
    （`metrics.hits_at_same_position`。正解が要らない。採譜が、1 つの音を、キックとタムの両方として出している疑い。2026-12-25）と、(b) 正解のオープンのハイハットの
-   位置に、採譜が出したもの（`metrics.open_hihat_outcomes`。細かい種類のある正解の曲だけ。2026-12-25）。`squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
+   位置に、採譜が出したもの（`metrics.open_hihat_outcomes`。細かい種類のある正解の曲だけ。かっこの中は、そのうち、続けて叩かれる打 ＝ 1 つ前の
+   ハイハットの打もオープンで、1 秒以内。2026-12-25）。`squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
    そろえる（録ったままのドラムを、曲から分けたステムの音に寄せる。正解つきの標本で、圧縮した音での崩れ方を見る。2026-12-23）。
 3. しきい値ごとの F（`--sweep-at` の条件ごと。既定は、そのまま・`peak:-15`・`p95:-30`）。
 
@@ -42,7 +43,7 @@ from drumeval.augment import squash  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
 from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
-from drumeval.metrics import hits_at_same_position, open_hihat_outcomes  # noqa: E402
+from drumeval.metrics import OPEN_HIHAT_RUN_SEC, hits_at_same_position, open_hihat_outcomes  # noqa: E402
 from drumeval.stems import read_stem_songs  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -88,6 +89,7 @@ class Tally:
         self.tom_at_kick = [0, 0]  # キックと同じ位置のタム、タムの打（推定の打だけで数える。正解もラベルも要らない）
         # 正解のオープンのハイハットの位置に出たもの（`metrics.open_hihat_outcomes`。細かい種類のある正解だけ）
         self.open_hihat = {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}
+        self.open_hihat_run = dict(self.open_hihat)  # そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、`OPEN_HIHAT_RUN_SEC` 以内）
 
     def add(self, ref, est, labeled: tuple[str, ...]) -> None:
         est = list(est)
@@ -96,6 +98,8 @@ class Tally:
         self.tom_at_kick[1] += n_tom
         for k, n in open_hihat_outcomes(ref, est).items():
             self.open_hihat[k] += n
+        for k, n in open_hihat_outcomes(ref, est, after_open_sec=OPEN_HIHAT_RUN_SEC).items():
+            self.open_hihat_run[k] += n
         st = transcription_scores(ref, est, self.classes)
         f = {}
         for c in self.classes:
@@ -132,8 +136,13 @@ class Tally:
         return f"{n_at}／{n_tom}" if n_tom else "—"
 
     def open_hihat_cell(self) -> str:
-        oh = self.open_hihat
-        return f"{oh['hihat']}／{oh['both']}／{oh['cymbal']}／{oh['none']}" if oh["hits"] else "—"
+        """「ハイハットだけ／両方／シンバルだけ／無い」。続けて叩かれる打があれば、その分を、かっこの中に。数える打が無ければ「—」。"""
+        def text(oh: dict[str, int]) -> str:
+            return f"{oh['hihat']}／{oh['both']}／{oh['cymbal']}／{oh['none']}"
+
+        if not self.open_hihat["hits"]:
+            return "—"
+        return text(self.open_hihat) + (f"（{text(self.open_hihat_run)}）" if self.open_hihat_run["hits"] else "")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -227,7 +236,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2. 入力の条件ごとの F
     lines += ["## 2. 入力の音量ごとの F（モデルのしきい値）", "",
-              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い） |", "|---|" + "---|" * (len(classes) + 4)]
+              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い。かっこの中は、続けて叩かれる打） |", "|---|" + "---|" * (len(classes) + 4)]
     for cond in conditions:
         t = at_model[cond]
         lines.append(f"| {condition_name(cond)} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} | {np.nanmean(t.m0_per_song()):.3f} | {t.tom_at_kick_cell()} | {t.open_hihat_cell()} |")
@@ -239,7 +248,9 @@ def main(argv: list[str] | None = None) -> int:
               "- 「オープンのハイハットの位置」は、正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの（全部の曲の合計。"
               "ハイハットだけ／ハイハットとシンバルの両方／シンバルだけ／どちらも無い。正解に、シンバルが同じ位置にある打は、数えない。"
               "正解に、細かい種類のある曲だけ ＝ 疑似正解の曲は、入らない）。シンバルが出ると、書き出した MIDI では、その位置に、シンバルの"
-              "ノートがある。v6 は、生音のキットで出す（`docs/phase0/結果/2026-12-25_パート分けの調べ_打の音の行き先と直せる範囲.md` の 10.4）", ""]
+              "ノートがある。v6 は、生音のキットで出す。かっこの中は、そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、"
+              f"{OPEN_HIHAT_RUN_SEC:g} 秒以内 ＝ オープンで刻む所。v6 は、E-GMD の録音では、ほとんどを、ハイハットとして出す）"
+              "（`docs/phase0/結果/2026-12-25_パート分けの調べ_打の音の行き先と直せる範囲.md` の 10.4）", ""]
 
     # 3. しきい値ごとの F
     lines += ["## 3. しきい値ごとの F", ""]

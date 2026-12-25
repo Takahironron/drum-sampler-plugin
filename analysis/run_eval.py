@@ -45,6 +45,7 @@ from drumeval.labels import COARSE_CLASSES, M0_CLASSES, save_hits_midi as write_
 from drumeval.metrics import (  # noqa: E402
     LEVEL_OFF_DB,
     ONSET_TOLERANCE_SEC,
+    OPEN_HIHAT_RUN_SEC,
     SAME_POSITION_MIN_HITS,
     SAME_POSITION_SEC,
     SAME_POSITION_SHARE,
@@ -670,6 +671,10 @@ def _put_open_hihat(row: dict, key: str, ref: list[Hit], hits: list[Hit]) -> Non
     if oh["hits"]:
         row[key] = "/".join(str(oh[k]) for k in OPEN_HIHAT_KEYS)
         row[f"{key}_values"] = oh
+        # そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、OPEN_HIHAT_RUN_SEC 以内 ＝ オープンで刻む所）。無ければ、書かない
+        run = open_hihat_outcomes(ref, hits, after_open_sec=OPEN_HIHAT_RUN_SEC)
+        if run["hits"]:
+            row[f"{key}_run_values"] = run
 
 
 def pooled_open_hihat(rows: list[dict], key: str = "open_hihat_values") -> dict[str, int]:
@@ -685,15 +690,23 @@ def open_hihat_line(rows: list[dict]) -> str | None:
         return (f"ハイハットだけ {p['hihat']}、ハイハットとシンバルの両方 {p['both']}、シンバルだけ {p['cymbal']}、どちらも無い {p['none']}"
                 f"（{p['hits']} 打。シンバルが出た打 {with_cymbal}／{p['hits']} ＝ {100.0 * with_cymbal / p['hits']:.1f}%）")
 
-    est, midi = pooled_open_hihat(rows), pooled_open_hihat(rows, "midi_open_hihat_values")
-    if not est:
+    def with_run(key: str) -> str:
+        """全部の打の数と、そのうち、続けて叩かれる打の数（あれば）。"""
+        run = pooled_open_hihat(rows, f"{key}_run_values")
+        return text(pooled_open_hihat(rows, f"{key}_values")) + (
+            f"、うち、続けて叩かれる打 ＝ ハイハットだけ {run['hihat']}、両方 {run['both']}、シンバルだけ {run['cymbal']}、どちらも無い {run['none']}"
+            f"（{run['hits']} 打）" if run else "")
+
+    if not pooled_open_hihat(rows):
         return None
+    midi = pooled_open_hihat(rows, "midi_open_hihat_values")
     return (f"- 正解のオープンのハイハットの位置（{1000 * ONSET_TOLERANCE_SEC:g} ms 以内）に、採譜が出したもの（全部の曲の合計。正解に、シンバルが"
-            f"同じ位置にある打は、数えない）: 採譜の打 ＝ {text(est)}" + (f"。MIDI にする打 ＝ {text(midi)}" if midi else "")
+            f"同じ位置にある打は、数えない）: 採譜の打 ＝ {with_run('open_hihat')}" + (f"。MIDI にする打 ＝ {with_run('midi_open_hihat')}" if midi else "")
             + "。採譜が、オープンのハイハットに、シンバルを出すと、書き出した MIDI では、その位置に、シンバルのノートがある（か、何も無い）。"
             "切り出したキットのまま鳴らす分には、パート分けが、その音を、打のあるパートに入れるので、鳴る ＝ 距離には、出にくい。"
             "v6 は、生音のキットで出す（StemGMD の 20 曲で、96 打のうち、両方 22、シンバルだけ 6）。E-GMD の音では、出さない。"
-            "採譜モデルどうしを比べる数（正解に、細かい種類がある標本だけ。区分 A には、出ない）。")
+            f"「続けて叩かれる打」は、1 つ前のハイハットの打もオープンで、{OPEN_HIHAT_RUN_SEC:g} 秒以内のもの（オープンで刻む所。v6 は、E-GMD の録音では、"
+            "174 打のうち 163 が、ハイハットだけ）。採譜モデルどうしを比べる数（正解に、細かい種類がある標本だけ。区分 A には、出ない）。")
 
 
 def tom_at_kick_line(rows: list[dict]) -> str | None:
@@ -924,7 +937,9 @@ def summary(rows: list[dict]) -> dict:
       `pooled_tom_at_kick`（`at_kick`・`hits`）。
     - `open_hihat_cymbal`／`midi_open_hihat_cymbal`: 正解のオープンのハイハットのうち、その位置に、シンバルが出た打の割合（採譜の打／MIDI に
       する打。`metrics.open_hihat_outcomes`。細かい種類のある正解で、オープンのハイハットのある曲だけ）。足した数は `pooled_open_hihat`／
-      `pooled_midi_open_hihat`（`hits`・`hihat`・`both`・`cymbal`・`none`）。
+      `pooled_midi_open_hihat`（`hits`・`hihat`・`both`・`cymbal`・`none`）。そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、
+      1 秒以内）は `pooled_open_hihat_run`／`pooled_midi_open_hihat_run`、曲ごとには `open_hihat_run_hihat`（その打のうち、ハイハットだけが
+      出た割合。採譜の打）。
     - `pooled_hits`: 採譜の打を、曲をまたいで足した数（種類ごとの、正解の打 `ref`・推定の打 `est`・対応の付いた打 `hit`）。
     - `pooled_midi_hits`: 同じ数を、MIDI にする打（合わせ直し、音の無い打の除外、採譜の 2 段目の後）で。`--parts nmfd` のときだけ。
     平均は、その値のある曲だけで取る（`counts` に曲の数）。
@@ -966,6 +981,9 @@ def summary(rows: list[dict]) -> dict:
             oh = r.get(f"{key}_values")
             if oh:
                 v[f"{key}_cymbal"] = (oh["both"] + oh["cymbal"]) / oh["hits"]
+        run = r.get("open_hihat_run_values")
+        if run:
+            v["open_hihat_run_hihat"] = run["hihat"] / run["hits"]
         per_song[str(r["id"])] = v
     keys = sorted({k for v in per_song.values() for k in v})
     return {"n_songs": len(rows), "songs": [str(r["id"]) for r in rows],
@@ -979,6 +997,8 @@ def summary(rows: list[dict]) -> dict:
             "pooled_tom_at_kick": {"at_kick": pooled_tom_at_kick[0], "hits": pooled_tom_at_kick[1]},
             "pooled_open_hihat": pooled_open_hihat(rows),
             "pooled_midi_open_hihat": pooled_open_hihat(rows, "midi_open_hihat_values"),
+            "pooled_open_hihat_run": pooled_open_hihat(rows, "open_hihat_run_values"),
+            "pooled_midi_open_hihat_run": pooled_open_hihat(rows, "midi_open_hihat_run_values"),
             "per_song": per_song}
 
 

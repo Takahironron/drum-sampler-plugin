@@ -154,9 +154,11 @@ def hits_at_same_position(hits: Iterable[Hit], cls: str = "tom", other: str = "k
 
 
 OPEN_HIHAT_CLASS = "hihat_open"  # 正解の細かい種類の名前（`labels.FINE_TO_COARSE`）
+OPEN_HIHAT_RUN_SEC = 1.0  # 「続けて叩かれるオープンのハイハット」: 1 つ前のハイハットの打もオープンで、この秒数以内
 
 
-def open_hihat_outcomes(reference: Iterable[Hit], estimated: Iterable[Hit], tolerance: float = ONSET_TOLERANCE_SEC) -> dict[str, int]:
+def open_hihat_outcomes(reference: Iterable[Hit], estimated: Iterable[Hit], tolerance: float = ONSET_TOLERANCE_SEC,
+                        after_open_sec: float | None = None) -> dict[str, int]:
     """正解のオープンのハイハットの位置（`tolerance` 秒以内）に、採譜が出したものの数。
 
     戻り値: `{"hits": 数えた正解のオープンのハイハット, "hihat": ハイハットだけ, "both": ハイハットとシンバルの両方,
@@ -171,10 +173,17 @@ def open_hihat_outcomes(reference: Iterable[Hit], estimated: Iterable[Hit], tole
     - 正解に、細かい種類（`hihat_open`）がある標本にだけ、数が出る。疑似正解（区分 A）には、細かい種類が無い ＝ hits が 0。
     - 正解に、シンバルが同じ位置にある打は、数えない（その位置のシンバルは、正しい）。
     - 推定の打は、粗い 5 種類にまとめて見る（クローズとオープンを分けない）。
+    - `after_open_sec` を渡すと、**続けて叩かれるオープンのハイハット**だけを数える: 正解の、1 つ前のハイハットの打（クローズとペダルも
+      含めて、1 つ前）も、オープンで、その秒数以内のもの ＝ 間に、クローズもペダルも無いので、前のオープンの音が鳴っている上に、重なる
+      （オープンで刻む所）。評価の道具は `OPEN_HIHAT_RUN_SEC` を渡す。2026-12-25: v6 は、E-GMD の録音（test の、オープンで刻む 4 つの演奏
+      × 3 キット）では、174 打のうち 163 が、ハイハットだけ。v7 の条件で試しに学習した小さいモデルは、9 つとも、6〜31 ＝ **採譜モデルを
+      変えたら、ここが崩れていないかを見る**（ふつうの標本には、この打が、ほとんど無い。標本の取り方は `analysis/README.md`）。
     """
     reference, estimated = list(reference), list(estimated)  # 何回かなめるので、1 回しか読めない入力でも、同じ答えにする
     out = {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}
-    open_t = np.array(sorted(h.time for h in reference if h.cls == OPEN_HIHAT_CLASS), dtype=np.float64)
+    hats = sorted((h.time, h.cls) for h in reference if to_coarse(h.cls) == "hihat")
+    open_t = np.array([t for i, (t, cls) in enumerate(hats) if cls == OPEN_HIHAT_CLASS and (
+        after_open_sec is None or (i > 0 and hats[i - 1][1] == OPEN_HIHAT_CLASS and t - hats[i - 1][0] <= after_open_sec))], dtype=np.float64)
     if open_t.size == 0:
         return out
 

@@ -185,7 +185,7 @@ def test_sweep_tool_writes_tables(tmp_path):
     # ハイハットも無いので、どちらも、数は無い
     table = md.splitlines()
     head = table.index("| 入力 | kick | snare | hihat | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | "
-                       "オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い） |")
+                       "オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い。かっこの中は、続けて叩かれる打） |")
     assert table[head + 1].count("|") == table[head].count("|") == table[head + 2].count("|")  # 区切りの行と、中身の行の、列の数が合う
     assert all(line.endswith("| — | — |") for line in md.splitlines() if line.startswith(("| そのまま |", "| -6 dB |", "| peak:-15 |")))
     assert "- 「キックと同じ位置のタム」は、採譜の打のうち、キックの打と同じ位置（30 ms 以内）にあるタムの数" in md
@@ -223,14 +223,24 @@ def test_sweep_tally_counts_what_came_out_at_open_hihats():
     ref = [Hit(1.0, "hihat_open"), Hit(2.0, "hihat_open"), Hit(3.0, "hihat_open"), Hit(4.0, "hihat_open"), Hit(5.0, "hihat_closed")]
     est = [Hit(1.01, "hihat"), Hit(2.0, "hihat"), Hit(2.02, "cymbal"), Hit(3.0, "cymbal"), Hit(5.0, "cymbal")]  # クローズの位置のシンバルは、数えない
     t.add(ref, iter(est), classes)
-    assert t.open_hihat == {"hits": 4, "hihat": 1, "both": 1, "cymbal": 1, "none": 1} and t.open_hihat_cell() == "1／1／1／1"
+    # かっこの中は、そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、1 秒以内）: 2.0・3.0・4.0 は、前のオープンから、ちょうど 1 秒
+    assert t.open_hihat == {"hits": 4, "hihat": 1, "both": 1, "cymbal": 1, "none": 1} and t.open_hihat_cell() == "1／1／1／1（0／1／1／1）"
     t.add([Hit(1.0, "hihat_open")], [Hit(1.0, "cymbal")], classes)
-    assert t.open_hihat_cell() == "1／1／2／1"
+    assert t.open_hihat_cell() == "1／1／2／1（0／1／1／1）"
     t.add([Hit(1.0, "hihat")], [Hit(1.0, "cymbal")], ("kick", "snare", "hihat"))  # 細かい種類の無い正解（疑似正解）は、数えない
     assert t.open_hihat["hits"] == 5
     none = sweep_transcription.Tally(classes)
     none.add([Hit(1.0, "hihat_closed")], [Hit(1.0, "cymbal")], classes)
     assert none.open_hihat_cell() == "—"  # オープンのハイハットが無い
+    assert t.open_hihat_run == {"hits": 3, "hihat": 0, "both": 1, "cymbal": 1, "none": 1}
+    runs = sweep_transcription.Tally(classes)
+    ref = [Hit(1.0, "hihat_open"), Hit(1.5, "hihat_open"), Hit(2.0, "hihat_open"), Hit(2.5, "hihat_closed"), Hit(3.0, "hihat_open"), Hit(4.5, "hihat_open")]
+    runs.add(ref, [Hit(1.0, "hihat"), Hit(1.5, "cymbal"), Hit(2.0, "hihat"), Hit(2.0, "cymbal"), Hit(3.0, "hihat")], classes)
+    # 1.5 と 2.0 が、続けて叩かれる打。3.0 は、クローズの後。4.5 は、前のオープンから 1.5 秒
+    assert runs.open_hihat_run == {"hits": 2, "hihat": 0, "both": 1, "cymbal": 1, "none": 0} and runs.open_hihat_cell() == "2／1／1／1（0／1／1／0）"
+    lone = sweep_transcription.Tally(classes)
+    lone.add([Hit(1.0, "hihat_closed"), Hit(1.5, "hihat_open")], [Hit(1.5, "hihat")], classes)
+    assert lone.open_hihat_cell() == "1／0／0／0"  # 続けて叩かれる打が無ければ、かっこは出さない
 
 
 def test_sweep_tool_can_squash_the_input(tmp_path):
