@@ -22,6 +22,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drumeval import multi_resolution_stft_distance  # noqa: E402
 
 
+# 音として読む値の、絶対値の上限（+60 dBFS）。C++ の `maxAudioMagnitude`（`plugin/Source/AudioFileChecks.h`）と、同じ値
+MAX_AUDIO_MAGNITUDE = 1000.0
+
+
 def load_mono(path: str, target_sr: int | None) -> tuple[np.ndarray, int]:
     import soundfile as sf
 
@@ -32,6 +36,12 @@ def load_mono(path: str, target_sr: int | None) -> tuple[np.ndarray, int]:
     bad = int(x.size - np.count_nonzero(np.isfinite(x)))
     if bad:
         raise ValueError(f"音声ファイルに、数でない値（NaN や無限大）が {bad} 個入っている（書き出しに失敗した音。元の道具で、書き出し直す）: {path}")
+    # 数ではあるが、桁外れに大きい値（絶対値が 1000 ＝ +60 dBFS を超える）も、同じ所で数えて断る（2026-12-25。値が 1e30 の
+    # 浮動小数点の WAV は、打点なしになるか、ピークが +100 dB を超えるキットになった。±1 を少し超えるだけの値は、断らない）
+    large = int(np.count_nonzero(np.abs(x) > MAX_AUDIO_MAGNITUDE))
+    if large:
+        raise ValueError(f"音声ファイルに、桁外れに大きい値（±1000 を超える値）が {large} 個入っている"
+                         f"（書き出しに失敗した音か、±1 に収めていない形式。元の道具で、書き出し直す）: {path}")
     x = x.mean(axis=1)
     if target_sr is not None and sr != target_sr:
         n_new = int(round(x.size * target_sr / sr))

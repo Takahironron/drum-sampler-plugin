@@ -141,8 +141,6 @@ namespace kit
             return false;
         }
 
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
         const auto dir = kitJson.getParentDirectory();
         const auto ranges = obj->getProperty ("level_range_db");
         std::vector<Part> parts;
@@ -166,36 +164,33 @@ namespace kit
                 {
                     const auto rel = files[i].toString();
                     const auto file = dir.getChildFile (rel);
-                    // 付属の塊の長さを、読み手を作る前に確かめる（読み手は、書いてある長さの通りに確保して、確かめずに読む。AudioFileChecks.h の 4）
-                    if (const auto chunkProblem = drum::audioChunkProblem (file); chunkProblem.isNotEmpty())
+                    // 音声ファイルは、ここを通して開く（付属の塊を読み手に読ませない、ビット数とヘッダーの言う形を、確保の前に確かめる。
+                    // AudioFileChecks.h の 2〜5）
+                    auto opened = drum::openAudioFile (file, maxSoundSeconds);
+                    if (opened.reader == nullptr || opened.reader->numChannels == 0)
                     {
-                        error = chunkProblem + file.getFullPathName();
+                        error = (opened.problem.isNotEmpty() ? opened.problem : drum::utf8 ("WAV を読めない: ")) + file.getFullPathName();
                         return false;
                     }
-                    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-                    if (reader == nullptr)
-                    {
-                        error = drum::utf8 ("WAV を読めない: ") + file.getFullPathName();
-                        return false;
-                    }
-                    // ヘッダーの言う形を、確保の前に確かめる（壊れたヘッダーは、桁外れのチャンネル数・長さを言う。AudioFileChecks.h の 3）
-                    if (const auto problem = drum::audioShapeProblem (*reader, maxSoundSeconds); problem.isNotEmpty() || reader->numChannels == 0)
-                    {
-                        error = (problem.isNotEmpty() ? problem : drum::utf8 ("WAV を読めない: ")) + file.getFullPathName();
-                        return false;
-                    }
+                    const auto& reader = opened.reader;
                     Sample s;
                     s.file = rel;
                     s.sampleRate = reader->sampleRate;
                     const int n = (int) reader->lengthInSamples;
                     juce::AudioBuffer<float> tmp ((int) reader->numChannels, n);
-                    reader->read (&tmp, 0, n, 0, true, true);
-                    juce::int64 nonFinite = 0; // キットの音は、サンプルをそのまま鳴らすので、数でない値が 1 つでもあれば断る（AudioFileChecks.h）
-                    for (int ch = 0; ch < tmp.getNumChannels(); ++ch)
-                        nonFinite += drum::countNonFinite (tmp.getReadPointer (ch), n);
-                    if (nonFinite > 0)
+                    tmp.clear(); // 読み手が写さなかった所が、確保しただけのメモリのまま、音にならないように（AudioFileChecks.h の 3）
+                    if (! reader->read (&tmp, 0, n, 0, true, true))
                     {
-                        error = drum::nonFiniteMessage (nonFinite) + file.getFullPathName();
+                        error = drum::utf8 ("音声ファイルを途中までしか読めない: ") + file.getFullPathName();
+                        return false;
+                    }
+                    // キットの音は、サンプルをそのまま鳴らすので、数でない値・桁外れに大きい値が 1 つでもあれば断る（AudioFileChecks.h の 1）
+                    drum::BadSamples bad;
+                    for (int ch = 0; ch < tmp.getNumChannels(); ++ch)
+                        bad.add (tmp.getReadPointer (ch), n);
+                    if (bad.any())
+                    {
+                        error = bad.message() + file.getFullPathName();
                         return false;
                     }
                     s.buffer.setSize (1, n);

@@ -21,9 +21,10 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
   6 本目は、小さい音（−32 dBFS）のステムで、json に `input_level` を足したモデルの写しで解析する（採譜の前に入力の音量をそろえる経路。
   2026-12-20。キットの音は、元の音量のまま切り出される）。
   7 本目は、json の `features` に `log_scale` を足したモデルの写しで解析する（対数メルの床の高さ。v7 からのモデルの形。2026-12-23）。
-- 断るステムが 1 本: 数でない値（NaN、無限大）の入った 32 bit 浮動小数点の WAV（書き出しに失敗した音）。Python（`load_mono`）も
-  C++（`readMono`）も、読む所で、同じ数を数えて断り、結果のフォルダを作らない（`run` だけが確かめる。2026-12-25。そのまま解析すると、
-  C++ は、エラー無しで、全部の音が無音のキットを書いていた）。
+- 断るステムが 2 本: 数でない値（NaN、無限大）の入った 32 bit 浮動小数点の WAV（書き出しに失敗した音）と、桁外れに大きい値
+  （絶対値が 1000 を超える値）の入った 32 bit 浮動小数点の WAV。Python（`load_mono`）も C++（`readMono`）も、読む所で、同じ数を
+  数えて断り、結果のフォルダを作らない（`run` だけが確かめる。2026-12-25。そのまま解析すると、C++ は、数でない値では、エラー無しで、
+  全部の音が無音のキットを書いていた。桁外れに大きい値では、ピークが +100 dB を超えるキットを書いていた）。
 - 断るモデルが 1 つ: 出力が、単精度の浮動小数点ではない（8 bit の整数の）モデル。Python（`transcribe_onnx`）も C++（`Transcriber::run`）も、
   採譜の所で、同じ理由の文で断り、結果のフォルダを作らない（`run` だけが確かめる。2026-12-25。C++ は、出力を単精度の数として読むので、
   そのまま通すと、確保の外を読む）。モデルは、このファイルの中の 191 バイト（重みの無い、3 つの演算だけのもの。学習したモデルではない）。
@@ -63,10 +64,11 @@ SYNTH_STEMS = (("mono_44100", "PCM_16", 16.0, "wav"), ("stereo_48000", "PCM_24",
 LEVEL_STEM = ("quiet_mono_44100", "mono_44100", "PCM_24", 8.0, "wav", 0.05)
 # 対数メルの床の高さの経路のステム（同じ形）。モデルは、json の features に log_scale を足した写し
 SCALE_STEM = ("wide_stereo_48000", "stereo_48000", "PCM_16", 8.0, "wav", 0.3)
-# 断るステム: 名前、元にする合成のステム、秒。数でない値を、左に NaN を 2 個、右に無限大を 1 個、置く（数えるのは、チャンネルごとの値）
-REFUSED_STEM = ("not_numbers_stereo_48000", "stereo_48000", 4.0)
-REFUSED_COUNT = 3
-REFUSED_TEXT = "数でない値"
+# 断るステム: 名前、元にする合成のステム、秒、断る文に入る言葉、数。数えるのは、チャンネルごとの値（Python も C++ も）
+# - 数でない値: 左に NaN を 2 個、右に無限大を 1 個、置く
+# - 桁外れに大きい値: 左に 1000.5 と −2.0e30、右に 1.0e6 を 2 個、置く。断らない値（999.5 と、ちょうど 1000）も、1 個ずつ置く
+REFUSED_STEMS = (("not_numbers_stereo_48000", "stereo_48000", 4.0, "数でない値", 3),
+                 ("too_large_stereo_48000", "stereo_48000", 4.0, "桁外れに大きい値", 4))
 # 断るモデル: 出力が 8 bit の整数のモデル（入力 [1, コマ, メル] → メルの平均 → 3 つ並べる → 8 bit の整数にする。重みは無い。
 # `onnx.helper` で作ったものの、バイト列。opset 13、ir_version 8）。json は、元のモデルの features に、種類 3 つ
 REFUSED_MODEL_NAME = "uint8_output"
@@ -124,24 +126,32 @@ def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_ste
             x = x[: int(stem_seconds * sr)]
             sf.write(folder / f"{d.name}.wav", x, sr, subtype=subtype)
             stems.append({"name": d.name, "file": f"{d.name}.wav", "subtype": subtype, "channels": int(x.shape[1])})
-    # 数でない値の入ったステム: Python は、読む所で断る（C++ が断ることは、run が確かめる）
-    name, base, seconds = REFUSED_STEM
-    x, sr = make_stem(base, seconds, seed + 135)
-    x = np.asarray(x, dtype=np.float32)
-    x[1000:1002, 0] = np.nan
-    x[5000, 1] = np.inf
-    sf.write(folder / f"{name}.wav", x, sr, subtype="FLOAT")
-    try:
-        load_mono(str(folder / f"{name}.wav"), None)
-    except ValueError as e:
-        if REFUSED_TEXT not in str(e) or f"{REFUSED_COUNT} 個" not in str(e):
-            print(f"{name}: Python が断った文に、数でない値の数（{REFUSED_COUNT} 個）が無い: {e}")
+    # 断るステム: Python は、読む所で断る（C++ が断ることは、run が確かめる）
+    refused = []
+    for name, base, seconds, text, count in REFUSED_STEMS:
+        x, sr = make_stem(base, seconds, seed + 135)
+        x = np.asarray(x, dtype=np.float32)
+        if text == "数でない値":
+            x[1000:1002, 0] = np.nan
+            x[5000, 1] = np.inf
+        else:
+            x[1000, 0] = 1000.5
+            x[1001, 0] = -2.0e30
+            x[5000:5002, 1] = 1.0e6
+            x[7000, 0] = 999.5   # ここから 2 つは、断らない値
+            x[7001, 1] = -1000.0
+        sf.write(folder / f"{name}.wav", x, sr, subtype="FLOAT")
+        try:
+            load_mono(str(folder / f"{name}.wav"), None)
+        except ValueError as e:
+            if text not in str(e) or f"{count} 個" not in str(e):
+                print(f"{name}: Python が断った文に、{text}の数（{count} 個）が無い: {e}")
+                return 1
+            print(f"書き出した: {name}.wav（{text}が {count} 個）、Python: 読む所で断る")
+        else:
+            print(f"{name}: Python が、{text}の入った音を、断らずに読んだ")
             return 1
-        print(f"書き出した: {name}.wav（数でない値が {REFUSED_COUNT} 個）、Python: 読む所で断る")
-    else:
-        print(f"{name}: Python が、数でない値の入った音を、断らずに読んだ")
-        return 1
-    refused = [{"name": name, "file": f"{name}.wav", "count": REFUSED_COUNT}]
+        refused.append({"name": name, "file": f"{name}.wav", "count": count, "text": text})
     # 出力の型の違うモデル: Python は、採譜の所で断る（C++ が断ることは、run が確かめる）。ステムは、最初の合成のステム
     bad_model = refused_model(work, model)
     y, sr = load_mono(str(folder / stems[0]["file"]), None)
@@ -227,12 +237,12 @@ def cmd_run(work: Path, model: Path, tool: Path, seed: int, stems_dir: Path | No
             print(f"{tool.name} が失敗した（{name}、終了コード {r.returncode}）")
             return 1
     for stem in json.loads((work / "pipeline_stems.json").read_text(encoding="utf-8"))["refused"]:
-        problem = refusal_problem(tool, folder / stem["file"], folder / f"cpp_{stem['name']}", model, (REFUSED_TEXT, f"{stem['count']} 個"),
-                                  "数でない値の入った音")
+        problem = refusal_problem(tool, folder / stem["file"], folder / f"cpp_{stem['name']}", model, (stem["text"], f"{stem['count']} 個"),
+                                  f"{stem['text']}の入った音")
         if problem:
             print(f"{stem['file']}: {problem}")
             return 1
-        print(f"{stem['file']}: Python も C++ も、読む所で断る（数でない値が {stem['count']} 個）")
+        print(f"{stem['file']}: Python も C++ も、読む所で断る（{stem['text']}が {stem['count']} 個）")
     for bad in json.loads((work / "pipeline_stems.json").read_text(encoding="utf-8"))["refused_models"]:
         problem = refusal_problem(tool, folder / bad["file"], folder / f"cpp_{bad['name']}", Path(bad["model"]), (REFUSED_MODEL_TEXT,),
                                   "出力の型の違うモデル")
@@ -244,7 +254,7 @@ def cmd_run(work: Path, model: Path, tool: Path, seed: int, stems_dir: Path | No
 
 
 def refusal_problem(tool: Path, wav: Path, out_dir: Path, model: Path, texts: tuple[str, ...], what: str) -> str:
-    """断るはずの入力（`what`: 数でない値の入った音、出力の型の違うモデル）を、C++ のプログラムが断るか（断るなら空の文字列。断らないなら、
+    """断るはずの入力（`what`: 数でない値の入った音、桁外れに大きい値の入った音、出力の型の違うモデル）を、C++ のプログラムが断るか（断るなら空の文字列。断らないなら、
     何が違うか）。断った文に、`texts` の全部が入っていること。"""
     import subprocess
 

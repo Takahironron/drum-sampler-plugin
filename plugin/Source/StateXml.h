@@ -89,15 +89,18 @@ namespace drum
         if (xml == nullptr)
             return fail ("XML として読めない");
 
-        // 属性の数（入れ子は、上で 65 段までに限ってあるが、ここも、関数の呼び出しを入れ子にしないで見る）
-        std::vector<const juce::XmlElement*> pending { xml.get() };
+        // 属性の数（入れ子は、上で 65 段までに限ってあるが、ここも、関数の呼び出しを入れ子にしないで見る）。
+        // 要素の中の字（<a>字</a> の「字」）は、外す: プラグインが書く状態には無く、JUCE の ValueTree::fromXml は、字の要素を、
+        // 空の木として返す（呼ぶ側が、足さずに捨てる）。デバッグのビルドでは、そこで assert に掛かるので、先に外して、同じ結果にする
+        std::vector<juce::XmlElement*> pending { xml.get() };
         while (! pending.empty())
         {
-            const auto* element = pending.back();
+            auto* element = pending.back();
             pending.pop_back();
             if (element->getNumAttributes() > maxStateAttributes)
                 return fail ("属性が多すぎる");
-            for (const auto* child : element->getChildIterator())
+            element->deleteAllTextElements();
+            for (auto* child : element->getChildIterator())
                 pending.push_back (child);
         }
         return xml;

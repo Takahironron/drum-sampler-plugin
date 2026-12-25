@@ -746,10 +746,17 @@ void DrumSamplerAudioProcessor::setStateInformation (const void* data, int sizeI
     tree.removeProperty ("stemPath", nullptr);
     tree.removeProperty ("hits", nullptr);
     // 値が数でないパラメータ（value="nan" など。壊れた状態）は、木から外す（そのパラメータは、既定値に戻る）。
-    // JUCE は、範囲の外の値を端に寄せるが、NaN は、そのままパラメータに入れる
+    // JUCE は、範囲の外の値を端に寄せるが、NaN は、そのままパラメータに入れる。桁の多すぎる数（指数が 10 桁以上など）も、
+    // 数にする前に外す（JUCE の、文字列から小数を読む所は、指数の桁を、あふれを確かめずに足し込む。JsonFile.h）
     for (int i = tree.getNumChildren(); --i >= 0;)
-        if (const auto child = tree.getChild (i); child.hasProperty ("value") && ! std::isfinite (static_cast<double> (child.getProperty ("value"))))
+    {
+        const auto child = tree.getChild (i);
+        if (! child.hasProperty ("value"))
+            continue;
+        const auto value = child.getProperty ("value");
+        if ((value.isString() && drum::jsonShape (value.toString()).hugeNumber) || ! std::isfinite (static_cast<double> (value)))
             tree.removeChild (i, nullptr);
+    }
     state.replaceState (tree);
 
     // パラメータは、ここまでで戻った。キット・打点・ステムは、メッセージスレッドで読み込む（ホストによっては、この関数を

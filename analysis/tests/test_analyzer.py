@@ -158,6 +158,37 @@ def test_audio_with_values_that_are_not_numbers_is_refused(tmp_path):
     assert r.returncode == 1 and "数でない値" in r.stderr and "Traceback" not in r.stderr and not out.exists()
 
 
+def test_audio_with_absurdly_large_values_is_refused(tmp_path):
+    """絶対値が 1000（+60 dBFS）を超える値の入った float の WAV は、読む所で断る（C++ も、同じ所で、同じ数を数えて断る）。"""
+    import pytest
+    import soundfile as sf
+
+    from stft_distance import MAX_AUDIO_MAGNITUDE, load_mono
+
+    assert MAX_AUDIO_MAGNITUDE == 1000.0  # C++ の maxAudioMagnitude と同じ値
+    x, _ = _stem()
+    for name, values in (("just_over", [1000.5]), ("huge", [1.0e30, -3.0e38]), ("three", [-1001.0, 2000.0, 1.0e6])):
+        bad = x.astype(np.float32)
+        bad[1000 : 1000 + len(values)] = values
+        sf.write(tmp_path / f"{name}.wav", bad, SR, subtype="FLOAT")
+        with pytest.raises(ValueError, match=f"桁外れに大きい値（±1000 を超える値）が {len(values)} 個"):
+            load_mono(str(tmp_path / f"{name}.wav"), None)
+    edge = x.astype(np.float32)
+    edge[1000:1003] = [1000.0, -1000.0, 999.5]  # ちょうど 1000 までは、数として読む
+    sf.write(tmp_path / "edge.wav", edge, SR, subtype="FLOAT")
+    y, sr = load_mono(str(tmp_path / "edge.wav"), None)
+    assert sr == SR and np.max(np.abs(y)) == 1000.0
+    both = x.astype(np.float32)
+    both[1000] = np.nan  # 数でない値もあるときは、数でない値の数を言う（C++ と同じ順）
+    both[1001] = 5000.0
+    sf.write(tmp_path / "both.wav", both, SR, subtype="FLOAT")
+    with pytest.raises(ValueError, match="数でない値（NaN や無限大）が 1 個"):
+        load_mono(str(tmp_path / "both.wav"), None)
+    out = tmp_path / "kit"
+    r = subprocess.run([sys.executable, str(SCRIPT), str(tmp_path / "huge.wav"), str(out), "--hits", str(tmp_path / "none.csv")], capture_output=True, text=True)
+    assert r.returncode == 1 and "桁外れに大きい値" in r.stderr and "Traceback" not in r.stderr and not out.exists()
+
+
 def test_kit_samples_come_from_hits_that_do_not_overlap_other_drums(tmp_path):
     """スネアと同時に鳴るハイハットからは、代表音を取らない（取り出した音の大半がスネアになる）。"""
     from tests.test_pipeline import _rock_pattern

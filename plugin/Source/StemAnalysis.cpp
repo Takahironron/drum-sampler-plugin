@@ -113,27 +113,15 @@ namespace drum
 
     bool readMono (const juce::File& file, std::vector<double>& mono, int& sampleRate, juce::String& error, double maxSeconds)
     {
-        // 付属の塊の長さを、読み手を作る前に確かめる（読み手は、書いてある長さの通りに確保して、確かめずに読む。AudioFileChecks.h の 4）
-        if (const auto chunkProblem = audioChunkProblem (file); chunkProblem.isNotEmpty())
+        // 音声ファイルは、ここを通して開く（付属の塊を読み手に読ませない、ビット数とヘッダーの言う形を、確保の前に確かめる。
+        // 長すぎるファイルも、ここで断る。AudioFileChecks.h の 2〜5）
+        auto opened = openAudioFile (file, maxSeconds);
+        if (opened.reader == nullptr)
         {
-            error = chunkProblem + file.getFullPathName();
+            error = (opened.problem.isNotEmpty() ? opened.problem : unreadableAudioMessage()) + file.getFullPathName();
             return false;
         }
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-        if (reader == nullptr)
-        {
-            error = unreadableAudioMessage() + file.getFullPathName();
-            return false;
-        }
-        // ヘッダーの言う形（チャンネル数、サンプリング周波数、長さ）を、確保の前に確かめる（壊れたヘッダーは、桁外れの値を言う。
-        // 長すぎるファイルも、ここで断る。AudioFileChecks.h の 3）
-        if (const auto problem = audioShapeProblem (*reader, maxSeconds); problem.isNotEmpty())
-        {
-            error = problem + file.getFullPathName();
-            return false;
-        }
+        const auto& reader = opened.reader;
         const int numChannels = static_cast<int> (reader->numChannels);
         const juce::int64 numSamples = reader->lengthInSamples;
         sampleRate = static_cast<int> (std::lround (reader->sampleRate));
@@ -152,7 +140,7 @@ namespace drum
         for (int ch = 0; ch < numChannels; ++ch)
             channels[static_cast<size_t> (ch)] = block.data() + static_cast<size_t> (ch) * blockSize;
         const bool isFloat = reader->usesFloatingPointData;
-        juce::int64 nonFinite = 0; // 数でない値（NaN、無限大）の数。浮動小数点の形式にだけ、ありうる（AudioFileChecks.h）
+        BadSamples bad; // 数でない値（NaN、無限大）と、桁外れに大きい値の数。浮動小数点の形式にだけ、ありうる（AudioFileChecks.h の 1）
         for (juce::int64 pos = 0; pos < numSamples; pos += blockSize)
         {
             const int n = static_cast<int> (std::min<juce::int64> (blockSize, numSamples - pos));
@@ -171,7 +159,7 @@ namespace drum
                     {
                         float value;
                         std::memcpy (&value, source + i, sizeof (value)); // 浮動小数点の形式は、同じ場所に float の bit の並びが入る
-                        nonFinite += isNonFinite (value) ? 1 : 0;
+                        bad.add (value);
                         dest[i] += static_cast<double> (value);
                     }
                 }
@@ -182,9 +170,11 @@ namespace drum
                 }
             }
         }
-        if (nonFinite > 0) // そのまま解析すると、エラー無しで、全部の音が無音のキットになる（Python の load_mono も、ここで断る）
+        // 数でない値をそのまま解析すると、エラー無しで、全部の音が無音のキットになる。桁外れに大きい値は、打点なしか、ピークが
+        // +100 dB を超えるキットになる（Python の load_mono も、ここで、同じ数を数えて断る）
+        if (bad.any())
         {
-            error = nonFiniteMessage (nonFinite) + file.getFullPathName();
+            error = bad.message() + file.getFullPathName();
             return false;
         }
         if (numChannels > 1)
@@ -365,7 +355,8 @@ namespace drum
         catch (const std::exception& e)
         {
             result.ok = false;
-            result.error = utf8 ("解析の途中で失敗した: ") + utf8 (std::string (e.what()));
+            // 例外の文には、ONNX Runtime の文（モデルのファイルの中のバイト列が入ることがある）も来るので、正しくないバイトを置き換える
+            result.error = utf8 ("解析の途中で失敗した: ") + utf8Lossy (std::string (e.what()));
         }
         if (result.cancelled)
             result.ok = false;

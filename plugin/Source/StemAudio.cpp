@@ -14,26 +14,15 @@ namespace drum
     static std::shared_ptr<const StemAudio> readStemAudioOrThrow (const juce::File& file, juce::String& error, const std::function<bool()>& shouldStop)
     {
         error = {};
-        // 付属の塊の長さを、読み手を作る前に確かめる（読み手は、書いてある長さの通りに確保して、確かめずに読む。AudioFileChecks.h の 4）
-        if (const auto chunkProblem = audioChunkProblem (file); chunkProblem.isNotEmpty())
+        // 音声ファイルは、ここを通して開く（付属の塊を読み手に読ませない、ビット数とヘッダーの言う形を、確保の前に確かめる。
+        // 長すぎるファイルも、ここで断る。AudioFileChecks.h の 2〜5）
+        auto opened = openAudioFile (file, maxStemSeconds);
+        if (opened.reader == nullptr)
         {
-            error = chunkProblem + file.getFullPathName();
+            error = (opened.problem.isNotEmpty() ? opened.problem : unreadableAudioMessage()) + file.getFullPathName();
             return nullptr;
         }
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-        if (reader == nullptr)
-        {
-            error = unreadableAudioMessage() + file.getFullPathName();
-            return nullptr;
-        }
-        // ヘッダーの言う形を、確保の前に確かめる（長すぎるファイルも、ここで断る。AudioFileChecks.h の 3）
-        if (const auto problem = audioShapeProblem (*reader, maxStemSeconds); problem.isNotEmpty())
-        {
-            error = problem + file.getFullPathName();
-            return nullptr;
-        }
+        const auto& reader = opened.reader;
         const int channels = juce::jmin (2, (int) reader->numChannels);
         const juce::int64 length = reader->lengthInSamples;
         if (channels <= 0 || length <= 0)
@@ -46,12 +35,13 @@ namespace drum
         stem->file = file;
         stem->sampleRate = reader->sampleRate;
         stem->audio.setSize (channels, (int) length);
+        stem->audio.clear(); // 読み手が写さなかった所が、確保しただけのメモリのまま、音にならないように（AudioFileChecks.h の 3）
         const int numPeaks = (int) ((length + StemAudio::peakBlock - 1) / StemAudio::peakBlock);
         stem->peakMin.assign ((size_t) numPeaks, 0.0f);
         stem->peakMax.assign ((size_t) numPeaks, 0.0f);
 
         constexpr int blockSize = 1 << 16; // peakBlock の倍数
-        juce::int64 nonFinite = 0; // 数でない値（NaN、無限大）の数。「元のステム」は、サンプルをそのまま出すので、1 つでもあれば断る（AudioFileChecks.h）
+        BadSamples bad; // 数でない値と、桁外れに大きい値。「元のステム」は、サンプルをそのまま出すので、1 つでもあれば断る（AudioFileChecks.h の 1）
         for (juce::int64 pos = 0; pos < length; pos += blockSize)
         {
             if (shouldStop != nullptr && shouldStop())
@@ -63,7 +53,7 @@ namespace drum
                 return nullptr;
             }
             for (int ch = 0; ch < channels; ++ch)
-                nonFinite += countNonFinite (stem->audio.getReadPointer (ch, (int) pos), n);
+                bad.add (stem->audio.getReadPointer (ch, (int) pos), n);
             // 波形の表: チャンネルの平均の、最小と最大
             const float* const left = stem->audio.getReadPointer (0, (int) pos);
             const float* const right = channels > 1 ? stem->audio.getReadPointer (1, (int) pos) : left;
@@ -82,9 +72,9 @@ namespace drum
                 stem->peakMax[index] = hi;
             }
         }
-        if (nonFinite > 0)
+        if (bad.any())
         {
-            error = nonFiniteMessage (nonFinite) + file.getFullPathName();
+            error = bad.message() + file.getFullPathName();
             return nullptr;
         }
         return stem;

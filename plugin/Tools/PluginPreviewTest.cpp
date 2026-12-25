@@ -29,7 +29,12 @@
 //      （桁外れのチャンネル数・長さ・サンプリング周波数、負の長さ、付属の塊の長さ）、mix.json・source.json・採譜モデルの json（深い
 //      入れ子、配列）、hits.mid（テンポの変わり目が多すぎる、終わりの無い音、大きすぎる）。kit.json の数でない値（ピーク、強さの範囲）は
 //      使わず、音は、書いていないキットと同じ（差 0）。状態やパラメータの数でない値は、音に出ない。わざと作った状態（深い入れ子、
-//      処理命令、DTD、コメント、ASCII でない字、多すぎる要素・属性）は、JUCE の XML の読み手に渡す前に断る
+//      処理命令、DTD、コメント、ASCII でない字、多すぎる要素・属性）は、JUCE の XML の読み手に渡す前に断る。
+//      音声ファイルの中身: ビット数が 8・16・24・32 以外（浮動小数点は、32 以外）の WAV・AIFF、途中で切れた fmt・COMM、±1000 を
+//      超える値、1 万個を超える塊、途中でチャンネル数かサンプリング周波数の変わる、つなぎ合わせた OGG は、キットの音・プレビュー・
+//      解析の、どれも断る。付属の塊（iXML・axml・LIST・cue・MARK・COMT など）は、中身がどうでも、読み手に渡さずに、音を読む。
+//      読む形式は、WAV・AIFF・FLAC・OGG だけ。JSON と状態の、桁の多すぎる数は、読まない。外から来た文の、正しくない UTF-8 は、
+//      「?」にする（GCC で、メモリ検査を付けたビルドでは、本物の OGG を作って読む 5 項目を、通さない ＝ 下の DRUM_TEST_GCC_UBSAN）
 //
 // メモリ検査（cmake -DDRUM_SANITIZE=ON）とスレッドの検査（-DDRUM_SANITIZE=thread）を付けたビルドでも通す（CI の Linux）。
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -46,6 +51,15 @@
 #include "../Source/Text.h"
 #include "../Source/Transcription.h"
 #include "AllocationWatch.h"
+
+// GCC で、メモリ検査（ASan と UBSan。いつも一緒に付ける）を付けたビルドか。JUCE に同梱の OGG の読み書き（libvorbis、libogg）は、
+// 符号つきの数の左シフトで、UBSan の報告が出る（psy.c:319、bitwise.c:402）。JUCE は、その中だけ、検査を切っているが
+// （JUCE_BEGIN_NO_SANITIZE）、切れるのは Clang だけなので、GCC のそのビルドでは、本物の OGG を作って読む項目を、通さない
+#if defined (__GNUC__) && ! defined (__clang__) && defined (__SANITIZE_ADDRESS__)
+ #define DRUM_TEST_GCC_UBSAN 1
+#else
+ #define DRUM_TEST_GCC_UBSAN 0
+#endif
 #include "Console.h"
 
 #include <array>
@@ -243,6 +257,168 @@ namespace
         file.getParentDirectory().createDirectory();
         return file.replaceWithData (out.getData(), out.getDataSize());
     }
+
+    /** 塊を 1 つ（名前、長さ、中身。中身が奇数バイトなら、0 を 1 つ足す）。`bigEndian` なら、長さを、上位のバイトから書く（AIFF）。 */
+    juce::MemoryBlock audioChunk (const char* id, const juce::MemoryBlock& body, bool bigEndian = false)
+    {
+        juce::MemoryOutputStream out;
+        out.write (id, 4);
+        if (bigEndian)
+            out.writeIntBigEndian ((int) body.getSize());
+        else
+            out.writeInt ((int) body.getSize());
+        out.write (body.getData(), body.getSize());
+        if (body.getSize() % 2 != 0)
+            out.writeByte (0);
+        return out.getMemoryBlock();
+    }
+
+    juce::MemoryBlock joined (std::initializer_list<juce::MemoryBlock> blocks)
+    {
+        juce::MemoryBlock all;
+        for (const auto& block : blocks)
+            all.append (block.getData(), block.getSize());
+        return all;
+    }
+
+    juce::MemoryBlock repeatedBlock (const juce::MemoryBlock& block, int count)
+    {
+        juce::MemoryBlock all;
+        all.ensureSize (block.getSize() * (size_t) count);
+        for (int i = 0; i < count; ++i)
+            all.copyFrom (block.getData(), (int) (block.getSize() * (size_t) i), block.getSize());
+        return all;
+    }
+
+    juce::MemoryBlock textBlock (const std::string& text) { return juce::MemoryBlock (text.data(), text.size()); }
+
+    /** 0.25 の `frames` 個を、整数の `bytes` バイト幅で書いたもの（1 バイトのとき、WAV は符号なし、AIFF は符号つき）。 */
+    juce::MemoryBlock quarterPcm (int bytes, int frames, bool bigEndian)
+    {
+        juce::MemoryOutputStream out;
+        for (int i = 0; i < frames; ++i)
+        {
+            if (bytes == 1)
+            {
+                out.writeByte ((char) (bigEndian ? 32 : 160));
+                continue;
+            }
+            const juce::uint32 value = 0x20000000u >> (8 * (4 - bytes));
+            for (int k = 0; k < bytes; ++k)
+                out.writeByte ((char) ((value >> (8 * (bigEndian ? bytes - 1 - k : k))) & 0xffu));
+        }
+        return out.getMemoryBlock();
+    }
+
+    /** 単精度の値を、そのまま並べたもの（`bigEndian` なら、上位のバイトから）。 */
+    juce::MemoryBlock floatData (const std::vector<float>& values, bool bigEndian = false)
+    {
+        juce::MemoryOutputStream out;
+        for (const float value : values)
+        {
+            if (bigEndian)
+                out.writeFloatBigEndian (value);
+            else
+                out.writeFloat (value);
+        }
+        return out.getMemoryBlock();
+    }
+
+    /** 拡張の形式（0xfffe）の WAV の、fmt の塊の残り（24 バイト）: 残りの長さ 22、有効なビット数、チャンネルの配置、細かい形式。 */
+    juce::MemoryBlock extensibleTail (int validBits, bool isFloat)
+    {
+        juce::MemoryOutputStream out;
+        out.writeShort (22);
+        out.writeShort ((short) validBits);
+        out.writeInt (4);
+        const unsigned char guidTail[14] = { 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 };
+        out.writeShort (isFloat ? 3 : 1);
+        out.write (guidTail, sizeof (guidTail));
+        return out.getMemoryBlock();
+    }
+
+    /** 言われた通りのヘッダーの WAV（壊れたファイル・変わったファイルの確かめ用）。`beforeData`・`afterData` は、データの塊の
+        前と後ろに、そのまま書く。`bytesPerSecond` が負なら、サンプリング周波数 × 1 フレームのバイト数。`statedDataBytes` が
+        負なら、データの長さの欄は、本当の長さ。 */
+    juce::MemoryBlock wavBytes (int formatTag, int channels, int rate, int bits, const juce::MemoryBlock& data, const juce::MemoryBlock& beforeData = {},
+                                const juce::MemoryBlock& afterData = {}, const juce::MemoryBlock& fmtTail = {}, juce::int64 bytesPerSecond = -1,
+                                juce::int64 statedDataBytes = -1)
+    {
+        const int blockAlign = channels * ((bits + 7) / 8);
+        juce::MemoryOutputStream fmt;
+        fmt.writeShort ((short) (juce::uint16) formatTag);
+        fmt.writeShort ((short) (juce::uint16) channels);
+        fmt.writeInt (rate);
+        fmt.writeInt ((int) (juce::uint32) (bytesPerSecond >= 0 ? bytesPerSecond : (juce::int64) rate * blockAlign));
+        fmt.writeShort ((short) (juce::uint16) blockAlign);
+        fmt.writeShort ((short) (juce::uint16) bits);
+        fmt.write (fmtTail.getData(), fmtTail.getSize());
+        juce::MemoryOutputStream dataChunk;
+        dataChunk.write ("data", 4);
+        dataChunk.writeInt ((int) (juce::uint32) (statedDataBytes >= 0 ? statedDataBytes : (juce::int64) data.getSize()));
+        dataChunk.write (data.getData(), data.getSize());
+        if (data.getSize() % 2 != 0)
+            dataChunk.writeByte (0);
+        const auto body = joined ({ textBlock ("WAVE"), audioChunk ("fmt ", fmt.getMemoryBlock()), beforeData, dataChunk.getMemoryBlock(), afterData });
+        juce::MemoryOutputStream out;
+        out.write ("RIFF", 4);
+        out.writeInt ((int) body.getSize());
+        out.write (body.getData(), body.getSize());
+        return out.getMemoryBlock();
+    }
+
+    /** 言われた通りのヘッダーの AIFF（44.1 kHz）。`beforeSound` は、形の塊（COMM）と音の塊（SSND）の前に、そのまま書く。
+        `commFirst` が false なら、音の塊を、形の塊より前に書く。`compression` を渡すと、AIFC の形で、圧縮の種類として書く。 */
+    juce::MemoryBlock aiffBytes (int channels, int frames, int bits, const juce::MemoryBlock& data, const juce::MemoryBlock& beforeSound = {},
+                                 bool commFirst = true, const char* compression = nullptr)
+    {
+        const unsigned char rate44100[10] = { 0x40, 0x0e, 0xac, 0x44, 0, 0, 0, 0, 0, 0 }; // 80 bit の浮動小数点
+        juce::MemoryOutputStream comm;
+        comm.writeShortBigEndian ((short) (juce::uint16) channels);
+        comm.writeIntBigEndian (frames);
+        comm.writeShortBigEndian ((short) (juce::uint16) bits);
+        comm.write (rate44100, 10);
+        if (compression != nullptr)
+        {
+            comm.write (compression, 4);
+            comm.writeShort (0); // 空の名前
+        }
+        juce::MemoryOutputStream sound;
+        sound.writeIntBigEndian (0);
+        sound.writeIntBigEndian (0);
+        sound.write (data.getData(), data.getSize());
+        juce::MemoryOutputStream version;
+        version.writeIntBigEndian ((int) 0xa2805140);
+        const auto commChunk = audioChunk ("COMM", comm.getMemoryBlock(), true), soundChunk = audioChunk ("SSND", sound.getMemoryBlock(), true);
+        const auto body = joined ({ textBlock (compression != nullptr ? "AIFC" : "AIFF"),
+                                    compression != nullptr ? audioChunk ("FVER", version.getMemoryBlock(), true) : juce::MemoryBlock(), beforeSound,
+                                    commFirst ? commChunk : soundChunk, commFirst ? soundChunk : commChunk });
+        juce::MemoryOutputStream out;
+        out.write ("FORM", 4);
+        out.writeIntBigEndian ((int) body.getSize());
+        out.write (body.getData(), body.getSize());
+        return out.getMemoryBlock();
+    }
+
+   #if ! DRUM_TEST_GCC_UBSAN
+    /** OGG（Vorbis）の中身（`frames` サンプルの、小さい正弦波）。 */
+    juce::MemoryBlock oggBytes (int channels, double rate, int frames)
+    {
+        juce::MemoryBlock block;
+        {
+            juce::OggVorbisAudioFormat ogg;
+            std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::MemoryOutputStream> (block, false);
+            auto writer = ogg.createWriterFor (stream, juce::AudioFormatWriterOptions().withSampleRate (rate).withNumChannels (channels).withBitsPerSample (16));
+            juce::AudioBuffer<float> buffer (channels, frames);
+            for (int ch = 0; ch < channels; ++ch)
+                for (int i = 0; i < frames; ++i)
+                    buffer.setSample (ch, i, 0.25f * (float) std::sin (0.05 * (double) i * (double) (ch + 1)));
+            if (writer == nullptr || ! writer->writeFromAudioSampleBuffer (buffer, 0, frames))
+                return {};
+        } // 書き手を消すと、残りが書かれる
+        return block;
+    }
+   #endif
 
     bool allFinite (const juce::AudioBuffer<float>& buffer)
     {
@@ -1647,6 +1823,36 @@ namespace
             read = drum::readJsonFile (jsonFile, value);
             check (read.failed() && value.isVoid(), "途中で切れた JSON は、断る: " + text (read.getErrorMessage()));
 
+            // 桁の多すぎる数: JUCE の読み手は、数の頭の数字の並びを 64 bit の整数に、指数を 32 bit の整数に、あふれを確かめずに足し込む
+            {
+                const char* const fineNumbers[] = { "[9223372036854775807, -9223372036854775807]", "[0009223372036854775807]", "[0.99999999999999999999999999999]",
+                                                    "[1e000000000000000000000000000009, 1.5e-123456789, 2E+308]", "[\"123456789012345678901234567890\", \"1e99999999999\"]",
+                                                    "{\"a\": 1.0e-5, \"b\": [-12, 3.25, 44100]}" };
+                const char* const hugeNumbers[] = { "[9223372036854775808]", "[-9223372036854775808]", "[12345678901234567890]", "[12345678901234567890.5e-3]",
+                                                    "[1e1234567890]", "[1E+1234567890]", "{\"a\": 2.5e-12345678901}" };
+                bool fineOk = true, hugeOk = true;
+                for (const auto* fineText : fineNumbers)
+                    fineOk = fineOk && ! drum::jsonShape (fineText).hugeNumber;
+                for (const auto* hugeText : hugeNumbers)
+                    hugeOk = hugeOk && drum::jsonShape (hugeText).hugeNumber;
+                jsonFile.replaceWithText ("{\"sr\": 44100, \"lead_sec\": 1e1234567890}");
+                read = drum::readJsonFile (jsonFile, value);
+                const bool refusedHuge = read.failed() && read.getErrorMessage().contains (drum::utf8 ("数の桁が多すぎる")) && value.isVoid();
+                jsonFile.replaceWithText (fineNumbers[0]);
+                read = drum::readJsonFile (jsonFile, value);
+                check (fineOk && hugeOk && refusedHuge && read.wasOk() && value.isArray() && value[0] == juce::var ((juce::int64) 9223372036854775807LL),
+                       "桁の多すぎる数（64 bit の整数に収まらない整数、指数が 10 桁以上）のある JSON は、断る。64 bit の整数の上限・長い小数・9 桁の指数は、読む: "
+                           + text (read.getErrorMessage()));
+            }
+
+            // 外から来た文（ほかのライブラリの例外の文）: UTF-8 として正しくないバイトと、途中の 0 は、「?」に置き換える（Text.h）
+            {
+                const auto lossy = drum::utf8Lossy (std::string ("ab\xff\xfe" "cd\0ef\xc0\xbc\xe6\x97", 13));
+                const std::string japanese = "日本語 abc";
+                check (lossy == juce::String ("ab??cd?ef????") && drum::utf8Lossy (japanese) == drum::utf8 (japanese) && drum::utf8Lossy ({}).isEmpty(),
+                       "正しくないバイトの入った文は、そのバイトを「?」に置き換えて読む（" + text (lossy) + "）。正しい文は、そのまま");
+            }
+
             // 項目（名前と値の組）の数。JUCE の読み手は、名前の違う項目が多いと、時間が、数の 2 乗で伸びる
             check (drum::jsonShape (R"({"a": [1, {"b": ":::"}], "c": ':', "d\":": 2})").members == 4, "項目の数: 文字列の中の : は、数えない");
             const auto pairsText = [] (juce::int64 pairs) // 同じ名前の項目 2 つの表を、並べたもの（読み手の時間は、数に比例）
@@ -1810,7 +2016,7 @@ namespace
                     juce::String monoError;
                     const bool readFine = drum::readMono (file, monoSamples, monoRate, monoError);
                     const bool right = wrote && readFine && monoRate == 44100 && monoSamples.size() == 64 && std::abs (monoSamples[10] - 0.25) < 1e-4
-                                       && drum::audioChunkProblem (file).isEmpty();
+                                       && drum::scanAudioFile (file).problem.isEmpty();
                     if (! right)
                         detail += std::string (" ") + fine.file + "（" + text (monoError) + "）";
                     allRead = allRead && right;
@@ -1818,6 +2024,307 @@ namespace
                 check (allRead, "ふつうの長さの付属の塊のある WAV と AIFF は、今まで通り読む" + detail);
             }
             p->setStemFile ({});
+
+            // ---- 音声ファイルを、JUCE の読み手に渡す前の確かめ（AudioFileChecks.h の 1〜6）----
+            {
+                // キットの音・プレビュー・解析の、3 つの読む所とも、同じ理由で断る（前のキットのまま）
+                const auto refusedEverywhere = [&] (const char* name, const char* extension, const juce::MemoryBlock& bytes, const char* expected)
+                {
+                    const auto soundKitJson = writeTestKit (brokenFolder.getChildFile (juce::String ("audio_") + name));
+                    const auto sound = soundKitJson.getSiblingFile (juce::String ("kick") + extension);
+                    if (juce::String (extension) != ".wav")
+                    {
+                        soundKitJson.getSiblingFile ("kick.wav").deleteFile();
+                        soundKitJson.replaceWithText (soundKitJson.loadFileAsString().replace ("kick.wav", juce::String ("kick") + extension));
+                    }
+                    const bool wrote = bytes.getSize() > 0 && sound.replaceWithData (bytes.getData(), bytes.getSize());
+                    juce::String error;
+                    const bool loaded = p->loadKit (soundKitJson, error);
+                    p->setStemFile (sound);
+                    pumpUntil ([&p] { return ! p->stemLoading(); });
+                    std::vector<double> monoSamples;
+                    int monoRate = 0;
+                    juce::String monoError;
+                    const bool readForAnalysis = drum::readMono (sound, monoSamples, monoRate, monoError);
+                    const auto want = drum::utf8 (expected);
+                    check (wrote && ! loaded && error.contains (want) && p->currentKit() == kitBefore && p->stemAudio() == nullptr
+                               && p->stemMessage().contains (want) && ! readForAnalysis && monoError.contains (want),
+                           std::string ("キットの音・プレビュー・解析の、どれも断る（") + name + "。前のキットのまま）: "
+                               + text ((error.isNotEmpty() ? error : monoError).upToFirstOccurrenceOf (":", false, false)));
+                };
+                // 3 つの読む所とも、読む。長さと、11 個目の値（`at10`。数でない値を渡すと、比べない）が、どこでも合う
+                auto fine = std::make_unique<Processor>();
+                const auto readEverywhere = [&] (const char* name, const char* extension, const juce::MemoryBlock& bytes, int frames, double at10)
+                {
+                    const auto soundKitJson = writeTestKit (brokenFolder.getChildFile (juce::String ("audio_") + name));
+                    const auto sound = soundKitJson.getSiblingFile (juce::String ("kick") + extension);
+                    if (juce::String (extension) != ".wav")
+                    {
+                        soundKitJson.getSiblingFile ("kick.wav").deleteFile();
+                        soundKitJson.replaceWithText (soundKitJson.loadFileAsString().replace ("kick.wav", juce::String ("kick") + extension));
+                    }
+                    const bool wrote = bytes.getSize() > 0 && sound.replaceWithData (bytes.getData(), bytes.getSize());
+                    const auto closeTo = [at10] (double got) { return std::isnan (at10) || std::abs (got - at10) <= 1.0e-4 * std::max (1.0, std::abs (at10)); };
+                    juce::String error;
+                    const bool loaded = fine->loadKit (soundKitJson, error);
+                    const auto* kick = loaded ? fine->currentKit()->partForNote (36) : nullptr;
+                    const bool kitRight = kick != nullptr && kick->samples.size() == 1 && kick->samples[0].buffer.getNumSamples() == frames
+                                          && closeTo (kick->samples[0].buffer.getSample (0, 10));
+                    fine->setStemFile (sound);
+                    pumpUntil ([&fine] { return ! fine->stemLoading(); });
+                    const auto stem = fine->stemAudio();
+                    const bool previewRight = stem != nullptr && stem->numSamples() == frames && closeTo (stem->audio.getSample (0, 10));
+                    std::vector<double> monoSamples;
+                    int monoRate = 0;
+                    juce::String monoError;
+                    const bool readForAnalysis = drum::readMono (sound, monoSamples, monoRate, monoError);
+                    const bool analysisRight = readForAnalysis && (int) monoSamples.size() == frames && (extension != std::string (".ogg") ? closeTo (monoSamples[10]) : true);
+                    const bool right = wrote && kitRight && previewRight && analysisRight;
+                    if (! right)
+                        std::cout << "    " << name << ": キット " << kitRight << "（" << text (error.substring (0, 60)) << "）、プレビュー " << previewRight << "（"
+                                  << text (fine->stemMessage().substring (0, 60)) << "）、解析 " << analysisRight << "（" << text (monoError.substring (0, 60)) << "）" << std::endl;
+                    return right;
+                };
+
+                const int frames = 64;
+                const auto pcm16 = quarterPcm (2, frames, false), pcm24 = quarterPcm (3, frames, false);
+                const auto big16 = quarterPcm (2, frames, true), big24 = quarterPcm (3, frames, true);
+
+                // (2) 読めないビット数: JUCE の読み手は、受け付けて、サンプルを 1 つも写さない（読む先の、確保しただけのメモリが、音になる）。
+                // AIFF は、8 未満で 0 で割り、大きい数で読み終わらない。浮動小数点で 32 bit でないものは、整数の並びを、浮動小数点として読む
+                refusedEverywhere ("wav_12bit", ".wav", wavBytes (1, 1, 44100, 12, pcm16), "音声ファイルを読めない（12 bit の WAV・AIFF。読めるのは、8・16・24・32 bit の整数か");
+                refusedEverywhere ("wav_20bit", ".wav", wavBytes (1, 1, 44100, 20, pcm24), "音声ファイルを読めない（20 bit の WAV・AIFF。");
+                refusedEverywhere ("wav_float_16bit", ".wav", wavBytes (3, 1, 44100, 16, pcm16), "16 bit の浮動小数点の WAV・AIFF。");
+                refusedEverywhere ("wav_extensible_20bit", ".wav", wavBytes (0xfffe, 1, 44100, 20, pcm24, {}, {}, extensibleTail (20, false)), "20 bit の WAV・AIFF。");
+                refusedEverywhere ("wav_extensible_float_16bit", ".wav", wavBytes (0xfffe, 1, 44100, 16, pcm16, {}, {}, extensibleTail (16, true)),
+                                   "16 bit の浮動小数点の WAV・AIFF。");
+                refusedEverywhere ("aiff_12bit", ".aiff", aiffBytes (1, frames, 12, big16), "12 bit の WAV・AIFF。");
+                refusedEverywhere ("aiff_20bit", ".aiff", aiffBytes (1, frames, 20, big24), "20 bit の WAV・AIFF。");
+                refusedEverywhere ("aiff_4bit_sound_first", ".aiff", aiffBytes (1, frames, 4, big16, {}, false), "4 bit の WAV・AIFF。"); // 0 で割る形
+                refusedEverywhere ("aiff_32767bit_64ch", ".aiff", aiffBytes (64, frames, 32767, big16, {}, false), "32767 bit の WAV・AIFF。"); // 読み終わらない形
+                refusedEverywhere ("aiff_float_16bit", ".aiff", aiffBytes (1, frames, 16, big16, {}, true, "fl32"), "16 bit の浮動小数点の WAV・AIFF。");
+                // ビット数の欄が 64 を超える WAV: 読み手は、1 フレームのバイト数を「1 秒のバイト数 ÷ サンプリング周波数」にする。
+                // 1 Hz、1 秒に 2^29 + 2 バイト、と書くと、1 フレームが 2^29 + 2 バイト（ビット数は、あふれて 16）になって、読み終わらない
+                refusedEverywhere ("wav_bits_4096_endless", ".wav", wavBytes (1, 1, 1, 4096, pcm16, {}, {}, {}, 536870914, 0xffffffffLL), "4096 bit の WAV・AIFF。");
+                // 欄だけが壊れていて、計算し直した数が、ふつうの 16 bit になるものは、今まで通り読む。形の塊が 14 バイトの古い WAV も、同じ道を通る
+                // （読み手は、ビット数の欄の位置で、次の塊の名前を読む）。次の塊が、付属の塊（読み手には、別の名前に見せる）でも、同じ
+                check (readEverywhere ("wav_bits_4096_plain", ".wav", wavBytes (1, 1, 44100, 4096, pcm16, {}, {}, {}, 88200), frames, 0.25),
+                       "ビット数の欄だけが壊れた WAV（1 秒のバイト数から、16 bit と分かる）は、今まで通り読む");
+                const auto oldHeaderWav = [&pcm16] (const juce::MemoryBlock& beforeData)
+                {
+                    juce::MemoryOutputStream fmt;
+                    fmt.writeShort (1);
+                    fmt.writeShort (1);
+                    fmt.writeInt (44100);
+                    fmt.writeInt (88200);
+                    fmt.writeShort (2);
+                    const auto body = joined ({ textBlock ("WAVE"), audioChunk ("fmt ", fmt.getMemoryBlock()), beforeData, audioChunk ("data", pcm16) });
+                    juce::MemoryOutputStream out;
+                    out.write ("RIFF", 4);
+                    out.writeInt ((int) body.getSize());
+                    out.write (body.getData(), body.getSize());
+                    return out.getMemoryBlock();
+                };
+                const auto labelList = audioChunk ("LIST", joined ({ textBlock ("adtl"), audioChunk ("labl", textBlock (std::string ("\x01\x00\x00\x00", 4) + "ab")) }));
+                check (readEverywhere ("wav_fmt_14", ".wav", oldHeaderWav ({}), frames, 0.25)
+                           && readEverywhere ("wav_fmt_14_then_list", ".wav", oldHeaderWav (labelList), frames, 0.25),
+                       "形の塊が 14 バイトの古い WAV は、今まで通り読む（次の塊が、付属の塊でも）");
+
+                // (3) 形の塊が、ファイルの終わりで切れている: 読み手は、読めなかった分を、初期化していないメモリのまま使う
+                {
+                    juce::MemoryOutputStream fixed; // 拡張の形式の、fmt の頭の 16 バイト
+                    fixed.writeShort (static_cast<short> (-2)); // 0xfffe
+                    fixed.writeShort (1);
+                    fixed.writeInt (44100);
+                    fixed.writeInt (88200);
+                    fixed.writeShort (2);
+                    fixed.writeShort (16);
+                    const auto tail = extensibleTail (16, false);
+                    juce::MemoryOutputStream cut; // ふつうの fmt、データ、拡張の fmt（長さ 40 と書いて、36 バイト目で、ファイルが終わる）
+                    cut.write ("RIFF", 4);
+                    cut.writeInt (1000);
+                    cut.write ("WAVE", 4);
+                    const auto plainFmt = audioChunk ("fmt ", juce::MemoryBlock (static_cast<const char*> (wavBytes (1, 1, 44100, 16, {}).getData()) + 20, 16));
+                    cut.write (plainFmt.getData(), plainFmt.getSize());
+                    const auto dataChunk = audioChunk ("data", pcm16);
+                    cut.write (dataChunk.getData(), dataChunk.getSize());
+                    cut.write ("fmt ", 4);
+                    cut.writeInt (40);
+                    cut.write (fixed.getData(), fixed.getDataSize());
+                    cut.write (tail.getData(), tail.getSize() - 4);
+                    refusedEverywhere ("wav_extensible_cut", ".wav", cut.getMemoryBlock(), "ヘッダーが壊れている（fmt の塊が、途中で切れている");
+
+                    juce::MemoryOutputStream cutAiff; // 音の塊、形の塊（サンプリング周波数の 10 バイトの、4 バイト目で、ファイルが終わる）
+                    cutAiff.write ("FORM", 4);
+                    cutAiff.writeIntBigEndian (1000);
+                    cutAiff.write ("AIFF", 4);
+                    juce::MemoryOutputStream sound;
+                    sound.writeIntBigEndian (0);
+                    sound.writeIntBigEndian (0);
+                    sound.write (big16.getData(), big16.getSize());
+                    const auto soundChunk = audioChunk ("SSND", sound.getMemoryBlock(), true);
+                    cutAiff.write (soundChunk.getData(), soundChunk.getSize());
+                    cutAiff.write ("COMM", 4);
+                    cutAiff.writeIntBigEndian (18);
+                    cutAiff.writeShortBigEndian (1);
+                    cutAiff.writeIntBigEndian (frames);
+                    cutAiff.writeShortBigEndian (16);
+                    const unsigned char rateStart[4] = { 0x40, 0x0e, 0xac, 0x44 };
+                    cutAiff.write (rateStart, sizeof (rateStart));
+                    refusedEverywhere ("aiff_comm_cut", ".aiff", cutAiff.getMemoryBlock(), "ヘッダーが壊れている（COMM の塊が、途中で切れている");
+                }
+
+                // (1) 桁外れに大きい値（数ではある）: ±1000 を超える値が 1 つでもあれば、断る。ちょうど ±1000 は、読む
+                std::vector<float> floats ((size_t) frames, 0.25f);
+                floats[10] = 1000.5f;
+                refusedEverywhere ("wav_float_1000_5", ".wav", wavBytes (3, 1, 44100, 32, floatData (floats)), "桁外れに大きい値（±1000 を超える値）が 1 個");
+                floats[10] = -2.0e30f;
+                floats[11] = 1.0e6f;
+                refusedEverywhere ("aiff_float_huge", ".aiff", aiffBytes (1, frames, 32, floatData (floats, true), {}, true, "fl32"),
+                                   "桁外れに大きい値（±1000 を超える値）が 2 個");
+                floats[10] = 1000.0f;
+                floats[11] = -1000.0f;
+                check (readEverywhere ("wav_float_1000", ".wav", wavBytes (3, 1, 44100, 32, floatData (floats)), frames, 1000.0),
+                       "値が、ちょうど ±1000 の浮動小数点の WAV は、読む（断るのは、±1000 を超える値）");
+
+                // (4) 付属の塊: JUCE の読み手に、中を読ませない（読ませると、深い入れ子の iXML・axml で落ち、処理命令と字のある
+                // iXML・axml、数の多い AIFF の MARK・COMT で、読み終わらない）。音は、付属の塊の無いファイルと同じに読める
+                {
+                    const auto deepXml = textBlock ([] { std::string all; for (int i = 0; i < 100000; ++i) all += "<a>"; for (int i = 0; i < 100000; ++i) all += "</a>"; return all; }());
+                    juce::MemoryOutputStream marks; // 印 2 つ
+                    marks.writeShortBigEndian (2);
+                    for (int i = 1; i <= 2; ++i)
+                    {
+                        marks.writeShortBigEndian ((short) i);
+                        marks.writeIntBigEndian (i * 8);
+                        marks.writeByte (1);
+                        marks.writeByte ('m');
+                    }
+                    const auto start = juce::Time::getMillisecondCounterHiRes();
+                    const bool allRead =
+                        readEverywhere ("wav_ixml_deep", ".wav", wavBytes (1, 1, 44100, 16, pcm16, audioChunk ("iXML", deepXml)), frames, 0.25)
+                        && readEverywhere ("wav_axml_deep_after_data", ".wav", wavBytes (1, 1, 44100, 16, pcm16, {}, audioChunk ("axml", deepXml)), frames, 0.25)
+                        && readEverywhere ("wav_ixml_instruction", ".wav", wavBytes (1, 1, 44100, 16, pcm16, audioChunk ("iXML", textBlock ("<BWFXML><a><?x?> t</a></BWFXML>"))), frames, 0.25)
+                        && readEverywhere ("wav_axml_instruction", ".wav", wavBytes (1, 1, 44100, 16, pcm16, audioChunk ("axml", textBlock ("<a><?x?> t</a>"))), frames, 0.25)
+                        && readEverywhere ("wav_list_labels", ".wav", wavBytes (1, 1, 44100, 16, pcm16, repeatedBlock (labelList, 3)), frames, 0.25)
+                        && readEverywhere ("wav_every_chunk", ".wav",
+                                           wavBytes (1, 1, 44100, 16, pcm16,
+                                                     joined ({ audioChunk ("bext", juce::MemoryBlock ((size_t) 602, true)), audioChunk ("smpl", juce::MemoryBlock ((size_t) 36, true)),
+                                                               audioChunk ("inst", juce::MemoryBlock ((size_t) 7, true)), audioChunk ("cue ", juce::MemoryBlock ((size_t) 28, true)),
+                                                               audioChunk ("acid", juce::MemoryBlock ((size_t) 24, true)), audioChunk ("Trkn", textBlock ("abc")),
+                                                               audioChunk ("LIST", {}), audioChunk ("bext", {}), audioChunk ("iXML", {}) }),
+                                                     audioChunk ("LIST", joined ({ textBlock ("INFO"), audioChunk ("INAM", textBlock ("name")) }))),
+                                           frames, 0.25)
+                        && readEverywhere ("aiff_mark_x1000", ".aiff", aiffBytes (1, frames, 16, big16, repeatedBlock (audioChunk ("MARK", {}, true), 1000)), frames, 0.25)
+                        && readEverywhere ("aiff_comt_x1000", ".aiff", aiffBytes (1, frames, 16, big16, repeatedBlock (audioChunk ("COMT", {}, true), 1000)), frames, 0.25)
+                        && readEverywhere ("aiff_every_chunk", ".aiff",
+                                           aiffBytes (1, frames, 16, big16,
+                                                      joined ({ audioChunk ("MARK", marks.getMemoryBlock(), true), audioChunk ("COMT", juce::MemoryBlock ((size_t) 12, true), true),
+                                                                audioChunk ("INST", juce::MemoryBlock ((size_t) 20, true), true), audioChunk ("basc", juce::MemoryBlock ((size_t) 84, true), true),
+                                                                audioChunk ("cate", juce::MemoryBlock ((size_t) 832, true), true) })),
+                                           frames, 0.25);
+                    const double seconds = (juce::Time::getMillisecondCounterHiRes() - start) / 1000.0;
+                    check (allRead && seconds < 20.0, "付属の塊（深い入れ子の iXML・axml、処理命令のある iXML・axml、LIST、bext・smpl・inst・cue・acid・Trkn、AIFF の MARK・COMT・INST・"
+                                                      "basc・cate。1,000 個の MARK・COMT）のある WAV と AIFF は、付属の塊を読まずに、音を読む（9 本 × 3 か所で "
+                                                          + std::to_string (seconds).substr (0, 4) + " 秒）");
+                }
+
+                // 塊の数: 1 万個まで
+                const auto smallChunk = audioChunk ("junk", textBlock ("ab"));
+                check (readEverywhere ("wav_chunks_9990", ".wav", wavBytes (1, 1, 44100, 16, pcm16, repeatedBlock (smallChunk, 9990)), frames, 0.25),
+                       "塊が 9,990 個あまりの WAV は、読む");
+                refusedEverywhere ("wav_chunks_10010", ".wav", wavBytes (1, 1, 44100, 16, pcm16, repeatedBlock (smallChunk, 10010)), "ヘッダーが壊れている（塊が 10000 個を超える");
+                refusedEverywhere ("aiff_chunks_10010", ".aiff", aiffBytes (1, frames, 16, big16, repeatedBlock (audioChunk ("MARK", {}, true), 10010)),
+                                   "ヘッダーが壊れている（塊が 10000 個を超える");
+
+                // (5) つなぎ合わせた OGG: 途中で、チャンネル数かサンプリング周波数が変わるものは、断る（JUCE の読み手は、チャンネル数が
+                // 減ると、無いチャンネルの場所を読んで、落ちる）。同じ形のものをつないだファイルと、WAV の入れ物の中の OGG は、読む
+                {
+                    const char* const chainRefusal = "音声ファイルを読めない（つなぎ合わせた OGG で、途中から、チャンネル数かサンプリング周波数が変わる";
+                    // Vorbis の頭の印のあるページだけを、手で作ったもの（音は入っていない）。断るのは、読み手を作る前なので、これで、同じ道を通る
+                    const auto markPage = [] (int channels, int rate)
+                    {
+                        juce::MemoryOutputStream out;
+                        out.write ("OggS", 4);
+                        out.writeByte (0);  // 版
+                        out.writeByte (2);  // 流れの最初のページ
+                        out.writeInt64 (0); // 位置
+                        out.writeInt (1);   // 流れの通し番号
+                        out.writeInt (0);   // ページの番号
+                        out.writeInt (0);   // 検査の数（ここでは、合わせない）
+                        out.writeByte (1);  // 区切り 1 つ
+                        out.writeByte (30); // その長さ
+                        out.writeByte (1);
+                        out.write ("vorbis", 6);
+                        out.writeInt (0); // 版
+                        out.writeByte ((char) channels);
+                        out.writeInt (rate);
+                        out.writeInt (0);
+                        out.writeInt (0);
+                        out.writeInt (0);       // ビットレートの 3 つ
+                        out.writeByte (0x76);    // ブロックの大きさ（64 と 128）
+                        out.writeByte (1);
+                        return out.getMemoryBlock();
+                    };
+                    refusedEverywhere ("ogg_marks_stereo_mono", ".ogg", joined ({ markPage (2, 44100), markPage (1, 44100) }), chainRefusal);
+                    refusedEverywhere ("ogg_marks_mono_stereo", ".ogg", joined ({ markPage (1, 44100), markPage (2, 44100) }), chainRefusal);
+                    refusedEverywhere ("ogg_marks_rate", ".ogg", joined ({ markPage (1, 44100), markPage (1, 48000) }), chainRefusal);
+                    refusedEverywhere ("wav_ogg_marks_inside", ".wav", wavBytes (0x674f, 2, 44100, 16, joined ({ markPage (2, 44100), markPage (1, 44100) })), chainRefusal);
+                    // 印を探す所は、ファイルを 64 KB ずつ読む。2 つ目の印が、その境目のどこにあっても、見つける。同じ形の印なら、断らない
+                    {
+                        const auto markFile = brokenFolder.getChildFile ("ogg_marks_boundary.ogg");
+                        const auto firstPage = markPage (2, 44100);
+                        bool foundAll = true, sameIsFine = true;
+                        for (int markAt = 65536 - 40; markAt <= 65536 + 2; ++markAt)
+                        {
+                            // 2 つ目のページの印（ページの頭から 28 バイト目）が、ファイルの markAt バイト目から始まる
+                            const juce::MemoryBlock filler ((size_t) markAt - 28 - firstPage.getSize(), true);
+                            auto bytes = joined ({ firstPage, filler, markPage (1, 44100) });
+                            markFile.replaceWithData (bytes.getData(), bytes.getSize());
+                            foundAll = foundAll && drum::oggChainProblem (markFile).contains (drum::utf8 ("つなぎ合わせた OGG"));
+                            bytes = joined ({ firstPage, filler, markPage (2, 44100) });
+                            markFile.replaceWithData (bytes.getData(), bytes.getSize());
+                            sameIsFine = sameIsFine && drum::oggChainProblem (markFile).isEmpty();
+                        }
+                        check (foundAll && sameIsFine, "OGG の頭の印は、読む区切り（64 KB）の境目にあっても、見つける（形が変わるものだけ、断る）");
+                    }
+                   #if ! DRUM_TEST_GCC_UBSAN
+                    // 本物の OGG（JUCE の書き手で作る）
+                    const int oggFrames = 4000;
+                    const auto stereoOgg = oggBytes (2, 44100.0, oggFrames), monoOgg = oggBytes (1, 44100.0, oggFrames), mono48Ogg = oggBytes (1, 48000.0, oggFrames);
+                    const auto anotherStereoOgg = oggBytes (2, 44100.0, oggFrames); // 書くたびに、流れの通し番号が変わる（つなぐには、違う番号が要る）
+                    const double anyValue = std::numeric_limits<double>::quiet_NaN(); // 圧縮した音なので、値は比べない
+                    check (readEverywhere ("ogg_plain", ".ogg", stereoOgg, oggFrames, anyValue)
+                               && readEverywhere ("ogg_chain_same", ".ogg", joined ({ stereoOgg, anotherStereoOgg }), 2 * oggFrames, anyValue)
+                               && readEverywhere ("wav_ogg_inside", ".wav", wavBytes (0x674f, 2, 44100, 16, stereoOgg), oggFrames, anyValue),
+                           "ふつうの OGG、同じ形のものをつないだ OGG、WAV の入れ物の中の OGG は、読む");
+                    refusedEverywhere ("ogg_chain_stereo_mono", ".ogg", joined ({ stereoOgg, monoOgg }), chainRefusal);
+                    refusedEverywhere ("ogg_chain_mono_stereo", ".ogg", joined ({ monoOgg, stereoOgg }), chainRefusal);
+                    refusedEverywhere ("ogg_chain_rate", ".ogg", joined ({ monoOgg, mono48Ogg }), chainRefusal);
+                    refusedEverywhere ("wav_ogg_inside_chain", ".wav", wavBytes (0x674f, 2, 44100, 16, joined ({ stereoOgg, monoOgg })), chainRefusal);
+                   #else
+                    std::cout << "  （GCC で、メモリ検査を付けたビルドでは、本物の OGG を作って読む 5 項目は、通さない: JUCE に同梱の libvorbis と libogg の中で、"
+                                 "符号つきの数の左シフトの報告が出る。Clang の同じ検査と、ふつうのビルドと、スレッドの検査を付けたビルドが、通す）" << std::endl;
+                   #endif
+                }
+
+                // (6) 読む形式は、WAV・AIFF・FLAC・OGG だけ（名前の終わりが、ほかのものは、どの OS でも、読まない）
+                {
+                    const auto soundKitJson = writeTestKit (brokenFolder.getChildFile ("audio_other_extension"));
+                    const auto renamed = soundKitJson.getSiblingFile ("kick.mp3");
+                    soundKitJson.getSiblingFile ("kick.wav").moveFileTo (renamed);
+                    soundKitJson.replaceWithText (soundKitJson.loadFileAsString().replace ("kick.wav", "kick.mp3"));
+                    juce::String error;
+                    const bool loaded = p->loadKit (soundKitJson, error);
+                    std::vector<double> monoSamples;
+                    int monoRate = 0;
+                    juce::String monoError;
+                    const bool readForAnalysis = drum::readMono (renamed, monoSamples, monoRate, monoError);
+                    check (! loaded && p->currentKit() == kitBefore && ! readForAnalysis && monoError.contains (drum::utf8 ("読めるのは、WAV と AIFF")),
+                           "名前の終わりが WAV・AIFF・FLAC・OGG でないファイルは、読まない: " + text (monoError.upToFirstOccurrenceOf (":", false, false)));
+                }
+                p->setStemFile ({});
+            }
 
             // kit.json の数でない値（1e999 は、読むと無限大。±1e308 は、引き算で無限大）と、形の違う値: 使わない ＝ 書いていないキットと同じ音
             const auto oddKitJson = writeTestKit (brokenFolder.getChildFile ("odd_numbers"));
@@ -2059,6 +2566,31 @@ namespace
                 check (valuesAreDefaults && r->currentKitFile() == bareKitJson && allFinite (out) && maxDiff (out, plainOut) <= 0.0,
                        "状態のパラメータの値が数でない（" + std::to_string (changed) + " 個）とき: 既定値に戻り、音は、既定の設定と同じ（差 " + sci (maxDiff (out, plainOut)) + "）");
 
+                // 桁の多すぎる値（指数が 10 桁以上。JUCE の、文字列から小数を読む所が、あふれを確かめずに足し込む）も、既定値に戻る
+                {
+                    auto hugeXml = juce::AudioProcessor::getXmlFromBinary (stateBlock.getData(), (int) stateBlock.getSize());
+                    int hugeChanged = 0;
+                    if (hugeXml != nullptr)
+                        for (auto* child : hugeXml->getChildIterator())
+                            if (child->hasAttribute ("value"))
+                            {
+                                child->setAttribute ("value", hugeChanged % 2 == 0 ? "1e12345678901" : "-5.0E-99999999999");
+                                ++hugeChanged;
+                            }
+                    juce::MemoryBlock hugeBlock;
+                    if (hugeXml != nullptr)
+                        juce::AudioProcessor::copyXmlToBinary (*hugeXml, hugeBlock);
+                    auto h = std::make_unique<Processor>();
+                    h->setStateInformation (hugeBlock.getData(), (int) hugeBlock.getSize());
+                    bool hugeAreDefaults = hugeChanged == h->getParameters().size();
+                    for (auto* parameter : h->getParameters())
+                        if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*> (parameter))
+                            hugeAreDefaults = hugeAreDefaults && juce::exactlyEqual (h->getState().getRawParameterValue (withId->paramID)->load(),
+                                                                                    fresh->getState().getRawParameterValue (withId->paramID)->load());
+                    check (hugeAreDefaults && h->currentKitFile() == bareKitJson,
+                           "状態のパラメータの値の桁が多すぎる（指数が 10 桁以上。" + std::to_string (hugeChanged) + " 個）とき: 既定値に戻る");
+                }
+
                 // パラメータが、数でない値を持ってしまったとき（ホストや画面から入った場合）: その項目は使わず、音に、数でない値を出さない
                 for (auto* parameter : r->getParameters())
                     if (auto* withId = dynamic_cast<juce::AudioProcessorParameterWithID*> (parameter))
@@ -2184,6 +2716,7 @@ namespace
                 // 上限の手前は、読む（入れ子 30 段 ＝ 「>」 63 個。根の属性 4,000 個。属性 1 つの要素 9,000 個 ＝ 「<」と「=」 18,000 個あまり）
                 const std::pair<const char*, std::string> nearLimits[] = {
                     { "入れ子 30 段", withInside (repeated ("<a>", 30) + repeated ("</a>", 30)) },
+                    { "要素の中の字（読むときに、外す）", withInside (" abc <P a=\"1\">def</P> ghi ") },
                     { "根の属性 4,000 個", withRootAttributes (4000) },
                     { "属性 1 つの要素 9,000 個", withInside (repeated ("<P a=\"1\"/>", 9000)) },
                 };

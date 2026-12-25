@@ -51,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         x, sr = load_mono(args.wav, None)
-    except ValueError as e:  # 数でない値（NaN、無限大）の入った音。C++ の `analyzeStem` と同じく、解析せずに断る
+    except ValueError as e:  # 数でない値（NaN、無限大）や、桁外れに大きい値の入った音。C++ の `analyzeStem` と同じく、解析せずに断る
         print(e, file=sys.stderr)
         return 1
     x = x[int(args.start * sr) :]
