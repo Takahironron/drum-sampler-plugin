@@ -232,6 +232,9 @@ jobs:
               Write-Host "::error::Standalone が、閉じるときに、プラグインの状態を書いていない（$name）"
               exit 1
             }
+            # 合否には使わない: この計算機で、音の機器が開いたか（設定ファイルの audioSetup。val が空なら、機器なしで動いた）
+            $audio = (Select-String -Path $settings -Pattern 'audioSetup|DEVICESETUP' | ForEach-Object { $_.Line.Trim() }) -join " "
+            Write-Host "${name}: 音の機器の設定: $audio"
           }
           exit 0
 

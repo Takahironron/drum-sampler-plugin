@@ -374,6 +374,12 @@ GitHub Actions（`.github/workflows/build.yml`）で、Windows は pluginval（�
 - 乱数の種を変えて 5 回（`--random-seed`。前に落ちた 2 回の種と、毎回違う種で 3 回）。まれに落ちる不具合は、1 回では見逃す。
 - 手元で同じ種を試すなら: `pluginval --strictness-level 5 --validate-in-process --random-seed 0xfced9d --validate <.vst3>`。PowerShell では、CI と同じように、後ろに `2>&1 | Tee-Object -FilePath log.txt | Out-Host` を付けて終わるのを待たせ、`$LASTEXITCODE` を見る（落ちた回は −1073741819 ＝ アクセス違反、通った回は 0 で、最後に「SUCCESS」の行が出る）。
 
+### Standalone を起動する確かめ（CI の Windows）
+
+CI の Windows のジョブは、成果物を上げた後に、Standalone の実行ファイルを、実際に起動する（`build.yml` の「Launch the Standalone」。2026-12-26 から）: ウィンドウが出る → 5 秒そのまま動く → ウィンドウを閉じる → 終了コード 0 → 設定ファイル（`%APPDATA%\DrumSamplerPlugin\DrumSamplerPlugin.settings`）に、プラグインの状態（`filterState`）が書かれている。2 回続ける（2 回目は、1 回目が書いた状態を読み戻して始まる）。最初に、すぐ終わるプログラムで、この確かめ方が失敗を拾えることを確かめる。確かめるのは、起動と終了だけ（音は、確かめていない。CI の計算機で、音の機器が開いたかは、段の出力の「音の機器の設定」に出る ＝ 設定ファイルの `audioSetup`）。Linux と macOS では、起動しない（Linux は、ウィンドウ マネージャーの無い仮の画面では、閉じる知らせが届かないことがある ＝ JUCE の X11 の部分の事情。クラウドの Linux のビルドでは、作業用の道具で、起動・状態の読み戻し・ステムの読み込みの途中で閉じる場面を、1 度確かめた ＝ `docs/plan/Phase1作業順.md` の進み具合）。
+
+Standalone は、ウィンドウを閉じるとき（と、OS からの終了の求め）にだけ、プラグインの状態を設定ファイルに書いて、次の起動で読み戻す（JUCE の `StandaloneFilterWindow` の作り）。強制終了や、落ちたときは、書かない。同じファイルに、音の機器の設定と、ウィンドウの位置も入る。
+
 ## ライセンスの注意
 
 - JUCE は AGPLv3 と商用ライセンスの二本立て。JUCE 8 の Starter（年 $20,000 まで）はスプラッシュ画面不要。販売前の条件は `docs/phase0/ライセンス一覧.md`。
