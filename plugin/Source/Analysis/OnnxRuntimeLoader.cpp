@@ -44,6 +44,7 @@ namespace drum::analysis
             std::filesystem::path location;
             std::string vcRuntimeNote;    // Windows: 調べた MSVCP140.dll の場所と版（確認用）
             std::string vcRuntimeRefusal; // Windows: ONNX Runtime を読み込んだ後で、古い MSVCP140.dll が分かったときの、断りの文
+            bool skipCheckBeforeLoad = false; // テスト用（skipVcRuntimeCheckBeforeLoadForTests）
         };
 
         State& state()
@@ -288,6 +289,8 @@ namespace drum::analysis
                 error = s.vcRuntimeRefusal; // 前の回に、読み込んだ後で分かった。アプリケーションを立ち上げ直すまで、変わらない
                 return false;
             }
+            if (s.skipCheckBeforeLoad)
+                return true; // テスト用: 読み込んだ後の確かめだけにする
             auto runtime = loadedVcRuntime();
             const bool loadedByHost = runtime.found;
             if (! loadedByHost)
@@ -470,5 +473,12 @@ namespace drum::analysis
         auto& s = state();
         const std::lock_guard<std::mutex> lock (s.mutex);
         return s.vcRuntimeNote;
+    }
+
+    void skipVcRuntimeCheckBeforeLoadForTests()
+    {
+        auto& s = state();
+        const std::lock_guard<std::mutex> lock (s.mutex);
+        s.skipCheckBeforeLoad = true;
     }
 }

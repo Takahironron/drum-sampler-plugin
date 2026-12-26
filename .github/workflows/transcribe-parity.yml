@@ -160,6 +160,10 @@ jobs:
       #   (2) 14.38.33130（動く版のうち、いちばん古い）を、先に読み込んである: 断らずに、Python と同じ結果になること
       #       （ONNX Runtime の版を上げて、要る版が上がったら、ここが落ちる ＝ 守りの境目を、上げ直す）
       #   (3) 14.36.32532 が、ONNX Runtime と同じフォルダにある（まだ読み込まれていない。Windows が、最初に探す場所）: 断ること
+      #   (4) (3) と同じ置き方で、読み込む前の確かめを飛ばす（テスト用の指定）: 読み込んだ後、ONNX Runtime の関数を呼ぶ前の確かめで、
+      #       断ること。この枝は、ふつうの PC では通らない（Windows が探す順の後ろの方 ＝ PATH などから、古い版が読み込まれたとき
+      #       だけ）ので、ここで通す。断った後、ONNX Runtime が、古い DLL につながったまま、プログラムが終わる ＝ 終わりの片付けで
+      #       落ちないこと（終了コードが、ちょうど 1）も、一緒に見る
       # DLL は、検査にだけ使う（リポジトリに置かない。製品に入れない）。取る先と sha256 は analysis/fetch_vc_runtime.py
       - name: ONNX Runtime with an old Visual C++ runtime DLL (refuse instead of crashing)
         shell: pwsh
@@ -184,6 +188,9 @@ jobs:
           Copy-Item -Recurse build/TranscribeTest_artefacts/Release build/vcrt_local
           Copy-Item $old build/vcrt_local/
           python analysis/transcribe_parity.py refused build/vcrt_refused_local --tool build/vcrt_local/TranscribeTest.exe --expect 14.36.32532 --expect vcrt_local
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "--- (4) (3) と同じ置き方で、読み込む前の確かめを飛ばす（読み込んだ後の確かめで断ること）"
+          python analysis/transcribe_parity.py refused build/vcrt_refused_after --tool build/vcrt_local/TranscribeTest.exe --after-load-only --expect 14.36.32532 --expect vcrt_local
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # 解析の全体（プラグインの「ステムを解析」と同じ処理）: 16／24／32 bit の整数の WAV、FLAC、ステレオ、日本語の入ったパスを通して、

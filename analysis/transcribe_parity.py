@@ -292,13 +292,17 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
     return cmd_check(work)
 
 
-def cmd_refused(work: Path, model: Path, tool: Path, seconds: float, seed: int, preload: str | None, expect: list[str]) -> int:
+def cmd_refused(work: Path, model: Path, tool: Path, seconds: float, seed: int, preload: str | None, expect: list[str],
+                after_load_only: bool = False) -> int:
     """C++ のプログラムが、ONNX Runtime の読み込みを、落ちずに断ることを確かめる（終了コード 1 と、理由の文）。
 
     Windows で、古い Visual C++ の実行時 DLL（MSVCP140.dll。14.38 より前）を `preload` で先に読み込ませた場面。ONNX Runtime の
     配布物は、プロセスが先に読み込んでいる MSVCP140.dll を使うので、そのまま読み込むと、採譜を始めた所で、アクセス違反で落ちる
     （終了コード 3221225477。プラグインでは、DAW ごと落ちる）。読み込みの前に、版を確かめて断る（`OnnxRuntimeLoader.cpp` の
-    `checkVcRuntime`）。`expect` の文字列が、全部、理由の文に入っていること（DLL の版など）。
+    `vcRuntimeUsableBeforeLoad`）。`expect` の文字列が、全部、理由の文に入っていること（DLL の版など）。
+    `after_load_only` は、読み込む前の確かめを飛ばさせて（テスト用の指定）、読み込んだ後、ONNX Runtime の関数を呼ぶ前の確かめ
+    （`vcRuntimeUsableAfterLoad`）で断ることを見る。このときは、ONNX Runtime が、古い DLL につながったまま、プログラムが終わる
+    ＝ 終わりの片付けで落ちないこと（終了コードが、ちょうど 1）も、一緒に確かめることになる。
     記録は `docs/phase0/結果/2026-12-26_Windowsの実行時ライブラリ.md`。
     """
     import subprocess
@@ -311,8 +315,13 @@ def cmd_refused(work: Path, model: Path, tool: Path, seconds: float, seed: int, 
     wav = work / f"{name}.wav"
     sf.write(wav, x.astype(np.float32), sr, subtype="FLOAT")
     extra = ["--preload-library", preload] if preload else []
+    if after_load_only:
+        extra.append("--skip-vc-runtime-check-before-load")
     r = subprocess.run([str(tool), str(model), str(wav), str(work / f"cpp_{name}"), *extra], capture_output=True)
     message = r.stderr.decode("utf-8", errors="replace").strip()
+    if after_load_only and "読み込む前の、実行時 DLL の確かめを飛ばす" not in r.stdout.decode("utf-8", errors="replace"):
+        print(f"{tool.name} が、読み込む前の確かめを飛ばしていない（指定が届いていない）")
+        return 1
     print(f"{tool.name} の終了コード {r.returncode}、理由の文: {message}")
     if r.returncode != 1:
         print("断っていない（終了コードが 1 ではない。3221225477 は、アクセス違反で落ちた ＝ 守りが効いていない）")
@@ -337,12 +346,15 @@ def main(argv: list[str] | None = None) -> int:
                     help="C++ のプログラムに先に読み込ませるライブラリ（run、refused）: 別の ONNX Runtime（別の版が読み込まれている場面）か、"
                          "決まった版の Visual C++ の実行時 DLL（fetch_vc_runtime.py。DAW が古い版を読み込んでいる場面）")
     ap.add_argument("--expect", action="append", default=[], help="refused: 理由の文に入っているはずの文字列（何度でも）")
+    ap.add_argument("--after-load-only", action="store_true",
+                    help="refused: C++ のプログラムに、読み込む前の確かめを飛ばさせる（読み込んだ後の確かめで断ることを見る。テスト用）")
     args = ap.parse_args(argv)
     work = Path(args.work_dir)
     if args.command == "refused":
         if not args.tool:
             ap.error("refused には --tool が要る")
-        return cmd_refused(work, Path(args.model), Path(args.tool), min(args.seconds, 10.0), args.seed, args.preload_library, args.expect)
+        return cmd_refused(work, Path(args.model), Path(args.tool), min(args.seconds, 10.0), args.seed, args.preload_library, args.expect,
+                           args.after_load_only)
     if args.command == "make":
         return cmd_make(work, Path(args.model), args.seconds, args.seed)
     if args.command == "run":
