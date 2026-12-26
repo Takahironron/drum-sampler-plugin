@@ -69,8 +69,9 @@ namespace drum::analysis
         std::filesystem::create_directories (dir, ec);
         if (ec)
         {
-            // OS の文（ec.message()）は、使わない: Windows では、OS の言語の文が、UTF-8 でない文字コードで返る（画面で文字化けする）。
-            // フォルダの場所は、呼ぶ側が、知らせに足す
+            // OS の文（ec.message()）は、使わない: Windows（MSVC の標準ライブラリ）は、FormatMessageA の返すバイト列を、文字コードを
+            // 変えずに返す。最初に米国英語の文を求め、取れない PC では、OS の言語の文 ＝ 日本語の Windows では、UTF-8 でない日本語の文に
+            // なりうる（microsoft/STL のソースを読んだ。実物では、確かめていない）。フォルダの場所は、呼ぶ側が、知らせに足す
             error = "フォルダを作れない（エラー " + std::to_string (ec.value()) + "）";
             return false;
         }
