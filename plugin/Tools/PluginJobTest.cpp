@@ -14,7 +14,7 @@
 //      一緒に切り替わり、プレビュー（元のステム／再現）を再生できる。元のステムの場所を、キットのフォルダの source.json に書く
 //   2. 途中で中止すると、すぐ止まり、キット・打点・元のステムは前のまま、結果のフォルダはできない
 //   3. 解析の途中でプロセッサーを壊しても（DAW でプラグインを閉じる場面）、止まるのを待って、落ちない
-//   4. 採譜モデルが無い、ステムが音声ファイルでない、のときは、理由の付いた失敗になる
+//   4. 採譜モデルが無い、ステムが音声ファイルでない、結果のフォルダに書けない、のときは、理由の付いた失敗になる
 //   6. 採譜の段（間引き、対数メル）の途中でも、中止が効く（進み具合の関数が false を返したら、そこで止まる）
 //   7. 2 つのプラグインが、同時に解析しても（DAW で、2 つのトラックのプラグインで、続けて「解析」を押した場面）、どちらも終わり、
 //      結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ（ONNX Runtime と、その読み込みの状態は、プロセスに 1 つ）
@@ -318,6 +318,23 @@ namespace
             check (processor.stemFile() == stem && processor.stemAudio() == analysedStem && processor.stemMessage().isEmpty()
                        && processor.transcription().size() == numHits,
                    "失敗した後も、打点と元のステムは前のまま");
+            // 結果を書けない場所（ここでは、途中がファイルのパス。読み取り専用の場所や、保護されたフォルダの代わり）: 解析は、最後の
+            // 書き出しまで進んで、そこで、書く先の場所の付いた失敗になる
+            const auto blocker = work.getChildFile ("not_a_folder");
+            blocker.replaceWithText ("x");
+            const auto unwritable = blocker.getChildFile (drum::utf8 ("書けない場所")).getChildFile ("job");
+            error.clear();
+            const bool startedUnwritable = processor.startAnalysis (stem, model, unwritable, error);
+            check (startedUnwritable, "書けない場所を、結果のフォルダにして始める " + text (error));
+            const bool failedToWrite = pumpUntil ([&] { return ! processor.analysisStatus().running; }, 300.0);
+            const auto writeMessage = processor.analysisMessage();
+            check (failedToWrite && writeMessage.startsWith (drum::utf8 ("解析に失敗")) && writeMessage.contains (drum::utf8 ("解析の結果を書けない"))
+                       && writeMessage.contains (unwritable.getFullPathName()) && processor.currentKit() == analysedKit,
+                   "結果を書けないときの知らせ（書く先の場所が出る。キットは前のまま）: " + text (writeMessage));
+            pumpFor (0.2);
+            check (processor.stemFile() == stem && processor.stemAudio() == analysedStem && processor.transcription().size() == numHits
+                       && blocker.existsAsFile(),
+                   "書けなかった後も、打点と元のステムは前のまま");
             saveSnapshot (editor.get(), snapshots, "5_failed.png");
         }
 

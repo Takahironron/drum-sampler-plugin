@@ -105,6 +105,7 @@ namespace drum::analysis
         const auto bytes = hitsToMidi (hits, bpm, offsetSec);
         std::ofstream out (file, std::ios::binary);
         out.write (reinterpret_cast<const char*> (bytes.data()), static_cast<std::streamsize> (bytes.size()));
+        out.close(); // 閉じてから確かめる（小さいファイルは、閉じる時に、初めてディスクに出る。KitFile.cpp の writeWavPcm24 の注釈）
         return static_cast<bool> (out);
     }
 }

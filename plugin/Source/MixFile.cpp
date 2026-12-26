@@ -125,10 +125,15 @@ namespace kit
 
     bool saveMixFile (const juce::File& file, const MixSettings& mix, juce::String& error)
     {
-        // 途中まで書いたファイルを残さない（一時ファイルに書いてから置き換える）
+        // 途中まで書いたファイルを残さない（一時ファイルに書いてから置き換える）。
+        // 置き換える前に、一時ファイルを読み戻して、書いた文と比べる: JUCE の replaceWithText は、書き込みの失敗（ディスクがいっぱい、
+        // など）を返さない（小さい文は、ファイルを閉じる時に、初めてディスクに出て、JUCE は、その結果を見ない）。比べないと、
+        // 空のファイルで、前の mix.json を置き換えて、「書けた」と返す
         juce::TemporaryFile temp (file);
-        if (! temp.getFile().replaceWithText (juce::JSON::toString (mixToVar (mix)) + "\n", false, false, "\n")
-            || ! temp.overwriteTargetFileWithTemporary())
+        // 行の終わりは "\n" にそろえる（JUCE の JSON は "\r\n" で作る。前からの書き方 ＝ replaceWithText に "\n" を渡す、と同じバイト列）
+        const auto text = (juce::JSON::toString (mixToVar (mix)) + "\n").removeCharacters ("\r");
+        const bool written = temp.getFile().replaceWithText (text, false, false, "\n") && temp.getFile().loadFileAsString() == text;
+        if (! written || ! temp.overwriteTargetFileWithTemporary())
         {
             error = drum::utf8 ("ミックスの設定を書けない: ") + file.getFullPathName();
             return false;

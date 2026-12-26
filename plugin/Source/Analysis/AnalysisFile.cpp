@@ -106,6 +106,7 @@ namespace drum::analysis
 
         std::ofstream out (dir / "analysis.json", std::ios::binary);
         out << json.str();
+        out.close(); // 閉じてから確かめる（小さいファイルは、閉じる時に、初めてディスクに出る。KitFile.cpp の writeWavPcm24 の注釈）
         if (! out)
         {
             error = "analysis.json を書けない";

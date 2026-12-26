@@ -57,6 +57,9 @@ namespace drum::analysis
         out.write (bytes.data(), static_cast<std::streamsize> (bytes.size()));
         if (padding)
             out.put ('\0');
+        // 閉じてから確かめる: 小さい書き込みは、閉じる時に、初めてディスクに出る（閉じる前の確かめだけでは、ディスクがいっぱい、などで
+        // 書けなかったことが、分からない。hits.mid と analysis.json は、全体が小さいので、閉じる前は、いつも「書けた」に見える）
+        out.close();
         return static_cast<bool> (out);
     }
 
@@ -66,7 +69,9 @@ namespace drum::analysis
         std::filesystem::create_directories (dir, ec);
         if (ec)
         {
-            error = "フォルダを作れない: " + ec.message();
+            // OS の文（ec.message()）は、使わない: Windows では、OS の言語の文が、UTF-8 でない文字コードで返る（画面で文字化けする）。
+            // フォルダの場所は、呼ぶ側が、知らせに足す
+            error = "フォルダを作れない（エラー " + std::to_string (ec.value()) + "）";
             return false;
         }
 
@@ -119,6 +124,7 @@ namespace drum::analysis
 
         std::ofstream out (dir / "kit.json", std::ios::binary);
         out << json.str();
+        out.close(); // 閉じてから確かめる（writeWavPcm24 の注釈）
         if (! out)
         {
             error = "kit.json を書けない";

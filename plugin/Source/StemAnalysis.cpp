@@ -328,7 +328,8 @@ namespace drum
             std::string saveError;
             if (! analysis::saveAnalysis (analysed, toStdPath (request.outputDir), fileInfo, saveError))
             {
-                result.error = utf8 ("解析の結果を書けない: ") + utf8 (saveError);
+                // 書く先の場所も出す（書けない場所 ＝ 読み取り専用、保護されたフォルダ、などを、利用者が見分けられるように）
+                result.error = utf8 ("解析の結果を書けない: ") + utf8Lossy (saveError) + utf8 ("。書く先: ") + request.outputDir.getFullPathName();
                 return;
             }
             result.writeSeconds = secondsSince (start);
