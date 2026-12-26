@@ -16,6 +16,8 @@
 //   3. 解析の途中でプロセッサーを壊しても（DAW でプラグインを閉じる場面）、止まるのを待って、落ちない
 //   4. 採譜モデルが無い、ステムが音声ファイルでない、のときは、理由の付いた失敗になる
 //   6. 採譜の段（間引き、対数メル）の途中でも、中止が効く（進み具合の関数が false を返したら、そこで止まる）
+//   7. 2 つのプラグインが、同時に解析しても（DAW で、2 つのトラックのプラグインで、続けて「解析」を押した場面）、どちらも終わり、
+//      結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ（ONNX Runtime と、その読み込みの状態は、プロセスに 1 つ）
 //   5. （`--check-settings`）選んだ採譜モデルの場所（日本語の入ったパス）を、別のプロセッサーも読める。先に作ってあった
 //      プロセッサーも、まだ選んでいなければ読み直す
 //
@@ -112,6 +114,40 @@ namespace
     {
         const double end = nowSeconds() + seconds;
         pumpUntil ([end] { return nowSeconds() >= end; }, seconds + 1.0);
+    }
+
+    /** 2 つのフォルダの中身（下のフォルダも）が同じなら、空の文。違えば、最初に見つけた違いの文。`skip` の名前のファイルは、比べない。 */
+    std::string folderDifference (const juce::File& first, const juce::File& second, const juce::StringArray& skip)
+    {
+        const auto list = [&skip] (const juce::File& root)
+        {
+            juce::StringArray names;
+            for (const auto& entry : juce::RangedDirectoryIterator (root, true, "*", juce::File::findFiles))
+            {
+                const auto file = entry.getFile();
+                if (! skip.contains (file.getFileName()))
+                    names.add (file.getRelativePathFrom (root).replaceCharacter ('\\', '/'));
+            }
+            names.sort (false);
+            return names;
+        };
+        const auto namesFirst = list (first);
+        const auto namesSecond = list (second);
+        if (namesFirst.isEmpty())
+            return "比べる元のフォルダに、ファイルが無い: " + text (first.getFullPathName());
+        if (namesFirst != namesSecond)
+            return "ファイルの並びが違う（" + std::to_string (namesFirst.size()) + " 個と " + std::to_string (namesSecond.size()) + " 個）";
+        for (const auto& name : namesFirst)
+        {
+            juce::MemoryBlock dataFirst, dataSecond;
+            const bool readFirst = first.getChildFile (name).loadFileAsData (dataFirst);
+            const bool readSecond = second.getChildFile (name).loadFileAsData (dataSecond);
+            if (! readFirst || ! readSecond)
+                return "読めない: " + text (name);
+            if (dataFirst != dataSecond)
+                return "中身が違う: " + text (name);
+        }
+        return {};
     }
 
     /** 画面の見た目を PNG に書く（`--snapshots` のとき）。 */
@@ -327,6 +363,47 @@ namespace
             check (result.cancelled && ! result.ok && transcribingCalls == 50 && callsAfterStop == 0,
                    "採譜の段の 50 回目の知らせで止めると、そこで止まる（その後の知らせ " + std::to_string (callsAfterStop) + " 回）" + text (result.error));
             check (! request.outputDir.getChildFile ("kit.json").exists(), "結果のフォルダは、できない");
+        }
+
+        std::cout << "7. 2 つのプラグインが、同時に解析する" << std::endl;
+        {
+            // DAW で、2 つのトラックにプラグインを置いて、続けて「解析」を押した場面。解析のスレッドは、プラグインごとに 1 本。
+            // ONNX Runtime と、その読み込みの状態は、プロセスに 1 つで、2 つの解析が、同時に使う。同じステムなので、結果は、
+            // 1 つずつ解析したとき（1 の job1）と、バイト単位で同じはず（analysis.json は、所要時間が入るので、比べない）
+            DrumSamplerAudioProcessor first, second;
+            for (auto* p : { &first, &second })
+            {
+                p->setRateAndBufferSizeDetails (44100.0, 512);
+                p->prepareToPlay (44100.0, 512);
+            }
+            AudioRunner audioFirst (first), audioSecond (second);
+            const auto job7a = work.getChildFile ("job7a");
+            const auto job7b = work.getChildFile ("job7b");
+            juce::String errorFirst, errorSecond;
+            const double start7 = nowSeconds();
+            const bool startedFirst = first.startAnalysis (stem, model, job7a, errorFirst);
+            const bool startedSecond = second.startAnalysis (stem, model, job7b, errorSecond);
+            check (startedFirst && startedSecond, "2 つとも始められる（ほかのプラグインが解析の途中でも） " + text (errorFirst) + text (errorSecond));
+            bool separatingTogether = false;
+            const bool finished7 = pumpUntil ([&]
+            {
+                const auto statusFirst = first.analysisStatus();
+                const auto statusSecond = second.analysisStatus();
+                if (statusFirst.running && statusSecond.running && statusFirst.stage == drum::AnalysisStage::separating
+                    && statusSecond.stage == drum::AnalysisStage::separating)
+                    separatingTogether = true;
+                return ! statusFirst.running && ! statusSecond.running;
+            }, 900.0);
+            check (finished7, "2 つとも終わる（" + number (nowSeconds() - start7, 1) + " 秒）");
+            check (separatingTogether, "2 つの解析が、同じ時に、パート分けの段にいた（同時に動いた）");
+            check (first.currentKitFile() == job7a.getChildFile ("kit.json") && second.currentKitFile() == job7b.getChildFile ("kit.json"),
+                   "それぞれ、自分の結果のキットを読み込む");
+            const auto job1 = work.getChildFile ("job1");
+            const juce::StringArray skip { "analysis.json" };
+            const auto differenceFirst = folderDifference (job1, job7a, skip);
+            const auto differenceSecond = folderDifference (job1, job7b, skip);
+            check (differenceFirst.empty() && differenceSecond.empty(),
+                   "結果は、2 つとも、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ " + differenceFirst + " " + differenceSecond);
         }
 
         if (checkSettings)
