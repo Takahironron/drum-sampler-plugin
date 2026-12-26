@@ -5,8 +5,9 @@
 //
 // `--snapshots` を付けると、画面（PluginEditor）も作り、各場面の見た目を PNG に書く（DAW 無しで画面を確かめる。
 // Linux は X サーバーが要るので、画面の無い機械では `xvfb-run -a PluginJobTest …`）。
-// `--check-settings` を付けると、採譜モデルの場所を利用者ごとの設定ファイルに覚える所も確かめる（5）。その機械の設定ファイルを
-// 書き換える（終わったら元の値に戻す）ので、付けたときだけ行う。CI では付ける。
+// `--check-settings` を付けると、採譜モデルの場所を利用者ごとの設定ファイルに覚える所（5）と、画面のボタンと同じ呼び方での
+// 解析（9）も確かめる。その機械の設定ファイルを書き換える（終わったら元の値に戻す）のと、利用者の Documents の下に、結果の
+// フォルダを 1 つ作る（終わったら、そのフォルダだけを消す）ので、付けたときだけ行う。CI では付ける。
 //
 // 確かめること（1 つでも外れたら終了コード 1）:
 //   1. 解析を始めると、音を鳴らす処理（processBlock。別のスレッドで回し続ける）を止めずに裏で進み、進み具合が増えていき、
@@ -22,6 +23,9 @@
 //      トラックから外した場面）、残った方の解析は、最後まで進んで、結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ
 //   5. （`--check-settings`）選んだ採譜モデルの場所（日本語の入ったパス）を、別のプロセッサーも読める。先に作ってあった
 //      プロセッサーも、まだ選んでいなければ読み直す
+//   9. （`--check-settings`）画面の「ステムを解析」と同じ呼び方（採譜モデルは、覚えた場所から。結果のフォルダは、利用者の
+//      Documents の下の DrumSamplerPlugin/Kits に、<ステムのあるフォルダ>_<ステムの名前>_<日時> の名前で作る）でも、解析が終わって、
+//      キットが読み込まれ、結果は、1 の結果と、バイト単位で同じ（ほかの節は、結果のフォルダを、引数で渡す呼び方しか通さない）
 //
 // ONNX Runtime は、このプログラムの隣に置いた共有ライブラリを読み込む（ビルドが写す）。
 #include <juce_audio_utils/juce_audio_utils.h>
@@ -507,6 +511,44 @@ namespace
                 DrumSamplerAudioProcessor again;
                 check (again.transcriberModel() == before, "元の値に戻す（" + (before == juce::File() ? std::string ("選んでいない") : text (before.getFullPathName())) + "）");
             }
+
+            std::cout << "9. 画面と同じ呼び方で解析する（採譜モデルは、覚えた場所から。結果は、利用者の Documents の下）" << std::endl;
+            juce::File made; // この節が作った、結果のフォルダ（確かめが通ったときだけ入れる。終わりに、これだけを消す）
+            {
+                DrumSamplerAudioProcessor processor;
+                processor.setRateAndBufferSizeDetails (44100.0, 512);
+                processor.prepareToPlay (44100.0, 512);
+                const auto modelBefore = processor.transcriberModel();
+                processor.setTranscriberModel (model);
+                const auto kits = DrumSamplerAudioProcessor::kitsFolder();
+                std::cout << "    キットの置き場: " << text (kits.getFullPathName()) << std::endl;
+                juce::String error9;
+                const double start9 = nowSeconds();
+                const bool started9 = processor.startAnalysis (stem, error9);
+                check (started9, "始められる " + text (error9));
+                const bool finished9 = pumpUntil ([&] { return ! processor.analysisStatus().running; }, 600.0);
+                const auto kitFile = processor.currentKitFile();
+                const auto folder = kitFile.getParentDirectory();
+                // フォルダの名前の決まり（PluginProcessor.cpp の startAnalysis）を、ここにも書く（決まりが変わったら、ここで気付く）
+                const auto prefix = juce::File::createLegalFileName (stem.getParentDirectory().getFileName() + "_" + stem.getFileNameWithoutExtension())
+                                        .substring (0, 60).trim() + "_";
+                const bool inKits = finished9 && kitFile.getFileName() == "kit.json" && folder.getParentDirectory() == kits
+                                    && folder.getFileName().startsWith (prefix) && folder.getFileName().length() == prefix.length() + 15;
+                check (inKits, "解析が終わって、置き場の下の、決まりの名前のフォルダのキットが読み込まれる（" + number (nowSeconds() - start9, 1) + " 秒）: "
+                                   + text (folder.getFullPathName()) + (inKits ? std::string() : "。知らせ: " + text (processor.analysisMessage())));
+                check (inKits && processor.analysisFolder() == folder && processor.stemFile() == stem && processor.transcription().size() > 0,
+                       "結果のフォルダを覚えていて、打点と元のステムも載る");
+                const auto difference9 = inKits ? folderDifference (work.getChildFile ("job1"), folder, { "analysis.json" }) : std::string ("（比べていない）");
+                check (difference9.empty(), "結果は、1 の結果と、バイト単位で同じ " + difference9);
+                processor.setTranscriberModel (modelBefore); // 元の値に戻す
+                DrumSamplerAudioProcessor again;
+                check (again.transcriberModel() == modelBefore, "採譜モデルの場所を、元の値に戻す");
+                if (inKits)
+                    made = folder;
+            }
+            // 片づけ（プロセッサーを壊した後で）: この節が作ったフォルダだけを消す（置き場のほかのフォルダには、触らない）
+            if (made != juce::File())
+                check (made.deleteRecursively() && ! made.exists(), "作った結果のフォルダを消す（プロセッサーを閉じた後は、中のファイルを、誰も開いていない）");
         }
 
         std::cout << (failures == 0 ? "合格" : "不合格") << std::endl;
