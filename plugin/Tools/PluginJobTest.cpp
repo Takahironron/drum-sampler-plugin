@@ -23,7 +23,10 @@
 //      トラックから外した場面）、残った方の解析は、最後まで進んで、結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ
 //  10. 解析の途中で、ホストが、保存した状態を渡してきても（プリセットの切り替え、「元に戻す」。メッセージスレッドからも、別の
 //      スレッドからも）、状態のキット・打点・元のステムが載り、解析は、そのまま続いて、終わると、できたキットに切り替わる
-//      （後から起きた方が残る）。解析の結果は、1 の結果と、バイト単位で同じ
+//      （後から起きた方が残る）。解析の結果は、1 の結果と、バイト単位で同じ。
+//      解析が終わった直後（終わりの知らせが、まだ配られていない間）に、別のスレッドから、キットを読み込まない状態（キットが
+//      見つからない／仮の音で保存した状態）が渡されても、鳴っているキットと、保存される状態のキットの場所が、食い違わない
+//      （2026-12-26 まで、鳴っているのは仮の音なのに、保存されるのは、解析の結果のキットの場所だった）
 //   5. （`--check-settings`）選んだ採譜モデルの場所（日本語の入ったパス）を、別のプロセッサーも読める。先に作ってあった
 //      プロセッサーも、まだ選んでいなければ読み直す
 //   9. （`--check-settings`）画面の「ステムを解析」と同じ呼び方（採譜モデルは、覚えた場所から。結果のフォルダは、利用者の
@@ -587,6 +590,113 @@ namespace
                 check (reopened.currentKitFile() == processor.currentKitFile() && reopened.stemFile() == processor.stemFile()
                            && reopened.transcription().size() == processor.transcription().size(),
                        scene + "保存し直した状態を開くと、同じキット・打点・元のステムの場所になる");
+                audio.takePeak();
+                pumpFor (0.5);
+                check (audio.takePeak() > 1.0e-3f, scene + "音を鳴らす処理は、回り続けて、キットが鳴る");
+            }
+
+            // 解析が終わった直後（終わりの知らせが、メッセージスレッドに届く前）に、別のスレッドから、キットを読み込まない状態（キットが
+            // 見つからない／仮の音で保存した）が渡された場面。届く順は、解析の終わり（できたキットを読み込む）→ 渡された状態（仮の音に
+            // なる）。後から起きたのは、状態 ＝ 保存用のキットの場所も、状態のもの（見つからない場所／空）でなければならない
+            // （解析の結果のキットの場所が残ると、鳴っているのは仮の音なのに、保存して開き直すと、解析の結果のキットと、状態の打点、
+            // という、食い違った組になる。2026-12-26 まで、そうなっていた）
+            const auto kitPathInState = [] (DrumSamplerAudioProcessor& p)
+            {
+                juce::MemoryBlock block;
+                p.getStateInformation (block);
+                const auto xml = juce::AudioProcessor::getXmlFromBinary (block.getData(), (int) block.getSize());
+                return xml != nullptr ? xml->getStringAttribute ("kitPath", "?") : juce::String ("?");
+            };
+            const auto movable = work.getChildFile ("job10_kit_to_move");
+            const auto movedAway = work.getChildFile ("job10_kit_moved_away");
+            const auto movableKit = movable.getChildFile ("kit.json");
+            for (const bool builtIn : { false, true })
+            {
+                const std::string scene = builtIn ? "解析が終わった直後に、仮の音の状態: " : "解析が終わった直後に、キットの見つからない状態: ";
+                // 渡す状態を作る
+                juce::MemoryBlock given;
+                int givenHits = 0;
+                {
+                    DrumSamplerAudioProcessor source;
+                    source.setRateAndBufferSizeDetails (44100.0, 512);
+                    source.prepareToPlay (44100.0, 512);
+                    if (! builtIn)
+                    {
+                        // 1 のキットの写しを読み込んで、保存する。その後、写しのフォルダを動かす（状態のキットは、見つからなくなる）
+                        juce::String loadError;
+                        const bool copied = job1.copyDirectoryTo (movable);
+                        const bool loadedKit = copied && source.loadKit (movableKit, loadError);
+                        source.setStemFile (otherStem);
+                        pumpUntil ([&] { return source.stemAudio() != nullptr || source.stemMessage().isNotEmpty(); }, 120.0);
+                        givenHits = source.transcription().size();
+                        source.getStateInformation (given);
+                        const bool moved = movable.moveFileTo (movedAway);
+                        check (loadedKit && givenHits > 0 && moved && ! movableKit.existsAsFile(),
+                               scene + "渡す状態を作って、そのキットのフォルダを動かす " + text (loadError));
+                    }
+                    else
+                    {
+                        source.getStateInformation (given); // 作ったばかりのプラグイン（仮の音。打点も、元のステムも無い）
+                    }
+                }
+                DrumSamplerAudioProcessor processor;
+                processor.setRateAndBufferSizeDetails (44100.0, 512);
+                processor.prepareToPlay (44100.0, 512);
+                AudioRunner audio (processor);
+                const auto job = work.getChildFile (builtIn ? "job10_then_built_in" : "job10_then_missing_kit");
+                const auto analysedKit = job.getChildFile ("kit.json");
+                juce::String errorStart;
+                const bool started = processor.startAnalysis (stem, model, job, errorStart);
+                check (started, scene + "解析を始められる " + text (errorStart));
+                // メッセージを配らずに、解析のスレッドが、結果を書き終えるのを待つ（書き終えると、進み具合が、書き出しの段の 1.0 になって、
+                // すぐ後に、終わりの知らせを、メッセージスレッドに送る）。配らないので、知らせは、届かないまま
+                const double waitStart = nowSeconds();
+                bool wrote = false;
+                while (! wrote && nowSeconds() - waitStart < 300.0)
+                {
+                    const auto status = processor.analysisStatus();
+                    wrote = status.stage == drum::AnalysisStage::writing && status.progress >= 1.0;
+                    if (! wrote)
+                        juce::Thread::sleep (10);
+                }
+                juce::Thread::sleep (500); // 終わりの知らせを送るまで（書き終えてから、数行の仕事。余裕を見る）
+                check (wrote && processor.analysisStatus().running && processor.currentKitFile() == juce::File(),
+                       scene + "解析のスレッドは、結果を書き終えた。終わりの知らせは、まだ届いていない（" + number (nowSeconds() - waitStart, 1) + " 秒）");
+                std::thread host ([&processor, &given] { processor.setStateInformation (given.getData(), (int) given.getSize()); });
+                host.join();
+                const auto expectedPath = builtIn ? juce::String() : movableKit.getFullPathName();
+                check (kitPathInState (processor) == expectedPath, scene + "渡された直後に保存すると、渡された状態のキットの場所が出ていく");
+                // メッセージを配る: 解析の終わり → 渡された状態、の順に届く
+                const bool finished = pumpUntil ([&] { return ! processor.analysisStatus().running; }, 60.0);
+                pumpFor (0.3);
+                pumpUntil ([&] { return processor.stemFile() == juce::File() || processor.stemAudio() != nullptr || processor.stemMessage().isNotEmpty(); }, 120.0);
+                const auto pathAfter = kitPathInState (processor);
+                const bool restoreLast = processor.currentKitFile() == juce::File() && processor.currentKit() != nullptr
+                                         && processor.missingKitPath() == expectedPath && processor.transcription().size() == givenHits
+                                         && processor.stemFile() == (builtIn ? juce::File() : otherStem);
+                const bool analysisLast = processor.currentKitFile() == analysedKit && processor.stemFile() == stem;
+                // 順は、ふつう、解析の終わり → 状態（残るのは、状態）。逆（解析のスレッドが、0.5 秒たっても、知らせを送っていなかった）でも、
+                // 同じ組になっていればよい
+                check (finished && ((restoreLast && pathAfter == expectedPath) || (analysisLast && pathAfter == analysedKit.getFullPathName())),
+                       scene + "鳴っているキットと、保存用のキットの場所が、同じ組（残ったのは、"
+                           + (restoreLast ? "状態" : analysisLast ? "解析の結果" : "どちらの組でもない") + "。保存用のキットの場所: "
+                           + (pathAfter.isEmpty() ? std::string ("空") : text (pathAfter)) + "）");
+                const auto difference = folderDifference (job1, job, { "analysis.json" });
+                check (difference.empty(), scene + "解析の結果は、1 の結果と、バイト単位で同じ " + difference);
+                if (! builtIn)
+                {
+                    // 見つからないまま保存し直しても、場所は失わない（フォルダが戻れば、次に開いたときに読める）
+                    juce::MemoryBlock resaved;
+                    processor.getStateInformation (resaved);
+                    const bool movedBack = movedAway.moveFileTo (movable);
+                    DrumSamplerAudioProcessor reopened;
+                    reopened.setRateAndBufferSizeDetails (44100.0, 512);
+                    reopened.prepareToPlay (44100.0, 512);
+                    reopened.setStateInformation (resaved.getData(), (int) resaved.getSize());
+                    check (movedBack && (! restoreLast || (reopened.currentKitFile() == movableKit && reopened.missingKitPath().isEmpty()
+                                                             && reopened.transcription().size() == givenHits)),
+                           scene + "キットのフォルダを戻して、保存し直した状態を開くと、状態のキットと打点が読み込まれる");
+                }
                 audio.takePeak();
                 pumpFor (0.5);
                 check (audio.takePeak() > 1.0e-3f, scene + "音を鳴らす処理は、回り続けて、キットが鳴る");

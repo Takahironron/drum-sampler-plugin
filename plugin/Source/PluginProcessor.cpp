@@ -815,6 +815,16 @@ void DrumSamplerAudioProcessor::applyRestoredState (const RestoredState& restore
         installBuiltInKit();
         missingKit = path;
     }
+    if (kitFile == juce::File())
+    {
+        // 仮の音になった（状態が仮の音だった、キットが見つからなかった）: 保存用の写しのキットの場所を、渡された状態のものに、
+        // 置き直す。写しは、渡された時（setStateInformation）に置き換えてあるが、別のスレッドから渡された状態は、ここに回って
+        // くるまでの間に、ほかの出来事（解析が終わって、できたキットを読み込んだ、など）が、写しを書き換えていることがある
+        // ＝ 置き直さないと、鳴っているのは仮の音なのに、保存されるのは、そのキットの場所になる（読み込めたときは、
+        // loadKitModel が置く）
+        const juce::ScopedLock lock (stateLock);
+        kitPathForState = path;
+    }
 
     // 打点: 状態にあれば、それ（直したもの）。「解析の結果に戻す」の行き先は、キットのフォルダの hits.mid（無ければ、状態の打点）。
     // 状態に無ければ（段階 3 までの版で保存したプロジェクト）、hits.mid
