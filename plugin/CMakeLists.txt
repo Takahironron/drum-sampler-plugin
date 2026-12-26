@@ -208,6 +208,41 @@ target_link_libraries(AnalyzeStem PRIVATE juce::juce_audio_utils drum_analysis d
 drum_use_utf8(AnalyzeStem)
 drum_copy_onnxruntime(AnalyzeStem)
 
+# プラグインが DAW の中で動く形（ホストの実行ファイルとは別のフォルダの DLL の中で、解析する）を、DAW 無しで通す確認用の 2 つ:
+#   AnalyzeStemModule  解析の全体（AnalyzeStem と同じ処理）を、共有ライブラリにしたもの。ONNX Runtime を、隣に写す
+#   ModuleHostTest     それを、別のフォルダから、絶対パスで読み込んで、解析を呼ぶ小さいホスト（解析 → 外す → 読み込み直す → 解析）
+# ほかの確認用のプログラムは、どれも実行ファイルで、ONNX Runtime が隣にある ＝ 「DLL の中から、自分の隣の ONNX Runtime を探して
+# 読み込む」形を通すのは、この 2 つだけ（pluginval は、プラグインを読み込むが、解析は動かさない）。検査は
+# analysis/pipeline_parity.py module（CI: transcribe-parity.yml の Windows）。製品には入れない。
+#   cmake --build build --target AnalyzeStemModule ModuleHostTest
+# 出力の場所は、設定（Release など）に依らず、build/ModuleHostTest/module と build/ModuleHostTest/host（別々のフォルダ）。
+add_library(AnalyzeStemModule SHARED Tools/AnalyzeStemModule.cpp Source/StemAnalysis.cpp)
+target_compile_definitions(AnalyzeStemModule PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0)
+target_link_libraries(AnalyzeStemModule PRIVATE juce::juce_audio_formats drum_analysis drum_transcriber juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+set_target_properties(AnalyzeStemModule PROPERTIES
+    PREFIX ""
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/ModuleHostTest/module>"
+    LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/ModuleHostTest/module>")
+drum_use_utf8(AnalyzeStemModule)
+drum_copy_onnxruntime(AnalyzeStemModule)
+
+add_executable(ModuleHostTest Tools/ModuleHostTest.cpp)
+target_link_libraries(ModuleHostTest PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(ModuleHostTest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/ModuleHostTest/host>"
+    # このホストだけ、C++ の実行時ライブラリを DLL から使う（/MD）: 多くの DAW と同じく、MSVCP140.dll を PC から読み込んでいる形にする
+    # （ONNX Runtime は、それにつながる）。ほかのターゲットは、上の CMAKE_MSVC_RUNTIME_LIBRARY の通り、中に入れる（/MT）。
+    # ホストとモジュールは、C の関数 1 つだけでつながるので、実行時ライブラリが別々でも、リンクの上の問題は無い
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+if(MSVC)
+    target_compile_options(ModuleHostTest PRIVATE /W4)
+else()
+    target_compile_options(ModuleHostTest PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+drum_use_utf8(ModuleHostTest)
+
 # プラグインのプロセッサーを画面なしで動かして、裏の解析（AnalysisJob）を通す確認用のコンソールプログラム:
 # 解析 → キットの差し替え、途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ。
 #   cmake --build build --target PluginJobTest

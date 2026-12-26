@@ -14,6 +14,8 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
     python pipeline_parity.py check 作業フォルダ        # 比べる（違えば終了コード 1）
     python pipeline_parity.py run   作業フォルダ --tool <AnalyzeStem の実行ファイル>     # 上の 3 つを続けて行う
     python pipeline_parity.py time  作業フォルダ --tool <AnalyzeStem の実行ファイル> [--seconds 180] [--limit 60]     # 所要時間を測る
+    python pipeline_parity.py module 作業フォルダ --tool <AnalyzeStem> --host <ModuleHostTest> --module <AnalyzeStemModule の共有ライブラリ>
+        # プラグインと同じ形（ホストとは別のフォルダの DLL の中で解析する）でも、同じ結果になること（下の `module`）
 
 - 検査用のステムは合成音の 11 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
   32 kHz モノラルの 32 bit の整数（ここまで WAV）、44.1 kHz ステレオの 16 bit の FLAC。
@@ -42,6 +44,11 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
 - `time` は、長い合成のステム（既定は 3 分）を C++ のプログラムだけで解析して、所要時間（プログラムの起動から終了まで）を出す。
   `--limit` 秒を超えたら終了コード 1（Phase 1 段階 2 の判定「3 分の曲を 1 分以内で解析」。CI は Windows と Linux で毎回測る）。
   同梱の合成音のモデルは 3 種類（キック・スネア・ハイハット）なので、5 種類のモデルより、パート分けの計算が軽い。
+- `module` は、Python とは比べない。同じステムを、実行ファイル（AnalyzeStem）と、共有ライブラリにした解析（AnalyzeStemModule。
+  小さいホスト ModuleHostTest が、別のフォルダから、絶対パスで読み込む）で解析して、結果のフォルダが、バイト単位で同じことを
+  確かめる（`analysis.json` は、所要時間の項目を除いて比べる）。プラグイン（VST3）は、DAW の実行ファイルとは別のフォルダの DLL で、
+  ONNX Runtime を、自分の隣から読み込む。ほかの検査は、どれも実行ファイルで、この形を通さない（2026-12-26）。ホストは、
+  解析 → モジュールを外す → 読み込み直す → 解析、の 2 回を通す（DAW が、プラグインを外して、入れ直す場面）。
 """
 
 from __future__ import annotations
@@ -367,6 +374,79 @@ def refusal_problem(tool: Path, wav: Path, out_dir: Path, model: Path, texts: tu
     return ""
 
 
+def _folder_files(folder: Path) -> dict[str, bytes]:
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+def folder_difference(reference: Path, other: Path) -> list[str]:
+    """2 つの結果のフォルダの、違う所（無ければ、空）。どのファイルも、バイト単位で比べる。`analysis.json` だけは、所要時間
+    （`timings_sec`。回ごとに違う）を除いて、中身で比べる。"""
+    a, b = _folder_files(reference), _folder_files(other)
+    problems = [f"ファイルが無い: {name}" for name in a if name not in b] + [f"余分なファイル: {name}" for name in b if name not in a]
+    for name in a:
+        if name not in b or a[name] == b[name]:
+            continue
+        if name == "analysis.json":
+            x, y = json.loads(a[name].decode("utf-8")), json.loads(b[name].decode("utf-8"))
+            x.pop("timings_sec", None)
+            y.pop("timings_sec", None)
+            if x == y:
+                continue
+        problems.append(f"中身が違う: {name}")
+    return problems
+
+
+def cmd_module(work: Path, model: Path, tool: Path, host: Path, module: Path, seed: int, seconds: float) -> int:
+    """プラグインと同じ形（ホストの実行ファイルとは別のフォルダの共有ライブラリの中で、解析する）でも、実行ファイルでの解析と、
+    同じ結果のフォルダができることを確かめる。
+
+    実行ファイル（`tool` ＝ AnalyzeStem）は、ONNX Runtime が隣にある。プラグインは、DAW の実行ファイルとは別のフォルダの DLL で、
+    読み込みのコードが、DLL の中にある。`host`（ModuleHostTest）が、`module`（AnalyzeStemModule）を、絶対パスで読み込んで、
+    解析 → 外す → 読み込み直す → 解析、をする。ホストが確かめること（ONNX Runtime を、モジュールの隣から読み込む。Windows では、
+    ホストが先に読み込んだ実行時 DLL につながる、モジュールが外れる）は、ホストの出力の「○／×」と、終了コードで見る。
+    """
+    import shutil
+    import subprocess
+
+    import soundfile as sf
+
+    folder = work / SUBFOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    wav, exe_out, module_out = folder / "module_stem.wav", folder / "exe_out", folder / "module_out"
+    x, sr = make_stem("mono_44100", seconds, seed + 11)
+    sf.write(wav, x, sr, subtype="PCM_16")
+    for out in (exe_out, module_out):
+        shutil.rmtree(out, ignore_errors=True)
+
+    r = subprocess.run([str(tool), str(wav), str(exe_out), "--model", str(model)], capture_output=True)
+    if r.returncode != 0:
+        print(f"{tool.name} が失敗した（終了コード {r.returncode}）: {r.stderr.decode('utf-8', errors='replace').strip()}")
+        return 1
+    print(f"{tool.name}（実行ファイル）で解析した: {exe_out}")
+
+    r = subprocess.run([str(host), str(module), str(wav), str(model), str(module_out)], capture_output=True)
+    text = r.stdout.decode("utf-8", errors="replace")
+    print(text.rstrip())
+    if r.stderr.strip():
+        print(r.stderr.decode("utf-8", errors="replace").rstrip())
+    lines = text.strip().splitlines()
+    if r.returncode != 0 or not lines or lines[-1].strip() != "合格":
+        print(f"{host.name} が不合格（終了コード {r.returncode}。3221225477 は、アクセス違反で落ちた）")
+        return 1
+    if any(line.lstrip().startswith("×") for line in lines):
+        print(f"{host.name} の出力に「×」がある")
+        return 1
+
+    ok = True
+    for name in ("round1", "round2"):
+        problems = folder_difference(exe_out, module_out / name)
+        n = len(_folder_files(module_out / name)) if (module_out / name).is_dir() else 0
+        print(f"モジュールの {name}（ファイル {n} 個）: " + ("実行ファイルでの結果と同じ" if not problems else "実行ファイルでの結果と違う: " + "、".join(problems[:8])))
+        ok = ok and not problems
+    print("一致" if ok else "不一致")
+    return 0 if ok else 1
+
+
 def cpu_name() -> str:
     """この計算機の CPU の名前（所要時間を読むときの手掛かり。CI の計算機は、回によって CPU が違う）。取れなければ空。"""
     import platform
@@ -425,11 +505,13 @@ def cmd_time(work: Path, model: Path, tool: Path, seed: int, seconds: float, lim
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("make", "check", "run", "time"))
+    ap.add_argument("command", choices=("make", "check", "run", "time", "module"))
     ap.add_argument("work_dir", help="検査用のステムと、Python・C++ の結果を置くフォルダ")
     ap.add_argument("--model", default=str(DEFAULT_MODEL), help="ONNX の採譜モデル（同じ名前の .json が要る）")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--tool", default=None, help="AnalyzeStem の実行ファイル（run、time）")
+    ap.add_argument("--tool", default=None, help="AnalyzeStem の実行ファイル（run、time、module）")
+    ap.add_argument("--host", default=None, help="ModuleHostTest の実行ファイル（module）")
+    ap.add_argument("--module", default=None, help="AnalyzeStemModule の共有ライブラリ（module。ホストとは別のフォルダにあること）")
     ap.add_argument("--threads", type=int, default=0, help="AnalyzeStem のスレッドの数（run、time。0 ならコアの数）")
     ap.add_argument("--seconds", type=float, default=180.0, help="所要時間を測るステムの長さ（time）")
     ap.add_argument("--limit", type=float, default=0.0, help="所要時間の上限（秒。time。超えたら終了コード 1。0 なら測るだけ）")
@@ -441,10 +523,14 @@ def main(argv: list[str] | None = None) -> int:
     stems_dir = Path(args.stems_dir) if args.stems_dir else None
     if args.command == "make":
         return cmd_make(work, Path(args.model), args.seed, stems_dir, args.max_stems, args.stem_seconds)
-    if args.command in ("run", "time") and not args.tool:
+    if args.command in ("run", "time", "module") and not args.tool:
         ap.error(f"{args.command} には --tool が要る")
     if args.command == "run":
         return cmd_run(work, Path(args.model), Path(args.tool), args.seed, stems_dir, args.max_stems, args.stem_seconds, args.threads)
+    if args.command == "module":
+        if not args.host or not args.module:
+            ap.error("module には --host と --module が要る")
+        return cmd_module(work, Path(args.model), Path(args.tool), Path(args.host), Path(args.module), args.seed, min(args.seconds, 16.0))
     if args.command == "time":
         return cmd_time(work, Path(args.model), Path(args.tool), args.seed, args.seconds, args.limit, args.threads)
     return cmd_check(work)

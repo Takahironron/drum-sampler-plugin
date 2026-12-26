@@ -217,3 +217,19 @@ jobs:
         run: |
           & "build/PluginJobTest_artefacts/Release/PluginJobTest.exe" "build/pipeline_parity/日本語のフォルダ/mono_44100.wav" analysis/models/crnn_synth_v0.onnx build/plugin_job_test --check-settings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # プラグインと同じ形での解析: プラグイン（VST3）は、DAW の実行ファイルとは別のフォルダの DLL で、ONNX Runtime を、自分の隣から
+      # 読み込む。上の検査は、どれも実行ファイル（ONNX Runtime が、その隣）で、この形を通さない（pluginval は、解析を動かさない）。
+      # 解析の全体を DLL にしたもの（AnalyzeStemModule。製品と同じ /MT）を、別のフォルダの小さいホスト（ModuleHostTest。/MD ＝ 多くの
+      # DAW と同じく、MSVCP140.dll を PC から読み込んでいる）が、絶対パスで読み込んで、解析 → 外す → 読み込み直す → 解析:
+      #   - ONNX Runtime が、モジュールの隣から読み込まれる（ホストの隣ではない）。ホストが先に読み込んだ実行時 DLL につながる
+      #   - 結果のフォルダが、実行ファイル（AnalyzeStem）での解析と、バイト単位で同じ
+      #   - モジュールが外れて、読み込み直しても動く（ONNX Runtime は、プロセスに残る ＝ DAW が、プラグインを外して、入れ直す場面）
+      # ほかの段の後ろに置く（この 2 つのビルドが失敗しても、上の検査の結果は残る）
+      - name: Analysis inside a DLL loaded by a separate host (the shape of a plugin in a DAW)
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target AnalyzeStemModule ModuleHostTest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python analysis/pipeline_parity.py module build/module_parity --tool build/AnalyzeStem_artefacts/Release/AnalyzeStem.exe --host build/ModuleHostTest/host/ModuleHostTest.exe --module build/ModuleHostTest/module/AnalyzeStemModule.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
