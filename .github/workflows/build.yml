@@ -179,6 +179,62 @@ jobs:
           name: DrumSamplerPlugin-windows-standalone
           path: build/DrumSamplerPlugin_artefacts/${{ env.BUILD_TYPE }}/Standalone/
 
+      # Standalone（DAW 無しで起動する版。手元で最初に試すもの）を、実際に起動する: ウィンドウが出る → 5 秒そのまま動く →
+      # ウィンドウを閉じる → 終了コード 0 → 設定ファイルに、プラグインの状態（filterState）が書かれている。2 回目の起動は、
+      # 1 回目が書いた状態を読み戻して始まる。上の検査は、プロセッサーと画面を、確認用のプログラムと pluginval から動かすもので、
+      # Standalone の実行ファイルそのものは、ここでしか起動しない。成果物を上げた後に置く（この段が計算機の事情で止まっても、
+      # 成果物は残る）。最初に、すぐ終わるプログラムで、失敗を拾えることを確かめる
+      - name: Launch the Standalone (start, stay up, close, state saved and read back)
+        shell: pwsh
+        run: |
+          function Test-StandaloneRun([string] $name, [string] $exe, [string[]] $arguments) {
+            $start = @{ FilePath = $exe; PassThru = $true }
+            if ($arguments.Count -gt 0) { $start.ArgumentList = $arguments }
+            $p = Start-Process @start
+            $null = $p.Handle   # 持っておかないと、終わった後に終了コードを読めない
+            $deadline = (Get-Date).AddSeconds(60)
+            while ((Get-Date) -lt $deadline) {
+              $p.Refresh()
+              if ($p.HasExited -or $p.MainWindowHandle -ne [IntPtr]::Zero) { break }
+              Start-Sleep -Milliseconds 200
+            }
+            if ($p.HasExited) { Write-Host "${name}: ウィンドウが出る前に終わった（終了コード $($p.ExitCode)）"; return $false }
+            if ($p.MainWindowHandle -eq [IntPtr]::Zero) { Write-Host "${name}: 60 秒たっても、ウィンドウが出ない"; $p.Kill(); return $false }
+            Write-Host "${name}: ウィンドウが出た（題: $($p.MainWindowTitle)）"
+            Start-Sleep -Seconds 5
+            $p.Refresh()
+            if ($p.HasExited) { Write-Host "${name}: 何もしないのに、5 秒のうちに終わった（終了コード $($p.ExitCode)）"; return $false }
+            $sent = $p.CloseMainWindow()
+            if (-not $sent) { Write-Host "${name}: ウィンドウを閉じる知らせを送れない"; $p.Kill(); return $false }
+            if (-not $p.WaitForExit(30000)) { Write-Host "${name}: 閉じてから 30 秒たっても終わらない"; $p.Kill(); return $false }
+            Write-Host "${name}: 終了コード $($p.ExitCode)"
+            return ($p.ExitCode -eq 0)
+          }
+          if (Test-StandaloneRun "negative_control" "cmd.exe" @("/c", "exit 3")) {
+            Write-Host "::error::Standalone の失敗を拾えていない（すぐ終わるプログラムが、成功の扱いになった）"
+            exit 1
+          }
+          $exe = "build/DrumSamplerPlugin_artefacts/${{ env.BUILD_TYPE }}/Standalone/DrumSamplerPlugin.exe"
+          $settings = Join-Path $env:APPDATA "DrumSamplerPlugin/DrumSamplerPlugin.settings"
+          if (Test-Path $settings) { Remove-Item $settings }
+          foreach ($name in @("first_run", "second_run")) {
+            if (-not (Test-StandaloneRun $name $exe @())) {
+              Write-Host "::error::Standalone が、起動して、閉じて、終了コード 0 で終わらなかった: $name"
+              exit 1
+            }
+            if (-not (Test-Path $settings)) {
+              Write-Host "::error::Standalone が、設定ファイルを書いていない（$name）: $settings"
+              exit 1
+            }
+            $saved = [bool] (Select-String -Path $settings -Pattern 'name="filterState"' -Quiet)
+            Write-Host "${name}: 設定ファイル $((Get-Item $settings).Length) bytes、プラグインの状態（filterState）: $saved"
+            if (-not $saved) {
+              Write-Host "::error::Standalone が、閉じるときに、プラグインの状態を書いていない（$name）"
+              exit 1
+            }
+          }
+          exit 0
+
       - name: Upload pluginval logs
         if: always()
         uses: actions/upload-artifact@v4
