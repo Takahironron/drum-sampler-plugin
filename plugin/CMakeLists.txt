@@ -17,6 +17,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+# Windows（MSVC）: C++ の実行時ライブラリを、実行ファイルと VST3 の中に入れる（/MT。2026-12-26）。
+# 入れない形（/MD。CMake の既定）だと、PC に入っている Visual C++ の実行時 DLL（MSVCP140.dll、VCRUNTIME140.dll、
+# VCRUNTIME140_1.dll ＝ 「Visual C++ 再頒布可能パッケージ」）に頼る:
+#   - 無い PC では、Standalone が起動せず、VST3 が DAW に読み込まれない
+#   - プラグインは DAW のプロセスの中で動くので、DAW が先に読み込んだ版を使うことになる。Visual Studio 2022 17.10 からの
+#     コンパイラで作ったものは、14.40 より前の MSVCP140.dll では、鍵（std::mutex）を最初に使う所で落ちる
+#     （2026-12-26 の CI の成果物は、この形だった: MSVC 19.44。_Mtx_lock を取り込み、_Mtx_init_in_situ を取り込まない）
+# ここより後で作るターゲットの全部に効く（/MT と /MD を混ぜると、リンクできない）。CI の Windows のジョブが、
+# 実行ファイルと VST3 が、この DLL を取り込んでいないことを確かめる。
+# onnxruntime.dll は別（配布物のまま ＝ PC の実行時 DLL に頼る。無ければ、解析だけが、読み込みの所で失敗する）
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 # 検査を付けてビルドする（確認用。GCC と Clang）。確認用のプログラムを通して、誤りをその場で止めて見つける。
 #   -DDRUM_SANITIZE=ON      メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）: 解放した後のメモリを読む、配列の外を
 #                           読み書きする、解放し忘れる、など。CI の Linux で PluginMixTest と PluginJobTest を通す

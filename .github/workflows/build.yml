@@ -59,6 +59,45 @@ jobs:
             if (-not (Test-Path "$dir/onnxruntime.dll")) { Write-Host "onnxruntime.dll が無い: $dir"; exit 1 }
           }
 
+      # プラグインの本体（Standalone の実行ファイルと、VST3 の本体）は、C++ の実行時ライブラリを中に入れてビルドする
+      # （plugin/CMakeLists.txt の CMAKE_MSVC_RUNTIME_LIBRARY。理由は、そこの注釈: PC や DAW の持つ Visual C++ の実行時 DLL が
+      # 無い・古いと、起動しない・落ちる）。設定が外れても、ビルドは通ってしまうので、取り込みの表（dumpbin /DEPENDENTS）で確かめる。
+      # 最初に、この確かめ方が効くことを、onnxruntime.dll（配布物のまま ＝ 実行時 DLL を取り込んでいる）で確かめる
+      - name: Check that the plugin binaries do not depend on the Visual C++ runtime DLLs
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find "VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          if (-not $dumpbin -or -not (Test-Path $dumpbin)) { Write-Host "::error::dumpbin が見つからない"; exit 1 }
+          Write-Host "dumpbin: $dumpbin"
+          function Get-Dependents([string] $file) {
+            $full = (Resolve-Path $file).Path   # 「/」で始まる引数は、dumpbin が、選択肢として読む。区切りを「\」にした、頭からのパスで渡す
+            $out = & $dumpbin /NOLOGO /DEPENDENTS $full
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin が失敗した: $file" }
+            return @($out | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[A-Za-z0-9_.-]+\.dll$' })
+          }
+          $runtimePattern = '^(MSVCP|VCRUNTIME|CONCRT|VCOMP|ucrtbase|api-ms-win-crt-)'
+          $base = "build/DrumSamplerPlugin_artefacts/${{ env.BUILD_TYPE }}"
+          $ort = Get-Dependents "$base/Standalone/onnxruntime.dll"
+          Write-Host "onnxruntime.dll: $($ort -join ', ')"
+          if (@($ort | Where-Object { $_ -match $runtimePattern }).Count -eq 0) {
+            Write-Host "::error::確かめ方が効いていない（onnxruntime.dll の取り込みの表に、実行時 DLL が見えない）"
+            exit 1
+          }
+          $bad = @()
+          foreach ($file in @("$base/Standalone/DrumSamplerPlugin.exe", "$base/VST3/DrumSamplerPlugin.vst3/Contents/x86_64-win/DrumSamplerPlugin.vst3")) {
+            $deps = Get-Dependents $file
+            Write-Host "${file}: $($deps -join ', ')"
+            if ($deps.Count -lt 5) { Write-Host "::error::取り込みの表を読めていない: $file"; exit 1 }
+            $runtime = @($deps | Where-Object { $_ -match $runtimePattern })
+            if ($runtime.Count -gt 0) { $bad += "$file → $($runtime -join ', ')" }
+          }
+          if ($bad.Count -gt 0) {
+            Write-Host "::error::プラグインの本体が、C++ の実行時 DLL を取り込んでいる: $($bad -join '; ')"
+            exit 1
+          }
+          exit 0
+
       - name: Download pluginval
         shell: pwsh
         run: |

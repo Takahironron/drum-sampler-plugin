@@ -18,6 +18,9 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
         set(CMAKE_BUILD_TYPE Release)
     endif()
+    # Windows（MSVC）: プラグインのビルド（plugin/CMakeLists.txt。理由は、そこの注釈）と同じに、C++ の実行時ライブラリを中に入れる
+    # （数学関数も、同じものを使うことになる ＝ AnalyzeTest が、プラグインと同じ計算を確かめる）
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
 find_package(Threads REQUIRED)

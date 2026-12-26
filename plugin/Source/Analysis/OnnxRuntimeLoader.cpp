@@ -76,7 +76,16 @@ namespace drum::analysis
             // LOAD_WITH_ALTERED_SEARCH_PATH: このライブラリが頼る DLL を、DAW のフォルダではなく、このライブラリのフォルダから探す
             const Library library = LoadLibraryExW (file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
             if (library == nullptr)
-                reason = "Windows のエラー " + std::to_string (GetLastError());
+            {
+                const DWORD code = GetLastError();
+                reason = "Windows のエラー " + std::to_string (code);
+                // 126（ERROR_MOD_NOT_FOUND）: ファイルはあるのに（呼ぶ側が、先に確かめている）、このライブラリが頼る DLL が見つからない。
+                // ONNX Runtime の配布物は、Visual C++ の実行時 DLL（MSVCP140.dll、MSVCP140_1.dll、VCRUNTIME140.dll、
+                // VCRUNTIME140_1.dll）に頼る。プラグインの本体は、実行時ライブラリを中に入れてある（plugin/CMakeLists.txt）ので、
+                // その DLL の無い PC でも立ち上がり、ここで初めて、無いことが分かる
+                if (code == ERROR_MOD_NOT_FOUND)
+                    reason += "。このライブラリが頼る DLL が見つからない。Microsoft Visual C++ 再頒布可能パッケージ（x64）の最新版を入れると、直る見込み";
+            }
             return library;
         }
 
