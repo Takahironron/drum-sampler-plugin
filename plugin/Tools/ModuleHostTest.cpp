@@ -162,6 +162,7 @@ namespace
             return false;
         }
         bool ok = true;
+        std::filesystem::path onnxRuntime; // 解析が知らせた、ONNX Runtime の場所
         const AnalyzeFn analyze = findFunction (handle);
         if (analyze == nullptr)
         {
@@ -188,6 +189,7 @@ namespace
                 std::cout << "  ○ 解析が終わる（" << out << "）" << std::endl;
 
                 const auto location = fromUtf8 (valueOf (report, "onnxruntime_location"));
+                onnxRuntime = location;
                 const bool besideModule = sameFolder (location.parent_path(), module.parent_path());
                 const bool besideHost = sameFolder (location.parent_path(), host);
                 std::cout << (besideModule && ! besideHost ? "  ○ " : "  × ") << "ONNX Runtime は、モジュールの隣から読み込まれた（ホストの隣ではない）" << std::endl;
@@ -213,6 +215,9 @@ namespace
         // Windows 以外では、合否に入れない（共有ライブラリを、外さずに置くことがある ＝ OS の作り。製品は Windows）
         std::cout << "    モジュールを外した（" << (remains ? "プロセスには残っている" : "プロセスに残っていない") << "）" << std::endl;
        #endif
+        // ONNX Runtime は、読み込みに成功した後は、外さない作り（loadOnnxRuntime）。モジュールを外した後の様子を、書いておく（合否には入れない）
+        if (! onnxRuntime.empty())
+            std::cout << "    ONNX Runtime は、モジュールを外した後、" << (stillLoaded (onnxRuntime) ? "プロセスに残っている" : "プロセスに残っていない") << std::endl;
         return ok;
     }
 

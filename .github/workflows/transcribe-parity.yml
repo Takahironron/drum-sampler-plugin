@@ -224,7 +224,7 @@ jobs:
       # DAW と同じく、MSVCP140.dll を PC から読み込んでいる）が、絶対パスで読み込んで、解析 → 外す → 読み込み直す → 解析:
       #   - ONNX Runtime が、モジュールの隣から読み込まれる（ホストの隣ではない）。ホストが先に読み込んだ実行時 DLL につながる
       #   - 結果のフォルダが、実行ファイル（AnalyzeStem）での解析と、バイト単位で同じ
-      #   - モジュールが外れて、読み込み直しても動く（ONNX Runtime は、プロセスに残る ＝ DAW が、プラグインを外して、入れ直す場面）
+      #   - モジュールが外れて、読み込み直しても動く（DAW が、プラグインを外して、入れ直す場面。ONNX Runtime は、読み込みに成功した後は、外さない作り）
       # ほかの段の後ろに置く（この 2 つのビルドが失敗しても、上の検査の結果は残る）
       - name: Analysis inside a DLL loaded by a separate host (the shape of a plugin in a DAW)
         shell: pwsh

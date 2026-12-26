@@ -425,10 +425,10 @@ def cmd_module(work: Path, model: Path, tool: Path, host: Path, module: Path, se
     print(f"{tool.name}（実行ファイル）で解析した: {exe_out}")
 
     r = subprocess.run([str(host), str(module), str(wav), str(model), str(module_out)], capture_output=True)
-    text = r.stdout.decode("utf-8", errors="replace")
+    text = r.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n")  # Windows のプログラムの出力は、行の終わりが CRLF
     print(text.rstrip())
     if r.stderr.strip():
-        print(r.stderr.decode("utf-8", errors="replace").rstrip())
+        print(r.stderr.decode("utf-8", errors="replace").replace("\r\n", "\n").rstrip())
     lines = text.strip().splitlines()
     if r.returncode != 0 or not lines or lines[-1].strip() != "合格":
         print(f"{host.name} が不合格（終了コード {r.returncode}。3221225477 は、アクセス違反で落ちた）")

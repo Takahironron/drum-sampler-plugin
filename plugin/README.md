@@ -91,6 +91,20 @@ build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe data\stems\a07\drum.wav data
 
 `--threads N` でスレッドの数（既定はコアの数）、`--kit-size N` で種類ごとの代表音の数（既定 24）。
 
+### プラグインと同じ形での解析の確かめ（DLL の中で解析する）
+
+プラグイン（VST3）は、DAW の実行ファイルとは別のフォルダの DLL で、ONNX Runtime を、自分の隣から読み込む。上の確認用のプログラムは、どれも実行ファイルで、ONNX Runtime が、その隣にある ＝ この形を通さない（pluginval は、プラグインを読み込むが、解析は動かさない）。DAW 無しで、この形を通すための 2 つ（2026-12-26。製品には入れない）:
+
+- `AnalyzeStemModule`（`Tools/AnalyzeStemModule.cpp`）: 解析の全体（`AnalyzeStem` と同じ `analyzeStem`）を、共有ライブラリにしたもの。製品と同じく、実行時ライブラリを中に入れる（`/MT`）。
+- `ModuleHostTest`（`Tools/ModuleHostTest.cpp`）: それを、別のフォルダから、絶対パスで読み込んで、解析を呼ぶ小さいホスト。JUCE を使わない。Windows では、このホストだけ `/MD`（多くの DAW と同じく、`MSVCP140.dll` を PC から読み込んでいる）。解析 → モジュールを外す → 読み込み直す → 解析、の 2 回（DAW が、プラグインを外して、入れ直す場面。ONNX Runtime は、読み込みに成功した後は、外さない作り）。
+
+```
+cmake --build build --config Release --target AnalyzeStem AnalyzeStemModule ModuleHostTest
+python analysis\pipeline_parity.py module build\module_parity --tool build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe --host build\ModuleHostTest\host\ModuleHostTest.exe --module build\ModuleHostTest\module\AnalyzeStemModule.dll
+```
+
+確かめること: ONNX Runtime が、モジュールの隣から読み込まれる（ホストの隣ではない）。Windows では、ONNX Runtime が、ホストが先に読み込んだ実行時 DLL につながる。モジュールが、外した後、プロセスに残っていない。結果のフォルダが、実行ファイル（`AnalyzeStem`）での解析と、バイト単位で同じ（`analysis.json` は、所要時間を除いて）。CI の Windows（`transcribe-parity.yml` の最後の段）で、毎回通す。**これは、VST3 の本体と、実際の DAW の代わりには、ならない**（JUCE の VST3 の包み、画面、DAW ごとの読み込み方は、通らない ＝ 手順書の 7 の 3 は、要る）。
+
 ### 検査を付けたビルド（確認用。Linux、GCC か Clang）
 
 確認用のプログラム（`PluginMixTest`、`PluginPreviewTest`、`PluginJobTest`）を、誤りをその場で見つける検査を付けてビルドする。2 通りある。
