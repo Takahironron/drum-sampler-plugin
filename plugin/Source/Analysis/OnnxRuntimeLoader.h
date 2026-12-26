@@ -34,6 +34,11 @@ namespace drum::analysis
     /** 読み込んだライブラリの場所。読み込んでいなければ空。 */
     std::filesystem::path onnxRuntimeLocation();
 
+    /** Windows: loadOnnxRuntime が調べた、Visual C++ の実行時 DLL（MSVCP140.dll。ONNX Runtime の配布物は、プロセスが先に読み込んで
+        いるものか、PC に入っているものを使う）の場所と版を、1 行にしたもの（確認用）。調べていない・見つからなかった・ほかの OS では、空。
+        古くて、ONNX Runtime を使うと落ちる版（14.38 より前）のとき、loadOnnxRuntime は、false と、理由の文を返す。 */
+    std::string onnxRuntimeVcRuntimeNote();
+
     /** パスを UTF-8 の文字列にする（エラーの文に入れる用）。 */
     std::string pathToUtf8 (const std::filesystem::path& path);
 }

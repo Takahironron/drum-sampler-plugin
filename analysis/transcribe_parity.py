@@ -13,6 +13,8 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。変え�
     ...
     python transcribe_parity.py check 作業フォルダ      # 比べる（違えば終了コード 1）
     python transcribe_parity.py run   作業フォルダ --tool <TranscribeTest の実行ファイル>      # 上の 3 つを続けて行う
+    python transcribe_parity.py refused 作業フォルダ --tool <TranscribeTest> --preload-library <古い msvcp140.dll> --expect 14.34.31931
+        # Windows: 古い Visual C++ の実行時 DLL が先に読み込まれているとき、落ちずに、理由の文を出して断ること（下の cmd_refused）
 
 - 検査用のステムは 6 本: 44.1 kHz のモノラル（2 分の 1 に間引く）、48 kHz のステレオ（147/320。チャンネルの平均）、
   22.05 kHz（間引かない）、96 kHz（147/640）、32 kHz（441/640）、16 kHz（441/320 = 補間）。長さは 1 本ずつ変える。
@@ -240,6 +242,8 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
 
     `preload` は、C++ のプログラムに先に読み込ませる別の ONNX Runtime のライブラリ（DAW の中で、他のプラグインや Windows が
     別の版を読み込んでいる場面を作る。それでも、プログラムの隣に置いたライブラリで同じ結果になることを確かめる）。
+    Visual C++ の実行時 DLL（MSVCP140.dll）も渡せる（`fetch_vc_runtime.py` が取ってくる、決まった版。ONNX Runtime は、先に
+    読み込まれているものを使う ＝ その版の DLL でも、同じ結果になることを確かめる。14.38 より前の版は、`refused` の方）。
     """
     import subprocess
 
@@ -288,18 +292,57 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
     return cmd_check(work)
 
 
+def cmd_refused(work: Path, model: Path, tool: Path, seconds: float, seed: int, preload: str | None, expect: list[str]) -> int:
+    """C++ のプログラムが、ONNX Runtime の読み込みを、落ちずに断ることを確かめる（終了コード 1 と、理由の文）。
+
+    Windows で、古い Visual C++ の実行時 DLL（MSVCP140.dll。14.38 より前）を `preload` で先に読み込ませた場面。ONNX Runtime の
+    配布物は、プロセスが先に読み込んでいる MSVCP140.dll を使うので、そのまま読み込むと、採譜を始めた所で、アクセス違反で落ちる
+    （終了コード 3221225477。プラグインでは、DAW ごと落ちる）。読み込みの前に、版を確かめて断る（`OnnxRuntimeLoader.cpp` の
+    `checkVcRuntime`）。`expect` の文字列が、全部、理由の文に入っていること（DLL の版など）。
+    記録は `docs/phase0/結果/2026-12-26_Windowsの実行時ライブラリ.md`。
+    """
+    import subprocess
+
+    import soundfile as sf
+
+    work.mkdir(parents=True, exist_ok=True)
+    name = STEMS[0]
+    x, sr = make_stem(name, seconds, seed + 3)
+    wav = work / f"{name}.wav"
+    sf.write(wav, x.astype(np.float32), sr, subtype="FLOAT")
+    extra = ["--preload-library", preload] if preload else []
+    r = subprocess.run([str(tool), str(model), str(wav), str(work / f"cpp_{name}"), *extra], capture_output=True)
+    message = r.stderr.decode("utf-8", errors="replace").strip()
+    print(f"{tool.name} の終了コード {r.returncode}、理由の文: {message}")
+    if r.returncode != 1:
+        print("断っていない（終了コードが 1 ではない。3221225477 は、アクセス違反で落ちた ＝ 守りが効いていない）")
+        return 1
+    missing = [text for text in expect if text not in message]
+    if missing:
+        print(f"理由の文に、あるはずの文字列が無い: {missing}")
+        return 1
+    print("落ちずに、理由の文を出して断った")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("make", "check", "run"))
+    ap.add_argument("command", choices=("make", "check", "run", "refused"))
     ap.add_argument("work_dir", help="検査用のステムと、Python・C++ の結果を置くフォルダ")
     ap.add_argument("--model", default=str(DEFAULT_MODEL), help="ONNX の採譜モデル（同じ名前の .json が要る）")
     ap.add_argument("--seconds", type=float, default=30.0, help="検査用のステムの長さ（make）")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tool", default=None, help="TranscribeTest の実行ファイル（run）")
     ap.add_argument("--preload-library", default=None,
-                    help="C++ のプログラムに先に読み込ませる、別の ONNX Runtime のライブラリ（run。別の版が読み込まれている場面の確認）")
+                    help="C++ のプログラムに先に読み込ませるライブラリ（run、refused）: 別の ONNX Runtime（別の版が読み込まれている場面）か、"
+                         "決まった版の Visual C++ の実行時 DLL（fetch_vc_runtime.py。DAW が古い版を読み込んでいる場面）")
+    ap.add_argument("--expect", action="append", default=[], help="refused: 理由の文に入っているはずの文字列（何度でも）")
     args = ap.parse_args(argv)
     work = Path(args.work_dir)
+    if args.command == "refused":
+        if not args.tool:
+            ap.error("refused には --tool が要る")
+        return cmd_refused(work, Path(args.model), Path(args.tool), min(args.seconds, 10.0), args.seed, args.preload_library, args.expect)
     if args.command == "make":
         return cmd_make(work, Path(args.model), args.seconds, args.seed)
     if args.command == "run":

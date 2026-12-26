@@ -79,6 +79,8 @@ namespace
         using drum::analysis::className;
         using drum::analysis::numCoarseClasses;
         std::cout << "ONNX Runtime " << drum::analysis::onnxRuntimeVersion() << "（" << drum::analysis::pathToUtf8 (drum::analysis::onnxRuntimeLocation()) << "）\n";
+        if (const auto note = drum::analysis::onnxRuntimeVcRuntimeNote(); ! note.empty()) // Windows だけ
+            std::cout << "Visual C++ の実行時 DLL（MSVCP140.dll）: " << note << "\n";
         std::cout << "解析した長さ " << juce::String (result.seconds, 1) << " 秒（" << result.sampleRate << " Hz）、所要 " << juce::String (result.totalSeconds, 1)
                   << " 秒（読み込み " << juce::String (result.readSeconds, 1) << "、採譜 " << juce::String (result.transcribeSeconds, 1)
                   << "、パート分け " << juce::String (result.separationSeconds, 1) << "、切り出しとキット " << juce::String (result.extractionSeconds, 1)

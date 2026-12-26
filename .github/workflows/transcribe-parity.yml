@@ -15,6 +15,7 @@ on:
       - "analysis/stft_distance.py"
       - "analysis/requirements.txt"
       - "analysis/transcribe_parity.py"
+      - "analysis/fetch_vc_runtime.py"
       - "analysis/analyze_parity.py"
       - "analysis/pipeline_parity.py"
       - "analysis/models/**"
@@ -27,6 +28,7 @@ on:
       - "analysis/stft_distance.py"
       - "analysis/requirements.txt"
       - "analysis/transcribe_parity.py"
+      - "analysis/fetch_vc_runtime.py"
       - "analysis/analyze_parity.py"
       - "analysis/pipeline_parity.py"
       - "analysis/models/**"
@@ -149,25 +151,40 @@ jobs:
           python analysis/transcribe_parity.py run build/transcribe_parity_preload --seconds 10 --tool build/TranscribeTest_artefacts/Release/TranscribeTest.exe --preload-library $other
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # （試し。結果を読んだら、守りの検査に置き換える）ONNX Runtime の配布物は、Visual C++ の実行時 DLL を、プロセスが先に
-      # 読み込んでいるものから使う。古い版の MSVCP140.dll を先に読み込ませて、採譜の道具が、落ちるか・動くかを、版ごとに見る
-      # （DLL の中身を読んだ限りでは、14.36 までは、鍵を掛ける所で落ち、14.38 からは動く）。この段は、合否に使わない
-      - name: (experiment) ONNX Runtime with older Visual C++ runtime DLLs already loaded
+      # ONNX Runtime の配布物は、Visual C++ の実行時 DLL（MSVCP140.dll）を、自分では持たない: プロセスが先に読み込んでいるもの（DAW が、
+      # 自分のフォルダの古い版を読み込んでいることがある）か、無ければ、自分のフォルダ → System32 の順に探したものを使う。14.38 より
+      # 前の版では、採譜を始めた所で、アクセス違反で落ちる（2026-12-26 に、この計算機で、8 つの版を先に読み込ませて確かめた:
+      # 14.29・14.34・14.36 は落ち、14.38・14.40・14.42・14.44 は動く）。プラグインは、読み込みの前と後に、版を確かめて断る
+      # （OnnxRuntimeLoader.cpp の vcRuntimeUsableBeforeLoad／AfterLoad）。ここでは、境目の両側の版で:
+      #   (1) 14.36.32532（落ちる版のうち、いちばん新しい）を、先に読み込んである: 落ちずに、理由の文を出して、断ること
+      #   (2) 14.38.33130（動く版のうち、いちばん古い）を、先に読み込んである: 断らずに、Python と同じ結果になること
+      #       （ONNX Runtime の版を上げて、要る版が上がったら、ここが落ちる ＝ 守りの境目を、上げ直す）
+      #   (3) 14.36.32532 が、ONNX Runtime と同じフォルダにある（まだ読み込まれていない。Windows が、最初に探す場所）: 断ること
+      # DLL は、検査にだけ使う（リポジトリに置かない。製品に入れない）。取る先と sha256 は analysis/fetch_vc_runtime.py
+      - name: ONNX Runtime with an old Visual C++ runtime DLL (refuse instead of crashing)
         shell: pwsh
-        timeout-minutes: 15
-        continue-on-error: true
         run: |
           pip install zstandard
-          python analysis/fetch_vc_runtime.py build/vc_runtime --versions all
+          python analysis/fetch_vc_runtime.py build/vc_runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($dir in Get-ChildItem build/vc_runtime -Directory | Sort-Object Name) {
-            $dll = Join-Path $dir.FullName "msvcp140.dll"
+          $old = (Resolve-Path "build/vc_runtime/14.36.32532/msvcp140.dll").Path
+          $new = (Resolve-Path "build/vc_runtime/14.38.33130/msvcp140.dll").Path
+          foreach ($dll in $old, $new) {
             $sig = Get-AuthenticodeSignature $dll
-            Write-Host "=== $($dir.Name): ファイルの版 $((Get-Item $dll).VersionInfo.FileVersion)、署名 $($sig.Status)（$($sig.SignerCertificate.Subject)）"
-            python analysis/transcribe_parity.py run "build/vcrt_run_$($dir.Name)" --seconds 10 --tool build/TranscribeTest_artefacts/Release/TranscribeTest.exe --preload-library $dll
-            Write-Host "=== $($dir.Name): 終了コード $LASTEXITCODE"
+            Write-Host "${dll}: 署名 $($sig.Status)（$($sig.SignerCertificate.Subject)）"
           }
-          exit 0
+          $tool = "build/TranscribeTest_artefacts/Release/TranscribeTest.exe"
+          Write-Host "--- (1) 古い版を、先に読み込んである"
+          python analysis/transcribe_parity.py refused build/vcrt_refused --tool $tool --preload-library $old --expect 14.36.32532 --expect vc_runtime --expect Standalone
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "--- (2) 動く版のうち、いちばん古いものを、先に読み込んである"
+          python analysis/transcribe_parity.py run build/vcrt_accepted --seconds 10 --tool $tool --preload-library $new
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "--- (3) 古い版が、ONNX Runtime と同じフォルダにある"
+          Copy-Item -Recurse build/TranscribeTest_artefacts/Release build/vcrt_local
+          Copy-Item $old build/vcrt_local/
+          python analysis/transcribe_parity.py refused build/vcrt_refused_local --tool build/vcrt_local/TranscribeTest.exe --expect 14.36.32532 --expect vcrt_local
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # 解析の全体（プラグインの「ステムを解析」と同じ処理）: 16／24／32 bit の整数の WAV、FLAC、ステレオ、日本語の入ったパスを通して、
       # Python の analyze → save_analysis と同じフォルダ（kit.json と WAV、hits.mid、analysis.json）ができるか

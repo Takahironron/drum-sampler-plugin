@@ -22,11 +22,13 @@ set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 # VCRUNTIME140_1.dll ＝ 「Visual C++ 再頒布可能パッケージ」）に頼る:
 #   - 無い PC では、Standalone が起動せず、VST3 が DAW に読み込まれない
 #   - プラグインは DAW のプロセスの中で動くので、DAW が先に読み込んだ版を使うことになる。Visual Studio 2022 17.10 からの
-#     コンパイラで作ったものは、14.40 より前の MSVCP140.dll では、鍵（std::mutex）を最初に使う所で落ちる
-#     （2026-12-26 の CI の成果物は、この形だった: MSVC 19.44。_Mtx_lock を取り込み、_Mtx_init_in_situ を取り込まない）
+#     コンパイラで作ったものは、14.38 より前の MSVCP140.dll では、鍵（std::mutex）を最初に使う所で落ちる
+#     （2026-12-26 の CI の成果物は、この形だった: MSVC 19.44。_Mtx_lock を取り込み、_Mtx_init_in_situ を取り込まない。
+#     境目の版は、同じ形の onnxruntime.dll で確かめた: docs/phase0/結果/2026-12-26_Windowsの実行時ライブラリ.md）
 # ここより後で作るターゲットの全部に効く（/MT と /MD を混ぜると、リンクできない）。CI の Windows のジョブが、
 # 実行ファイルと VST3 が、この DLL を取り込んでいないことを確かめる。
-# onnxruntime.dll は別（配布物のまま ＝ PC の実行時 DLL に頼る。無ければ、解析だけが、読み込みの所で失敗する）
+# onnxruntime.dll は別（配布物のまま ＝ プロセスが先に読み込んだ実行時 DLL か、PC のものに頼る。無ければ、解析だけが、読み込みの
+# 所で失敗する。古ければ（14.38 より前）、落ちるので、読み込む前に断る ＝ Source/Analysis/OnnxRuntimeLoader.cpp）
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # 検査を付けてビルドする（確認用。GCC と Clang）。確認用のプログラムを通して、誤りをその場で止めて見つける。

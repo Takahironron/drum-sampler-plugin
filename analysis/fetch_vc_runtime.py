@@ -18,9 +18,9 @@ Windows の側で確かめられる（PowerShell の `Get-AuthenticodeSignature`
 **取った DLL は、検査にだけ使う。リポジトリに置かない。製品に入れない。**
 
 使い方:
-    python analysis/fetch_vc_runtime.py <出力フォルダ>                      # 既定の 2 つ（落ちる側と、動く側）
-    python analysis/fetch_vc_runtime.py <出力フォルダ> --versions all       # 表の全部（conda-forge の分は zstandard が要る）
-    python analysis/fetch_vc_runtime.py <出力フォルダ> --versions 14.36.32532,14.38.33130
+    python analysis/fetch_vc_runtime.py <出力フォルダ>                      # 既定の 2 つ（境目の両側: 14.36.32532 と 14.38.33130）
+    python analysis/fetch_vc_runtime.py <出力フォルダ> --versions all       # 表の全部（8 つ）
+    python analysis/fetch_vc_runtime.py <出力フォルダ> --versions 14.34.31931,14.40.33810   # wheel の分だけなら、zstandard は要らない
 できるもの: `<出力フォルダ>/<msvcp140.dll のファイルの版>/msvcp140.dll`
 """
 
@@ -85,8 +85,10 @@ RUNTIMES: dict[str, Source] = {
         "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9"),
 }
 
-# 既定で取る 2 つ: 落ちる側（14.38 より前）と、動く側。どちらも wheel（zip）なので、標準ライブラリだけで読める
-DEFAULT_VERSIONS = ("14.34.31931", "14.40.33810")
+# 既定で取る 2 つ: 境目の両側 ＝ 落ちる版のうち、いちばん新しいもの（守りが断るはずの版）と、動く版のうち、いちばん古いもの
+# （守りが断ってはいけない版。ONNX Runtime の版を上げて、要る版が上がったら、ここが落ちて、分かる）。
+# どちらも conda-forge の分（zstandard が要る）
+DEFAULT_VERSIONS = ("14.36.32532", "14.38.33130")
 
 DLL_NAME = "msvcp140.dll"
 MAX_ARCHIVE_BYTES = 16 * 1024 * 1024  # 取るファイルは、どれも 2 MB ほど

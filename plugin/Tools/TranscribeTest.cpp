@@ -108,8 +108,10 @@ int main (int argc, char** argv)
         using GetApiBase = const ApiBaseHead* (*)();
         const auto getApiBase = reinterpret_cast<GetApiBase> (preloaded.getFunction ("OrtGetApiBase"));
         const auto* base = getApiBase != nullptr ? getApiBase() : nullptr;
-        std::cout << "先に読み込んだ別の ONNX Runtime: " << args[preloadAt + 1].toRawUTF8() << "（版 "
-                  << (base != nullptr ? base->getVersionString() : "不明") << "）" << std::endl;
+        if (base != nullptr)
+            std::cout << "先に読み込んだ別の ONNX Runtime: " << args[preloadAt + 1].toRawUTF8() << "（版 " << base->getVersionString() << "）" << std::endl;
+        else // ONNX Runtime ではないライブラリ（決まった版の Visual C++ の実行時 DLL など。analysis/fetch_vc_runtime.py）
+            std::cout << "先に読み込んだライブラリ: " << args[preloadAt + 1].toRawUTF8() << std::endl;
     }
 
     std::string loadError;
@@ -119,6 +121,8 @@ int main (int argc, char** argv)
         return 1;
     }
     std::cout << "ONNX Runtime " << onnxRuntimeVersion() << "（" << pathToUtf8 (onnxRuntimeLocation()) << "）" << std::endl;
+    if (const auto note = onnxRuntimeVcRuntimeNote(); ! note.empty()) // Windows だけ
+        std::cout << "Visual C++ の実行時 DLL（MSVCP140.dll）: " << note << std::endl;
 
     try
     {
