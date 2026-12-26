@@ -15,6 +15,8 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。変え�
     python transcribe_parity.py run   作業フォルダ --tool <TranscribeTest の実行ファイル>      # 上の 3 つを続けて行う
     python transcribe_parity.py refused 作業フォルダ --tool <TranscribeTest> --preload-library <古い msvcp140.dll> --expect 14.34.31931
         # Windows: 古い Visual C++ の実行時 DLL が先に読み込まれているとき、落ちずに、理由の文を出して断ること（下の cmd_refused）
+    python transcribe_parity.py refused 作業フォルダ --tool <TranscribeTest> --missing-dependency --expect "エラー 126"
+        # Windows: ONNX Runtime が頼る DLL が見つからないとき（再頒布可能パッケージが無い PC の代わり）も、同じ
 
 - 検査用のステムは 6 本: 44.1 kHz のモノラル（2 分の 1 に間引く）、48 kHz のステレオ（147/320。チャンネルの平均）、
   22.05 kHz（間引かない）、96 kHz（147/640）、32 kHz（441/640）、16 kHz（441/320 = 補間）。長さは 1 本ずつ変える。
@@ -292,8 +294,36 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
     return cmd_check(work)
 
 
+RUNTIME_IMPORT = b"MSVCP140.dll\x00"  # onnxruntime.dll（Windows の配布物）の、取り込みの表にある名前
+MISSING_IMPORT = b"MSVCP14X.dll\x00"  # 同じ長さの、無い名前
+
+
+def copy_tool_with_missing_dependency(tool: Path, folder: Path) -> Path | None:
+    """C++ のプログラムのフォルダを `folder` に写して、写しの onnxruntime.dll が取り込む DLL の名前 MSVCP140.dll を、無い名前に書き換える。
+
+    Windows の、「Microsoft Visual C++ 再頒布可能パッケージ」が無い PC（MSVCP140.dll が、どこにも無い）の代わり: ONNX Runtime の
+    読み込みが、「頼る DLL が見つからない」（Windows のエラー 126）で失敗する。CI の計算機には、再頒布可能パッケージが入っていて、
+    System32 の DLL は隠せないので、取り込む側の名前を、無い名前に変える（同じ長さの名前に、1 か所だけ。ONNX Runtime は MIT。
+    書き換えた写しは、検査にだけ使う）。写したプログラムの場所を返す。書き換えられなければ、理由を書いて None。
+    """
+    import shutil
+
+    shutil.copytree(tool.parent, folder, dirs_exist_ok=True)
+    dll = folder / "onnxruntime.dll"
+    if not dll.is_file():
+        print(f"{tool.parent} に onnxruntime.dll が無い（この場面は、Windows のビルドだけ）")
+        return None
+    data = dll.read_bytes()
+    found = data.count(RUNTIME_IMPORT)
+    if found != 1:
+        print(f"onnxruntime.dll の中の {RUNTIME_IMPORT[:-1].decode()} が、1 か所ではない（{found} か所）。書き換えない")
+        return None
+    dll.write_bytes(data.replace(RUNTIME_IMPORT, MISSING_IMPORT))
+    return folder / tool.name
+
+
 def cmd_refused(work: Path, model: Path, tool: Path, seconds: float, seed: int, preload: str | None, expect: list[str],
-                after_load_only: bool = False) -> int:
+                after_load_only: bool = False, missing_dependency: bool = False) -> int:
     """C++ のプログラムが、ONNX Runtime の読み込みを、落ちずに断ることを確かめる（終了コード 1 と、理由の文）。
 
     Windows で、古い Visual C++ の実行時 DLL（MSVCP140.dll。14.38 より前）を `preload` で先に読み込ませた場面。ONNX Runtime の
@@ -303,6 +333,8 @@ def cmd_refused(work: Path, model: Path, tool: Path, seconds: float, seed: int, 
     `after_load_only` は、読み込む前の確かめを飛ばさせて（テスト用の指定）、読み込んだ後、ONNX Runtime の関数を呼ぶ前の確かめ
     （`vcRuntimeUsableAfterLoad`）で断ることを見る。このときは、ONNX Runtime が、古い DLL につながったまま、プログラムが終わる
     ＝ 終わりの片付けで落ちないこと（終了コードが、ちょうど 1）も、一緒に確かめることになる。
+    `missing_dependency` は、ONNX Runtime が頼る DLL が見つからない場面（再頒布可能パッケージが無い PC の代わり。
+    `copy_tool_with_missing_dependency`）: 読み込みが、エラー 126 で失敗して、直し方の文が出ること。
     記録は `docs/phase0/結果/2026-12-26_Windowsの実行時ライブラリ.md`。
     """
     import subprocess
@@ -317,6 +349,11 @@ def cmd_refused(work: Path, model: Path, tool: Path, seconds: float, seed: int, 
     extra = ["--preload-library", preload] if preload else []
     if after_load_only:
         extra.append("--skip-vc-runtime-check-before-load")
+    if missing_dependency:
+        copied = copy_tool_with_missing_dependency(tool, work / "tool_missing_dependency")
+        if copied is None:
+            return 1
+        tool = copied
     r = subprocess.run([str(tool), str(model), str(wav), str(work / f"cpp_{name}"), *extra], capture_output=True)
     message = r.stderr.decode("utf-8", errors="replace").strip()
     if after_load_only and "読み込む前の、実行時 DLL の確かめを飛ばす" not in r.stdout.decode("utf-8", errors="replace"):
@@ -346,6 +383,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="C++ のプログラムに先に読み込ませるライブラリ（run、refused）: 別の ONNX Runtime（別の版が読み込まれている場面）か、"
                          "決まった版の Visual C++ の実行時 DLL（fetch_vc_runtime.py。DAW が古い版を読み込んでいる場面）")
     ap.add_argument("--expect", action="append", default=[], help="refused: 理由の文に入っているはずの文字列（何度でも）")
+    ap.add_argument("--missing-dependency", action="store_true",
+                    help="refused: C++ のプログラムのフォルダを写して、写しの onnxruntime.dll が頼る DLL の名前を、無い名前に書き換えてから走らせる"
+                         "（Windows。再頒布可能パッケージが無い PC の代わり）")
     ap.add_argument("--after-load-only", action="store_true",
                     help="refused: C++ のプログラムに、読み込む前の確かめを飛ばさせる（読み込んだ後の確かめで断ることを見る。テスト用）")
     args = ap.parse_args(argv)
@@ -354,7 +394,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.tool:
             ap.error("refused には --tool が要る")
         return cmd_refused(work, Path(args.model), Path(args.tool), min(args.seconds, 10.0), args.seed, args.preload_library, args.expect,
-                           args.after_load_only)
+                           args.after_load_only, args.missing_dependency)
     if args.command == "make":
         return cmd_make(work, Path(args.model), args.seconds, args.seed)
     if args.command == "run":

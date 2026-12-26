@@ -164,6 +164,10 @@ jobs:
       #       断ること。この枝は、ふつうの PC では通らない（Windows が探す順の後ろの方 ＝ PATH などから、古い版が読み込まれたとき
       #       だけ）ので、ここで通す。断った後、ONNX Runtime が、古い DLL につながったまま、プログラムが終わる ＝ 終わりの片付けで
       #       落ちないこと（終了コードが、ちょうど 1）も、一緒に見る
+      #   (5) ONNX Runtime が頼る DLL が、見つからない → 読み込みが、エラー 126 で失敗して、直し方の文が出る（落ちない）。
+      #       再頒布可能パッケージが無い PC の代わり: System32 の DLL は隠せないので、プログラムのフォルダを写して、写しの
+      #       onnxruntime.dll の、取り込む DLL の名前（MSVCP140.dll）を、無い名前に書き換える（transcribe_parity.py の
+      #       copy_tool_with_missing_dependency）
       # DLL は、検査にだけ使う（リポジトリに置かない。製品に入れない）。取る先と sha256 は analysis/fetch_vc_runtime.py
       - name: ONNX Runtime with an old Visual C++ runtime DLL (refuse instead of crashing)
         shell: pwsh
@@ -191,6 +195,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "--- (4) (3) と同じ置き方で、読み込む前の確かめを飛ばす（読み込んだ後の確かめで断ること）"
           python analysis/transcribe_parity.py refused build/vcrt_refused_after --tool build/vcrt_local/TranscribeTest.exe --after-load-only --expect 14.36.32532 --expect vcrt_local
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "--- (5) ONNX Runtime が頼る DLL が、見つからない（再頒布可能パッケージが無い PC の代わり）"
+          python analysis/transcribe_parity.py refused build/vcrt_refused_missing --tool $tool --missing-dependency --expect "Windows のエラー 126" --expect "頼る DLL が見つからない" --expect "再頒布可能パッケージ"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # 解析の全体（プラグインの「ステムを解析」と同じ処理）: 16／24／32 bit の整数の WAV、FLAC、ステレオ、日本語の入ったパスを通して、

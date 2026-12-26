@@ -117,3 +117,29 @@ def test_onnxruntime_is_loaded_with_telemetry_off(monkeypatch):
         text = path.read_text(encoding="utf-8")
         direct = [line for line in text.splitlines() if line.strip().startswith(("import onnxruntime", "from onnxruntime"))]
         assert not direct or path.name == "infer.py", (path.name, direct)
+
+
+def test_copy_tool_with_missing_dependency(tmp_path, capsys):
+    """写しの onnxruntime.dll の、取り込む DLL の名前を、1 か所だけ、同じ長さの無い名前に変える。元のフォルダは、変えない。"""
+    release = tmp_path / "Release"
+    release.mkdir()
+    tool = release / "TranscribeTest.exe"
+    tool.write_bytes(b"exe")
+    original = b"head\x00KERNEL32.dll\x00MSVCP140.dll\x00MSVCP140_1.dll\x00VCRUNTIME140.dll\x00tail"
+    (release / "onnxruntime.dll").write_bytes(original)
+    copied = transcribe_parity.copy_tool_with_missing_dependency(tool, tmp_path / "copy")
+    assert copied == tmp_path / "copy" / "TranscribeTest.exe" and copied.read_bytes() == b"exe"
+    patched = (tmp_path / "copy" / "onnxruntime.dll").read_bytes()
+    assert patched == original.replace(b"\x00MSVCP140.dll\x00", b"\x00MSVCP14X.dll\x00") and len(patched) == len(original)
+    assert b"MSVCP140_1.dll" in patched  # 別の DLL の名前は、そのまま
+    assert (release / "onnxruntime.dll").read_bytes() == original
+
+    # 名前が、1 か所でないとき（無い、2 か所）と、onnxruntime.dll が無いとき（Windows 以外のビルド）は、書き換えずに None
+    for content in (b"KERNEL32.dll\x00", b"MSVCP140.dll\x00 MSVCP140.dll\x00"):
+        (release / "onnxruntime.dll").write_bytes(content)
+        assert transcribe_parity.copy_tool_with_missing_dependency(tool, tmp_path / f"copy_{len(content)}") is None
+        assert (tmp_path / f"copy_{len(content)}" / "onnxruntime.dll").read_bytes() == content
+    (release / "onnxruntime.dll").unlink()
+    assert transcribe_parity.copy_tool_with_missing_dependency(tool, tmp_path / "copy_none") is None
+    assert "onnxruntime.dll が無い" in capsys.readouterr().out
+
