@@ -189,6 +189,7 @@ namespace drum
         base = current;
         undoStack.clear();
         redoStack.clear();
+        gestureCommitted = false; // 下の restore と同じ
         ++revisionCounter;
     }
 
@@ -200,6 +201,9 @@ namespace drum
         current = sameHits (currentHits, *base) ? base : std::make_shared<const HitList> (std::move (currentHits));
         undoStack.clear();
         redoStack.clear();
+        // まとめている操作（Gesture。なぞっている途中）の間に、入れ替わったとき: 履歴は、いま消えた ＝ 「この操作の分は、もう履歴に積んだ」
+        // を下ろす。下ろさないと、この後の、同じ操作の中の変更が、履歴に積まれず、元に戻せない
+        gestureCommitted = false;
         ++revisionCounter;
     }
 

@@ -89,7 +89,8 @@ namespace drum
         void updateScrollBar();
         void selectionChanged();
         void rememberView();
-        /** 打点を変える（edit は、変えた後に選ぶ打の番号を返す。選ばないなら −1）。変えた結果を、すぐ表示に写す。 */
+        /** 打点を変える（edit は、変えた後に選ぶ打の番号を返す。選ばないなら −1）。変えた結果を、すぐ表示に写す。
+            表示している一覧の後で、打点が外から入れ替わっていたら（状態の読み込み、キットの読み込み）、変えずに、表示を合わせ直す。 */
         void applyEdit (const std::function<int (Transcription&)>& edit);
         void paintRuler (juce::Graphics&, juce::Rectangle<int> clip);
         void paintWaveform (juce::Graphics&, juce::Rectangle<int> clip);

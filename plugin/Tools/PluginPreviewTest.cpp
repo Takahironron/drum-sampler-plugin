@@ -22,9 +22,12 @@
 //  11. MIDI の書き出し: ホストのテンポで、打点の時刻を拍に直す。ホストがテンポを知らせなければ 120
 //  12. 画面からの試し打ち
 //  13. 音を鳴らす処理を別のスレッドで回したまま、打点の手直し・A/B・位置・ステムとキットの差し替え・状態の保存と復元を重ねる
+//      （別のスレッドからの復元は、操作 1 回につき、多くて 1 回。理由は、その節の注釈）
 //  14. 音を鳴らす処理（processBlock）の中で、メモリを確保も解放もしない（glibc の Linux だけ）
 //  15. 画面（`--snapshots` のとき）: タブ、再生・停止と位置、A/B ボタン、打点のレーン（選ぶ・なぞって動かす・足す・消す・拡大）、
-//      詳細欄（種類・時刻・強さ、元に戻す・やり直す・解析の結果に戻す）、MIDI の保存、キットの画面（パッドと、強さ別の音の一覧）
+//      詳細欄（種類・時刻・強さ、元に戻す・やり直す・解析の結果に戻す）、MIDI の保存、キットの画面（パッドと、強さ別の音の一覧）。
+//      打をなぞっている途中・選んだ直後に、打点が外から入れ替わっても（ホストが状態を渡した、キットが読み込まれた ＝ 裏の解析が
+//      終わった時と同じ道）、古い番号で、入れ替わった打点の別の打を、動かさない・消さない。その後の変更も、元に戻せる
 //  16. 壊れたファイルは、落ちずに断る: kit.json（配列、parts の形、深い入れ子、多すぎる項目、空）、キットの音とステムのヘッダー
 //      （桁外れのチャンネル数・サンプリング周波数、負の長さ、付属の塊の長さ）、mix.json・source.json・採譜モデルの json（深い
 //      入れ子、配列）、hits.mid（テンポの変わり目が多すぎる、終わりの無い音、大きすぎる）。kit.json の数でない値（ピーク、強さの範囲）は
@@ -1730,16 +1733,27 @@ namespace
                 }
             });
             std::atomic<bool> stopState { false };
-            std::atomic<int> stateRounds { 0 };
-            std::thread stateThread ([&p, &stopState, &stateRounds, &editedState]
+            std::atomic<int> stateRounds { 0 }, stateRestores { 0 }, roundsDone { 0 };
+            std::thread stateThread ([&p, &stopState, &stateRounds, &stateRestores, &roundsDone, &editedState]
             {
-                // ホストによっては、状態の保存と復元を、別のスレッドから呼ぶ
+                // ホストによっては、状態の保存と復元を、別のスレッドから呼ぶ。
+                // 復元は、下の操作 1 回につき、多くて 1 回にする: 復元のたびに、メッセージスレッドは、キットを読み直す。読み直すより速く
+                // 復元を送り続けると、メッセージスレッドが、復元の処理だけで埋まって、操作が進まなくなる（Linux の JUCE は、たまっている
+                // 知らせを、空になるまで続けて配る ＝ juce_Messaging_linux.cpp）。スレッドの検査を付けたビルドは、読み直しが遅いので、
+                // そうなることがある（2026-12-26 に、クラウドの機械で、23 分たっても、操作 144 回のうち 26 回しか進まなかった。
+                // 同じ日の CI の機械では、この節の全部で 11 秒。止まっていたのではなく、検査の作りのせい）
+                int restoredInRound = -1;
                 while (! stopState.load())
                 {
                     juce::MemoryBlock block;
                     p->getStateInformation (block);
-                    if (stateRounds.load() % 4 == 3)
+                    const int round = roundsDone.load();
+                    if (stateRounds.load() % 4 == 3 && round != restoredInRound)
+                    {
+                        restoredInRound = round;
                         p->setStateInformation (editedState.getData(), (int) editedState.getSize());
+                        stateRestores.fetch_add (1);
+                    }
                     stateRounds.fetch_add (1);
                     std::this_thread::sleep_for (std::chrono::milliseconds (3));
                 }
@@ -1779,6 +1793,7 @@ namespace
                     default: break;
                 }
                 ++rounds;
+                roundsDone.store (rounds);
                 juce::MessageManager::getInstance()->runDispatchLoopUntil (5);
             }
             stopState.store (true);
@@ -1786,9 +1801,9 @@ namespace
             stop.store (true);
             audio.join();
             pumpUntil ([] { return false; }, 100); // 残っている知らせ（ステムの読み込み、状態の読み込み）を流す
-            check (finite.load() && blocks.load() > 100 && rounds == numRounds && stateRounds.load() > 20,
-                   "こわれない、音が数でない値にならない（ブロック " + std::to_string (blocks.load()) + " 個、操作 " + std::to_string (rounds) + " 回、状態の保存と復元 "
-                       + std::to_string (stateRounds.load()) + " 回）");
+            check (finite.load() && blocks.load() > 100 && rounds == numRounds && stateRounds.load() > 20 && stateRestores.load() >= 5,
+                   "こわれない、音が数でない値にならない（ブロック " + std::to_string (blocks.load()) + " 個、操作 " + std::to_string (rounds) + " 回、状態の保存 "
+                       + std::to_string (stateRounds.load()) + " 回、復元 " + std::to_string (stateRestores.load()) + " 回）");
             p->setPreviewPlaying (false);
         }
 
@@ -3166,6 +3181,134 @@ namespace
                     check (bare->transcription().size() == 1 && isEnabledId (*base, "play") && showsText (*base, "0:00.0 / 0:03.0"),
                            "空のレーンに打を足すと、再生できるようになる（長さは、最後の打の 2 秒後まで）");
                 }
+            }
+        }
+        {
+            // なぞっている途中・選んだ直後に、ホストが状態を渡して、打点が入れ替わる（プリセットの切り替え、DAW の「元に戻す」）。
+            // 画面は、選んだ打を、番号で持っていて、画面の次の更新（タイマー）までは、番号が古い。その間の操作で、入れ替わった打点の、
+            // 別の打を、動かさない・消さない（2026-12-26 まで、動かして・消していた。なぞっている途中の分は、元に戻すこともできなかった）
+            auto q = makeProcessor (layeredJson);
+            q->setStemFile (stemFile);
+            pumpUntil ([&q] { return q->stemAudio() != nullptr; });
+            prepare (*q, stereo, noAux);
+            std::unique_ptr<juce::AudioProcessorEditor> base (q->createEditor());
+            auto* analysisPage = base != nullptr ? findChild<drum::AnalysisPage> (*base) : nullptr;
+            const int kickIndex = indexOfHit (hits, 1.0017, drum::analysis::kick, 1.0e-3);
+            const int snareIndex = indexOfHit (hits, 1.5008, drum::analysis::snare, 1.0e-3);
+            juce::MemoryBlock original, other;
+            q->getStateInformation (original);
+            // 渡す状態: 頭の 2 つの打を除いた打点（番号が、2 つずれる）
+            const HitList fewer (hits.begin() + std::min<std::ptrdiff_t> (2, (std::ptrdiff_t) hits.size()), hits.end());
+            if (auto xml = juce::AudioProcessor::getXmlFromBinary (original.getData(), (int) original.getSize()))
+            {
+                xml->setAttribute ("hits", drum::encodeHits (fewer));
+                juce::AudioProcessor::copyXmlToBinary (*xml, other);
+            }
+            if (analysisPage == nullptr || kickIndex < 2 || snareIndex < 2 || other.getSize() == 0)
+            {
+                check (false, "打点が入れ替わる場面の準備（画面、2 つ目より後ろのキックとスネア、渡す状態）");
+            }
+            else
+            {
+                auto& lanes = analysisPage->hitLanes();
+                pump();
+                const auto now = [&q] { return *q->transcription().hits(); };
+
+                // (1) なぞっている途中に、入れ替わる
+                const auto from = lanes.hitPosition (kickIndex);
+                const auto to = juce::Point<float> (from.x + 40.0f, (float) lanes.laneBounds (drum::analysis::tom).getCentreY());
+                lanes.mouseDown (mouseAt (lanes, from, from));
+                for (int step = 1; step <= 4; ++step)
+                    lanes.mouseDrag (mouseAt (lanes, from + (to - from) * ((float) step / 8.0f), from, true));
+                const bool movedSoFar = ! sameHits (now(), hits) && now().size() == hits.size();
+                q->setStateInformation (other.getData(), (int) other.getSize()); // メッセージスレッドから: その場で載る。画面の更新（タイマー）は、まだ
+                const bool replaced = sameHits (now(), fewer);
+                for (int step = 5; step <= 8; ++step)
+                    lanes.mouseDrag (mouseAt (lanes, from + (to - from) * ((float) step / 8.0f), from, true));
+                lanes.mouseUp (mouseAt (lanes, to, from, true));
+                check (movedSoFar && replaced && sameHits (now(), fewer) && lanes.selectedHit() < 0,
+                       "打をなぞっている途中に、状態が読み込まれて、打点が入れ替わったら、なぞるのは、そこで終わる（入れ替わった打点の、別の打を動かさない）");
+                pump();
+
+                // (2) 選んだ直後（画面の次の更新の前）に、入れ替わって、Delete が押される
+                q->setStateInformation (original.getData(), (int) original.getSize());
+                pump();
+                click (lanes, lanes.hitPosition (snareIndex));
+                const bool selectedSnare = lanes.selectedHit() == snareIndex && sameHits (now(), hits);
+                q->setStateInformation (other.getData(), (int) other.getSize());
+                lanes.keyPressed (juce::KeyPress (juce::KeyPress::deleteKey));
+                const bool keptAll = sameHits (now(), fewer);
+                const int found = lanes.selectedHit(); // 選んでいたスネアは、入れ替わった打点にもある（番号は、2 つ前）: 探し直して、選んだまま
+                check (selectedSnare && keptAll && found == snareIndex - 2,
+                       "打を選んだ直後に、状態が読み込まれて、打点が入れ替わったら、その時の Delete は、何も消さない（古い番号で、別の打を消さない。選んでいた打は、探し直す）");
+                lanes.keyPressed (juce::KeyPress (juce::KeyPress::deleteKey));
+                HitList withoutSnare (fewer);
+                if (found >= 0 && found < (int) withoutSnare.size())
+                    withoutSnare.erase (withoutSnare.begin() + found);
+                check (sameHits (now(), withoutSnare) && q->transcription().canUndo(), "もう一度 Delete を押すと、選んでいた打（スネア）が消える（元に戻せる）");
+                pump();
+
+                // (3) なぞっている途中に、同じ打点の状態が読み込まれて（履歴は、そこで消える）、なぞり続けた分も、元に戻せる
+                q->setStateInformation (original.getData(), (int) original.getSize());
+                pump();
+                const double kickTime = hits[(size_t) kickIndex].time;
+                int movedIndex = -1;
+                q->beginHitGesture();
+                q->editHits ([&movedIndex, kickIndex, kickTime] (drum::Transcription& t) { movedIndex = t.move (kickIndex, kickTime + 0.01, drum::analysis::kick); });
+                juce::MemoryBlock mid;
+                q->getStateInformation (mid);
+                q->setStateInformation (mid.getData(), (int) mid.getSize());
+                const auto midHits = now();
+                q->editHits ([movedIndex, kickTime] (drum::Transcription& t) { t.move (movedIndex, kickTime + 0.02, drum::analysis::kick); });
+                q->endHitGesture();
+                const bool changedAfter = ! sameHits (now(), midHits);
+                const bool undoable = q->transcription().canUndo();
+                q->editHits ([] (drum::Transcription& t) { t.undo(); });
+                check (movedIndex >= 0 && changedAfter && undoable && sameHits (now(), midHits),
+                       "なぞっている途中に、状態が読み込まれた後の変更も、元に戻せる（読み込まれた打点に戻る）");
+                pump();
+
+                // (4) なぞっている途中に、キットが読み込まれる（裏の解析が終わって、できたキットに切り替わる時と、同じ道）
+                juce::String reloadError;
+                const bool reloadedFirst = q->loadKit (layeredJson, reloadError);
+                pump();
+                const auto kickAt = lanes.hitPosition (kickIndex);
+                const auto kickTo = juce::Point<float> (kickAt.x + 40.0f, kickAt.y);
+                lanes.mouseDown (mouseAt (lanes, kickAt, kickAt));
+                for (int step = 1; step <= 4; ++step)
+                    lanes.mouseDrag (mouseAt (lanes, kickAt + (kickTo - kickAt) * ((float) step / 8.0f), kickAt, true));
+                const bool draggedSoFar = ! sameHits (now(), hits);
+                const bool reloaded = q->loadKit (layeredJson, reloadError); // 打点は、キットのフォルダの hits.mid のものに、入れ替わる
+                const bool freshHits = sameHits (now(), hits);
+                for (int step = 5; step <= 8; ++step)
+                    lanes.mouseDrag (mouseAt (lanes, kickAt + (kickTo - kickAt) * ((float) step / 8.0f), kickAt, true));
+                lanes.mouseUp (mouseAt (lanes, kickTo, kickAt, true));
+                check (reloadedFirst && draggedSoFar && reloaded && freshHits && sameHits (now(), hits) && ! q->transcription().isEdited()
+                           && ! q->transcription().canUndo(),
+                       "打をなぞっている途中に、キットが読み込まれたら（解析が終わった時と同じ）、なぞるのは、そこで終わる（読み込まれた打点を、動かさない）");
+                // その後は、ふつうに、なぞれる（1 回の「元に戻す」で戻る）
+                pump();
+                const auto again = lanes.hitPosition (kickIndex);
+                lanes.mouseDown (mouseAt (lanes, again, again));
+                for (int step = 1; step <= 8; ++step)
+                    lanes.mouseDrag (mouseAt (lanes, again + juce::Point<float> (5.0f * (float) step, 0.0f), again, true));
+                lanes.mouseUp (mouseAt (lanes, again + juce::Point<float> (40.0f, 0.0f), again, true));
+                const bool movedAgain = ! sameHits (now(), hits) && now().size() == hits.size() && q->transcription().canUndo();
+                q->editHits ([] (drum::Transcription& t) { t.undo(); });
+                check (movedAgain && sameHits (now(), hits) && ! q->transcription().canUndo(), "その後は、ふつうに、なぞって動かせる（1 回の「元に戻す」で戻る）");
+
+                // (5) まとめている操作（詳細欄の強さのつまみ、など）の途中に、キットが読み込まれた後の変更も、元に戻せる
+                int firstIndex = -1;
+                q->beginHitGesture();
+                q->editHits ([&firstIndex, kickIndex, kickTime] (drum::Transcription& t) { firstIndex = t.move (kickIndex, kickTime + 0.01, drum::analysis::kick); });
+                const bool reloadedInGesture = q->loadKit (layeredJson, reloadError);
+                q->editHits ([kickIndex, kickTime] (drum::Transcription& t) { t.move (kickIndex, kickTime + 0.02, drum::analysis::kick); });
+                q->endHitGesture();
+                const bool changedInGesture = ! sameHits (now(), hits);
+                const bool undoableInGesture = q->transcription().canUndo();
+                q->editHits ([] (drum::Transcription& t) { t.undo(); });
+                check (firstIndex >= 0 && reloadedInGesture && changedInGesture && undoableInGesture && sameHits (now(), hits),
+                       "まとめている操作の途中に、キットが読み込まれた後の変更も、元に戻せる（読み込まれた打点に戻る）");
             }
         }
     }

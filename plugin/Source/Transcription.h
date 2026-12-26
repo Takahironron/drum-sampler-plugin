@@ -48,7 +48,8 @@ namespace drum
 
         /** 新しい採譜の結果に差し替える（キットを読んだとき、解析が終わったとき）。履歴は消える。 */
         void reset (HitList fromAnalysis);
-        /** 保存してあった状態に戻す: いまの打点と、解析の結果（「解析の結果に戻す」の行き先）。履歴は消える。 */
+        /** 保存してあった状態に戻す: いまの打点と、解析の結果（「解析の結果に戻す」の行き先）。履歴は消える。
+            reset も restore も、Gesture の途中で呼ばれてよい（その後の、同じ Gesture の中の変更は、あらためて履歴に 1 つ積む）。 */
         void restore (HitList currentHits, HitList analysisHits);
 
         /** いまの打点（時刻の順。作った後は変えない一覧）。空のこともある。 */
