@@ -227,24 +227,19 @@ def render_midi_styled(hits: list[Hit], styles: list[str | None], kit: StyleKit,
     return out
 
 
-def styled_short_and_double(hits: list[Hit], styles: list[str | None], kit: StyleKit, duration: float, margin_sec: float = 0.02,
-                            double_classes: tuple[str, ...] = DOUBLE_SOUND_CLASSES,
-                            ) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
-    """奏法で分けたキットでの、「短く鳴る打」と「2 つ鳴る打」。どちらも、種類 → (その打の数, その種類の打の数)。
-
-    数え方は `extract.short_ringing_hits` と `extract.double_sounding_hits` と同じで、当たる音だけが、打の奏法の組から選ばれる。
-    分けなければ、その 2 つと同じ数（テストで確かめる）。次の打までの間隔は、奏法によらず、同じ種類の次の打まで。
-    """
+def _short_and_double_flags(hits: list[Hit], styles: list[str | None], kit: StyleKit, duration: float, margin_sec: float,
+                            double_classes: tuple[str, ...]) -> tuple[dict[str, list[int]], dict[int, tuple[bool, bool]]]:
+    """種類 → その種類の打の番号（時刻の順）と、打の番号 → (短く鳴るか, 2 つ鳴るか)。音の当たらない打は、2 つ目の表に無い。"""
     sr = kit.base.sr
     picks = picked_samples(hits, styles, kit)
-    short: dict[str, tuple[int, int]] = {}
-    double: dict[str, tuple[int, int]] = {}
+    own_of: dict[str, list[int]] = {}
+    flags: dict[int, tuple[bool, bool]] = {}
     seen: dict[int, tuple[bool, float, float | None]] = {}  # 音ごとの (切れているか, 長さ, 2 つ目の立ち上がりの位置)
     for cls in kit.base.parts:
         own = sorted((i for i, h in enumerate(hits) if to_coarse(h.cls) == cls), key=lambda i: hits[i].time)
         if not own or not kit.pool(cls, None):
             continue
-        n_short = n_double = 0
+        own_of[cls] = own
         for k, i in enumerate(own):
             if picks[i] is None:
                 continue
@@ -254,9 +249,45 @@ def styled_short_and_double(hits: list[Hit], styles: list[str | None], kit: Styl
                                  second_onset_sec(smp, sr) if cls in double_classes else None)
             cut, length, second = seen[id(smp)]
             room = (hits[own[k + 1]].time if k + 1 < len(own) else duration) - hits[i].time
-            n_short += bool(cut and min(room, max_len_for(cls)) > length + margin_sec)
-            n_double += bool(second is not None and (cls not in CHOKE_CLASSES or room > second + margin_sec))
-        short[cls] = (n_short, len(own))
+            flags[i] = (bool(cut and min(room, max_len_for(cls)) > length + margin_sec),
+                        bool(second is not None and (cls not in CHOKE_CLASSES or room > second + margin_sec)))
+    return own_of, flags
+
+
+def styled_short_and_double(hits: list[Hit], styles: list[str | None], kit: StyleKit, duration: float, margin_sec: float = 0.02,
+                            double_classes: tuple[str, ...] = DOUBLE_SOUND_CLASSES,
+                            ) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
+    """奏法で分けたキットでの、「短く鳴る打」と「2 つ鳴る打」。どちらも、種類 → (その打の数, その種類の打の数)。
+
+    数え方は `extract.short_ringing_hits` と `extract.double_sounding_hits` と同じで、当たる音だけが、打の奏法の組から選ばれる。
+    分けなければ、その 2 つと同じ数（テストで確かめる）。次の打までの間隔は、奏法によらず、同じ種類の次の打まで。
+    """
+    own_of, flags = _short_and_double_flags(hits, styles, kit, duration, margin_sec, double_classes)
+    short: dict[str, tuple[int, int]] = {}
+    double: dict[str, tuple[int, int]] = {}
+    for cls, own in own_of.items():
+        short[cls] = (sum(1 for i in own if i in flags and flags[i][0]), len(own))
         if cls in double_classes:
-            double[cls] = (n_double, len(own))
+            double[cls] = (sum(1 for i in own if i in flags and flags[i][1]), len(own))
     return short, double
+
+
+def short_and_double_by_style(hits: list[Hit], styles: list[str | None], kit: StyleKit, duration: float, cls: str, margin_sec: float = 0.02,
+                              double_classes: tuple[str, ...] = DOUBLE_SOUND_CLASSES) -> dict[str, tuple[int, int, int]]:
+    """種類 `cls` の打を、打の奏法ごとに数える: 奏法 → (打の数, 短く鳴る打, 2 つ鳴る打)。正解が要らない（区分 A でも出る）。
+
+    数え方は `styled_short_and_double` と同じ（その種類のどの打にも奏法が付いていれば、奏法ごとの数を足すと、その数になる）。
+    奏法の付いていない打は、数えない。キットに、その種類の音が無ければ、空。
+    「開」と出た打に、2 つ鳴る打が多い曲は、「開」の組が、長く鳴る打ではなく、音の中に別の音が入っている打を集めている疑い
+    （分け直したステムで見た形。`docs/phase0/結果/2026-12-27_奏法の分類_キットを奏法ごとに分ける.md` の 5.4）。
+    """
+    own_of, flags = _short_and_double_flags(hits, styles, kit, duration, margin_sec, double_classes)
+    out: dict[str, tuple[int, int, int]] = {}
+    for i in own_of.get(cls, []):
+        name = styles[i]
+        if name is None:
+            continue
+        n, n_short, n_double = out.get(name, (0, 0, 0))
+        is_short, is_double = flags.get(i, (False, False))
+        out[name] = (n + 1, n_short + int(is_short), n_double + int(is_double))
+    return out

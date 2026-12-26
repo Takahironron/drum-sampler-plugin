@@ -13,7 +13,8 @@ from drumeval.extract import (  # noqa: E402
     short_ringing_hits, velocity_for_level,
 )
 from drumeval.styles import (  # noqa: E402
-    HAT_MIN_GAP_SEC, StyleKit, build_style_kit, hihat_ring_db, hihat_styles, picked_samples, render_midi_styled, styled_short_and_double,
+    HAT_MIN_GAP_SEC, StyleKit, build_style_kit, hihat_ring_db, hihat_styles, picked_samples, render_midi_styled, short_and_double_by_style,
+    styled_short_and_double,
 )
 
 SR = 44100
@@ -141,6 +142,19 @@ def test_styled_render_equals_render_midi_when_nothing_is_split():
     assert short == short_ringing_hits(hm, kit, seconds) and double == double_sounding_hits(hm, kit, seconds)
     assert set(short) == {"hihat", "kick"} and set(double) == {"hihat"}
     assert short["hihat"][0] >= 1 and double["hihat"][0] >= 3 and short["hihat"][1] == double["hihat"][1] == 48, (short, double)
+    # 奏法ごとの数: 足すと、種類の数。奏法の付いていない打は、数えない。2 つ鳴る打を数えない種類（キック）は、0。音の無い種類は、空
+    by = short_and_double_by_style(hm, named, StyleKit(kit), seconds, "hihat")
+    assert set(by) == {"open", "closed"} and min(v[0] for v in by.values()) >= 10, by
+    assert tuple(sum(v[k] for v in by.values()) for k in range(3)) == (48, short["hihat"][0], double["hihat"][0]), (by, short, double)
+    half_named = [n if k % 3 else None for k, n in enumerate(named)]
+    part = short_and_double_by_style(hm, half_named, StyleKit(kit), seconds, "hihat")
+    assert sum(v[0] for v in part.values()) == sum(1 for h, n in zip(hm, half_named) if h.cls == "hihat" and n is not None) < 48
+    assert all(part[n][k] <= by[n][k] for n in part for k in range(3))
+    assert short_and_double_by_style(hm, none, StyleKit(kit), seconds, "hihat") == {}
+    by_kick = short_and_double_by_style(hm, named, StyleKit(kit), seconds, "kick")
+    assert (sum(v[0] for v in by_kick.values()), sum(v[1] for v in by_kick.values())) == (short["kick"][1], short["kick"][0])
+    assert all(v[2] == 0 for v in by_kick.values())
+    assert short_and_double_by_style(hm, named, StyleKit(kit), seconds, "snare") == {}
     try:
         render_midi_styled(hm, none[:-1], StyleKit(kit))
     except ValueError as e:
@@ -192,6 +206,11 @@ def test_each_hit_plays_a_sound_of_its_own_style():
     lead = int(SAMPLE_LEAD_SEC * SR)
     last = own[-1][0]
     assert styles[-1] == "open" and short["hihat"][0] == int(last.size - lead < int(0.9 * SR))  # 最後の打だけが、後ろの空いた打
+    # 奏法ごとの数: 打の数は、奏法の名前の数。足すと、種類の数。短く鳴る打は、「開」の側（最後の打）
+    by = short_and_double_by_style(hm, styles, skit, seconds, "hihat")
+    assert {k: v[0] for k, v in by.items()} == {name: styles.count(name) for name in ("open", "half", "closed")}
+    assert (sum(v[1] for v in by.values()), sum(v[2] for v in by.values())) == (short["hihat"][0], double["hihat"][0])
+    assert by["open"][1] == short["hihat"][0] and by["half"][1] == by["closed"][1] == 0
 
 
 def test_the_next_hit_stops_the_sound_whatever_its_style():
@@ -214,6 +233,7 @@ def test_the_next_hit_stops_the_sound_whatever_its_style():
 
 def test_run_eval_kit_styles_plays_open_hats_with_open_sounds(tmp_path):
     """`run_eval.py --kit-styles hihat`: 打（時刻・種類・強さ）と、分けないキットは、そのまま。MIDI だけで鳴らした音の、ハイハットだけが変わる。"""
+    import re
     import subprocess
 
     import soundfile as sf
@@ -223,7 +243,7 @@ def test_run_eval_kit_styles_plays_open_hats_with_open_sounds(tmp_path):
 
     sr, beat = 44100, 0.6
     rng = np.random.default_rng(0)
-    truth, hats = [], []
+    truth, hats, missed = [], [], []
     for bar in range(8):
         t0 = 0.1 + bar * 4 * beat
         truth += [Hit(t0, "kick", 100), Hit(t0 + 2 * beat, "kick", 100), Hit(t0 + beat, "snare", 100), Hit(t0 + 3 * beat, "snare", 100)]
@@ -231,12 +251,14 @@ def test_run_eval_kit_styles_plays_open_hats_with_open_sounds(tmp_path):
             is_open = k in (3, 7)
             hats.append((t0 + 0.5 * k * beat, OPEN if is_open else CLOSED, float(rng.uniform(0.15, 0.3))))
             truth.append(Hit(hats[-1][0], "hihat_open" if is_open else "hihat_closed", 100))
+            if k in (1, 5):  # 打には無い、閉じた音（採譜の取りこぼしの代わり）: キットの音の中に、2 つ目の音が入る ＝ 2 つ鳴る打
+                missed.append((hats[-1][0] + 0.15, CLOSED, 0.25))
     truth.sort(key=lambda h: h.time)
     dur = max(h.time for h in truth) + 1.0
     drums = render([h for h in truth if not h.cls.startswith("hihat")], sr=sr, duration=dur)
     song = tmp_path / "stems" / "s01"
     song.mkdir(parents=True)
-    sf.write(song / "drums.wav", (drums + _hat_part(hats, dur, sr)[: drums.size]).astype(np.float32), sr)
+    sf.write(song / "drums.wav", (drums + _hat_part(sorted(hats + missed), dur, sr)[: drums.size]).astype(np.float32), sr)
     save_hits_csv(truth, song / "hits.csv")
     tools = Path(__file__).resolve().parents[1]
     base = [sys.executable, str(tools / "run_eval.py"), str(tmp_path / "stems"), "--start", "0"]
@@ -251,7 +273,7 @@ def test_run_eval_kit_styles_plays_open_hats_with_open_sounds(tmp_path):
 
     md0, row0 = run()
     md1, row1 = run("--kit-styles", "hihat")
-    cell = "奏法ごとに分けたキット（--kit-styles。打の数と、音の数）"
+    cell = "奏法ごとに分けたキット（--kit-styles。打の数と、音の数・2 つ鳴る打・短く鳴る打）"
     assert row0[cell] == "" and "奏法ごとに分ける試し" not in md0
     n_open = sum(1 for h in truth if h.cls == "hihat_open")
     n_hat = sum(1 for h in truth if h.cls.startswith("hihat"))
@@ -259,6 +281,16 @@ def test_run_eval_kit_styles_plays_open_hats_with_open_sounds(tmp_path):
     counts = [int(t.split()[-1]) for t in row1[cell].removeprefix("hihat ").split("（")[0].split("／")]
     assert sum(counts) == n_hat and abs(counts[0] + counts[1] - n_open) <= 2 and counts[0] >= n_open - 2, row1[cell]
     assert f"ハイハットの打 開 {counts[0]}／半 {counts[1]}／閉 {counts[2]}**（1 曲。キットを分けた曲 ＝ 2 つ以上の奏法に音がある曲は 1）" in md1
+    # かっこの中の終わりに、奏法ごとの、2 つ鳴る打と短く鳴る打（開+半+閉）。足すと、種類ごとの欄の、ハイハットの数。まとめの行にも、同じ数
+    m = re.search(r"。2 つ鳴る打 (\d+)\+(\d+)\+(\d+)、短く鳴る打 (\d+)\+(\d+)\+(\d+)）$", row1[cell])
+    assert m, row1[cell]
+    by = [int(v) for v in m.groups()]
+    n_double = int(re.search(r"hi(\d+)/", row1["2 つ鳴る打／打（MIDI だけ。スネアとハイハット）"]).group(1))
+    n_short = int(re.search(r"hi(\d+)/", row1["短く鳴る打／打（MIDI だけ、種類別）"]).group(1))
+    assert (sum(by[:3]), sum(by[3:])) == (n_double, n_short), (row1[cell], n_double, n_short)
+    # この曲では、2 つ鳴る打は「閉」の側（打に無い音は、閉じた打の後に入れた）、短く鳴る打は「開」の側。2 つの数は、違う（取り違えると、落ちる）
+    assert by[2] >= 8 and by[0] == 0 and by[3] >= 1 and by[5] == 0 and sum(by[:3]) != sum(by[3:]), row1[cell]
+    assert f"そのうち、2 つ鳴る打は 開 {by[0]}／半 {by[1]}／閉 {by[2]}、短く鳴る打は 開 {by[3]}／半 {by[4]}／閉 {by[5]}（正解が要らない数" in md1
     changed = {"STFT（MIDI だけで鳴らす）", cell}
     same = ("推定", "推定の打（種類別）", "音の数（MIDI 用のキット）", "F（MIDI にした打点。合わせ直しと除外の後）", "STFT（C: チョーク全部）",
             "STFT（MIDI だけ、代表 48 音）", "強さの外れた打")

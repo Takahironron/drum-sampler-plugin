@@ -56,7 +56,7 @@ from drumeval.metrics import (  # noqa: E402
 from drumeval.second_pass import SECOND_PASS_THRESHOLD, added_with_other_class, second_pass_hits  # noqa: E402
 from drumeval.styles import (  # noqa: E402
     HAT_BAND_HZ, HAT_HALF_DB, HAT_LATE_SEC, HAT_OPEN_DB, HAT_STYLE_NAMES, HAT_STYLES, STYLE_CLASSES, build_style_kit, hihat_styles, picked_samples,
-    render_midi_styled, styled_short_and_double,
+    render_midi_styled, short_and_double_by_style, styled_short_and_double,
 )
 from stft_distance import load_mono  # noqa: E402
 
@@ -488,6 +488,13 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
             # 短く鳴る打: 余韻の途中で切れたキットの音が当たり、次の同じ種類の打までの間隔が、その音より長い打（正解が要らない数え方）
             if kit_s is not None:
                 short, double_s = styled_short_and_double(hits_midi, styles_m, kit_s, x.size / sr)
+                # 奏法ごとの、短く鳴る打と 2 つ鳴る打（正解が要らない）: 「開」と出た打に、2 つ鳴る打が多い曲は、その位置を聞く
+                by_style = short_and_double_by_style(hits_midi, styles_m, kit_s, x.size / sr, "hihat")
+                hat_v = row["kit_styles_values"]["hihat"]
+                hat_v["short"] = {name: by_style.get(name, (0, 0, 0))[1] for name in HAT_STYLES}
+                hat_v["double"] = {name: by_style.get(name, (0, 0, 0))[2] for name in HAT_STYLES}
+                row["kit_styles"] = (row["kit_styles"][:-1] + "。2 つ鳴る打 " + "+".join(str(hat_v["double"][name]) for name in HAT_STYLES)
+                                     + "、短く鳴る打 " + "+".join(str(hat_v["short"][name]) for name in HAT_STYLES) + "）")
             else:
                 short, double_s = short_ringing_hits(hits_midi, kit_m, x.size / sr), None
             row["midi_short"] = " ".join(f"{c[:2]}{n}/{m}" for c, (n, m) in short.items())
@@ -747,7 +754,10 @@ def open_hihat_line(rows: list[dict]) -> str | None:
 
 
 def pooled_kit_styles(rows: list[dict]) -> dict[str, dict[str, int]]:
-    """`--kit-styles` の回の、種類 → 奏法ごとの打の数（全部の曲の合計）と、曲の数（`songs`）、キットを分けた曲の数（`split_songs`）。"""
+    """`--kit-styles` の回の、種類 → 奏法ごとの打の数（全部の曲の合計）と、曲の数（`songs`）、キットを分けた曲の数（`split_songs`）。
+
+    奏法ごとの、短く鳴る打（`short_<奏法>`）と、2 つ鳴る打（`double_<奏法>`）の数も入る。
+    """
     out: dict[str, dict[str, int]] = {}
     for r in rows:
         for c, v in (r.get("kit_styles_values") or {}).items():
@@ -756,6 +766,9 @@ def pooled_kit_styles(rows: list[dict]) -> dict[str, dict[str, int]]:
             tot["split_songs"] += int(sum(1 for n in v["samples"].values() if n) >= 2)
             for name, n in v["hits"].items():
                 tot[name] = tot.get(name, 0) + n
+            for key in ("short", "double"):
+                for name, n in (v.get(key) or {}).items():
+                    tot[f"{key}_{name}"] = tot.get(f"{key}_{name}", 0) + n
     return out
 
 
@@ -765,7 +778,11 @@ def kit_styles_line(rows: list[dict]) -> str | None:
     if not hat:
         return None
     return ("- **キットを、奏法ごとに分ける試し（`--kit-styles`）: ハイハットの打 " + "／".join(f"{HAT_STYLE_NAMES[k]} {hat.get(k, 0)}" for k in HAT_STYLES)
-            + f"**（{hat['songs']} 曲。キットを分けた曲 ＝ 2 つ以上の奏法に音がある曲は {hat['split_songs']}）。ハイハットの打を、パートの音の鳴りの長さ"
+            + f"**（{hat['songs']} 曲。キットを分けた曲 ＝ 2 つ以上の奏法に音がある曲は {hat['split_songs']}）。"
+            + "そのうち、2 つ鳴る打は " + "／".join(f"{HAT_STYLE_NAMES[k]} {hat.get('double_' + k, 0)}" for k in HAT_STYLES)
+            + "、短く鳴る打は " + "／".join(f"{HAT_STYLE_NAMES[k]} {hat.get('short_' + k, 0)}" for k in HAT_STYLES)
+            + "（正解が要らない数。「開」と出た打に、2 つ鳴る打が多ければ、「開」の組は、長く鳴る打ではなく、音の中に別の音が入っている打を"
+            "集めている疑い ＝ その位置を聞く。曲ごとの数は、表の欄のかっこの中）。ハイハットの打を、パートの音の鳴りの長さ"
             f"（{HAT_BAND_HZ / 1000:g} kHz より上の帯域が、打の後 {1000 * HAT_LATE_SEC[0]:g}〜{1000 * HAT_LATE_SEC[1]:g} ms で、頭の山から何 dB 下がるか）で、"
             f"開（{-HAT_OPEN_DB:g} dB 以内）・半（{-HAT_HALF_DB:g} dB 以内）・閉に分けて、キットの音も、打も、その組の中で当てる（`drumeval/styles.py`）。"
             "評価の道具だけの試しで、プラグインには無い。打（時刻・種類・強さ）と、書き出す MIDI・保存するキットは、分けない回と同じ。変わるのは、"
@@ -803,7 +820,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "分離の確からしさ（種類別の中央値、0〜1）",
              "重ならない打（混合）", "層/音（混合）", "STFT（混合）", "重ならない打（パート別）", "層/音（パート別 3層×3音）", "STFT（A: 3層×3音）",
              "STFT（B: A＋音量合わせ＋チョーク）", "音の数（C: 特徴で選ぶ）", "STFT（C: チョーク全部）", "STFT（C: ハイハットだけ）", "STFT（C: チョーク無し）",
-             "STFT（上限: 全部を代表・自分以外）", "STFT（D: 埋め込みで選ぶ）", "STFT（D の上限）", "音の数（MIDI 用のキット）", "奏法ごとに分けたキット（--kit-styles。打の数と、音の数）", "STFT（MIDI だけで鳴らす）", "STFT（MIDI だけ、代表 48 音）",
+             "STFT（上限: 全部を代表・自分以外）", "STFT（D: 埋め込みで選ぶ）", "STFT（D の上限）", "音の数（MIDI 用のキット）", "奏法ごとに分けたキット（--kit-styles。打の数と、音の数・2 つ鳴る打・短く鳴る打）", "STFT（MIDI だけで鳴らす）", "STFT（MIDI だけ、代表 48 音）",
              "STFT（MIDI だけ、k-means のキット）",
              "MIDI だけの損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "位置が 5 ms 以上ずれる打の割合（MIDI だけ、種類別）",
              "短く鳴る打／打（MIDI だけ、種類別）", "2 つ鳴る打／打（MIDI だけ。スネアとハイハット）",
@@ -1010,7 +1027,7 @@ def summary(rows: list[dict]) -> dict:
       1 秒以内）は `pooled_open_hihat_run`／`pooled_midi_open_hihat_run`、曲ごとには `open_hihat_run_hihat`（その打のうち、ハイハットだけが
       出た割合。採譜の打）。
     - `pooled_kit_styles`: `--kit-styles` の回の、種類 → 奏法ごとの打の数（`open`・`half`・`closed`）と、曲の数（`songs`）、キットを分けた曲の数
-      （`split_songs`）。付けない回は、空。
+      （`split_songs`）、奏法ごとの、短く鳴る打（`short_open` など）と 2 つ鳴る打（`double_open` など）。付けない回は、空。
     - `pooled_hits`: 採譜の打を、曲をまたいで足した数（種類ごとの、正解の打 `ref`・推定の打 `est`・対応の付いた打 `hit`）。
     - `pooled_midi_hits`: 同じ数を、MIDI にする打（合わせ直し、音の無い打の除外、採譜の 2 段目の後）で。`--parts nmfd` のときだけ。
     平均は、その値のある曲だけで取る（`counts` に曲の数）。
