@@ -21,6 +21,9 @@
 //      結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ（ONNX Runtime と、その読み込みの状態は、プロセスに 1 つ）
 //   8. 2 つのプラグインが解析している間に、片方の解析を中止しても、片方のプロセッサーを壊しても（DAW で、片方のプラグインを
 //      トラックから外した場面）、残った方の解析は、最後まで進んで、結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ
+//  10. 解析の途中で、ホストが、保存した状態を渡してきても（プリセットの切り替え、「元に戻す」。メッセージスレッドからも、別の
+//      スレッドからも）、状態のキット・打点・元のステムが載り、解析は、そのまま続いて、終わると、できたキットに切り替わる
+//      （後から起きた方が残る）。解析の結果は、1 の結果と、バイト単位で同じ
 //   5. （`--check-settings`）選んだ採譜モデルの場所（日本語の入ったパス）を、別のプロセッサーも読める。先に作ってあった
 //      プロセッサーも、まだ選んでいなければ読み直す
 //   9. （`--check-settings`）画面の「ステムを解析」と同じ呼び方（採譜モデルは、覚えた場所から。結果のフォルダは、利用者の
@@ -487,6 +490,107 @@ namespace
             check (! jobLeaving.getChildFile ("kit.json").exists() && (close || leaving->currentKitFile() != jobLeaving.getChildFile ("kit.json")),
                    scene + "止めた方の結果のフォルダは、できない");
             pumpFor (0.3); // 壊した後に、残っていた知らせが届いても落ちない
+        }
+
+        std::cout << "10. 解析の途中で、保存した状態を読み込む" << std::endl;
+        {
+            // DAW で、解析の途中に、プリセットを切り替えた・「元に戻す」を押した場面: ホストが、前に保存した状態を渡してくる
+            // （メッセージスレッドからとは、限らない）。決まり: 状態のキット・打点・元のステムは、渡された時に（別のスレッドからなら、
+            // メッセージスレッドに回ってから）載る。解析は、止まらずに続いて、終わったら、できたキットに切り替わる（後から起きた方が残る）
+            const auto job1 = work.getChildFile ("job1");
+            const auto otherStem = work.getChildFile ("other_stem" + stem.getFileExtension()); // 2 で作った写し（中身は同じ。場所が違う）
+            // 保存しておく状態: 1 のキットと打点。元のステムは、写しの方（解析するステムとは、別のファイル ＝ 解析が先に読み始めた
+            // ステムの読み込みを、止めて、入れ替える場面になる）
+            juce::MemoryBlock saved;
+            int savedHits = 0;
+            {
+                DrumSamplerAudioProcessor source;
+                source.setRateAndBufferSizeDetails (44100.0, 512);
+                source.prepareToPlay (44100.0, 512);
+                juce::String loadError;
+                const bool loadedKit = source.loadKit (job1.getChildFile ("kit.json"), loadError);
+                source.setStemFile (otherStem);
+                const bool loadedStem = pumpUntil ([&] { return source.stemAudio() != nullptr || source.stemMessage().isNotEmpty(); }, 120.0);
+                savedHits = source.transcription().size();
+                source.getStateInformation (saved);
+                check (loadedKit && loadedStem && source.stemAudio() != nullptr && source.stemAudio()->file == otherStem && savedHits > 0,
+                       "保存しておく状態を作る（1 のキット、打点 " + std::to_string (savedHits) + " 個、元のステムは、写し） " + text (loadError));
+            }
+            for (const bool otherThread : { false, true })
+            {
+                const std::string scene = otherThread ? "別のスレッドから: " : "メッセージスレッドから: ";
+                DrumSamplerAudioProcessor processor;
+                processor.setRateAndBufferSizeDetails (44100.0, 512);
+                processor.prepareToPlay (44100.0, 512);
+                AudioRunner audio (processor);
+                const auto job10 = work.getChildFile (otherThread ? "job10_other_thread" : "job10");
+                const auto restoredKit = job1.getChildFile ("kit.json");
+                const auto analysedKit = job10.getChildFile ("kit.json");
+                juce::String error10;
+                const bool started10 = processor.startAnalysis (stem, model, job10, error10);
+                check (started10, scene + "解析を始められる " + text (error10));
+                // 解析の終わりの知らせは、メッセージを配るまで届かない ＝ ここから、次にメッセージを配るまでは、必ず「解析の途中」
+                if (otherThread)
+                {
+                    std::thread host ([&processor, &saved] { processor.setStateInformation (saved.getData(), (int) saved.getSize()); });
+                    host.join();
+                    check (processor.analysisStatus().running && processor.currentKitFile() == juce::File() && processor.transcription().size() == 0,
+                           scene + "渡された時には、キットと打点を読み込まない（メッセージスレッドに回す）。解析は、続く");
+                }
+                else
+                {
+                    processor.setStateInformation (saved.getData(), (int) saved.getSize());
+                    check (processor.analysisStatus().running && processor.currentKitFile() == restoredKit
+                               && processor.transcription().size() == savedHits && processor.stemFile() == otherStem,
+                           scene + "渡された時に、状態のキット・打点・元のステムの場所になる。解析は、続く");
+                }
+                // 状態の元のステム（写し）が載るまで待つ。別のスレッドからのときは、この間に、状態が、メッセージスレッドに回ってくる
+                bool sawRestored = false;
+                pumpUntil ([&]
+                {
+                    const auto shown = processor.stemAudio();
+                    if (processor.analysisStatus().running && processor.currentKitFile() == restoredKit && shown != nullptr && shown->file == otherStem)
+                        sawRestored = true;
+                    return sawRestored || ! processor.analysisStatus().running;
+                }, 300.0);
+                // ステムを読むのは、解析より、ずっと短い（10 秒のステムで、数十ミリ秒と、1 秒あまり）ので、解析が終わる前に、載る
+                check (sawRestored && processor.transcription().size() == savedHits && processor.stemFile() == otherStem && processor.stemMessage().isEmpty(),
+                       scene + "解析の途中に、状態のキット・打点・元のステム（写し）が載っている" + (sawRestored ? "" : "（載る前に、解析が終わった）"));
+                const bool finished10 = pumpUntil ([&] { return ! processor.analysisStatus().running; }, 900.0);
+                pumpUntil ([&] { return processor.stemAudio() != nullptr || processor.stemMessage().isNotEmpty(); }, 120.0);
+                pumpFor (0.3); // 残っている知らせ（別のスレッドから渡した状態など）が、全部届くまで
+                pumpUntil ([&] { return processor.stemAudio() != nullptr || processor.stemMessage().isNotEmpty(); }, 120.0);
+                drum::HitList analysedHits;
+                juce::String hitsError;
+                const bool readHits = drum::readHitsMidi (job10.getChildFile ("hits.mid"), analysedHits, hitsError);
+                const auto shownStem = processor.stemAudio();
+                const auto shownStemFile = shownStem != nullptr ? shownStem->file : juce::File();
+                // 後から起きた方が残る。キット・打点・元のステムは、同じ組のもの（解析の結果の組か、状態の組）
+                const bool analysisLast = processor.currentKitFile() == analysedKit && processor.stemFile() == stem && shownStemFile == stem
+                                          && readHits && processor.transcription().size() == (int) analysedHits.size();
+                const bool restoreLast = processor.currentKitFile() == restoredKit && processor.stemFile() == otherStem && shownStemFile == otherStem
+                                         && processor.transcription().size() == savedHits;
+                // メッセージスレッドから渡したときは、順が決まっている（状態 → 解析の結果）。別のスレッドからのときは、状態が回ってくるのと、
+                // 解析が終わるのと、どちらが後でもよい（ふつうは、解析が後）
+                check (finished10 && ((analysisLast && ! processor.transcription().isEdited()) || (otherThread && restoreLast)),
+                       scene + "解析が終わると、できたキット・打点・元のステムに切り替わる（残ったのは、"
+                           + (analysisLast ? "解析の結果" : restoreLast ? "状態" : "どちらの組でもない") + "）" + text (hitsError));
+                const auto difference10 = folderDifference (job1, job10, { "analysis.json" });
+                check (difference10.empty(), scene + "解析の結果は、1 の結果と、バイト単位で同じ " + difference10);
+                // 保存し直した状態は、いま載っている組を指す
+                juce::MemoryBlock resaved;
+                processor.getStateInformation (resaved);
+                DrumSamplerAudioProcessor reopened;
+                reopened.setRateAndBufferSizeDetails (44100.0, 512);
+                reopened.prepareToPlay (44100.0, 512);
+                reopened.setStateInformation (resaved.getData(), (int) resaved.getSize());
+                check (reopened.currentKitFile() == processor.currentKitFile() && reopened.stemFile() == processor.stemFile()
+                           && reopened.transcription().size() == processor.transcription().size(),
+                       scene + "保存し直した状態を開くと、同じキット・打点・元のステムの場所になる");
+                audio.takePeak();
+                pumpFor (0.5);
+                check (audio.takePeak() > 1.0e-3f, scene + "音を鳴らす処理は、回り続けて、キットが鳴る");
+            }
         }
 
         if (checkSettings)
