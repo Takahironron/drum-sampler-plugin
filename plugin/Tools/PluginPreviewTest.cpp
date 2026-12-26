@@ -26,13 +26,14 @@
 //  15. 画面（`--snapshots` のとき）: タブ、再生・停止と位置、A/B ボタン、打点のレーン（選ぶ・なぞって動かす・足す・消す・拡大）、
 //      詳細欄（種類・時刻・強さ、元に戻す・やり直す・解析の結果に戻す）、MIDI の保存、キットの画面（パッドと、強さ別の音の一覧）
 //  16. 壊れたファイルは、落ちずに断る: kit.json（配列、parts の形、深い入れ子、多すぎる項目、空）、キットの音とステムのヘッダー
-//      （桁外れのチャンネル数・長さ・サンプリング周波数、負の長さ、付属の塊の長さ）、mix.json・source.json・採譜モデルの json（深い
+//      （桁外れのチャンネル数・サンプリング周波数、負の長さ、付属の塊の長さ）、mix.json・source.json・採譜モデルの json（深い
 //      入れ子、配列）、hits.mid（テンポの変わり目が多すぎる、終わりの無い音、大きすぎる）。kit.json の数でない値（ピーク、強さの範囲）は
 //      使わず、音は、書いていないキットと同じ（差 0）。状態やパラメータの数でない値は、音に出ない。わざと作った状態（深い入れ子、
 //      処理命令、DTD、コメント、ASCII でない字、多すぎる要素・属性）は、JUCE の XML の読み手に渡す前に断る。
 //      音声ファイルの中身: ビット数が 8・16・24・32 以外（浮動小数点は、32 以外）の WAV・AIFF、途中で切れた fmt・COMM、±1000 を
 //      超える値、1 万個を超える塊、途中でチャンネル数かサンプリング周波数の変わる、つなぎ合わせた OGG は、キットの音・プレビュー・
 //      解析の、どれも断る。付属の塊（iXML・axml・LIST・cue・MARK・COMT など）は、中身がどうでも、読み手に渡さずに、音を読む。
+//      ヘッダーの言う音の長さが、ファイルにある分より長い WAV・AIFF（流しながら書いた、途中で切れた）は、ファイルにある分だけ読む。
 //      読む形式は、WAV・AIFF・FLAC・OGG だけ。JSON と状態の、桁の多すぎる数は、読まない。外から来た文の、正しくない UTF-8 は、
 //      「?」にする（GCC で、メモリ検査を付けたビルドでは、本物の OGG を作って読む 5 項目を、通さない ＝ 下の DRUM_TEST_GCC_UBSAN）
 //
@@ -308,6 +309,35 @@ namespace
                 out.writeByte ((char) ((value >> (8 * (bigEndian ? bytes - 1 - k : k))) & 0xffu));
         }
         return out.getMemoryBlock();
+    }
+
+    /** 16 bit の整数で、`frames` 個。i 番目（0 から）の値は (i + 1) ÷ 128（1 つずつ違うので、読む位置がずれると、値が合わない）。 */
+    juce::MemoryBlock rampPcm16 (int frames, bool bigEndian)
+    {
+        juce::MemoryOutputStream out;
+        for (int i = 0; i < frames; ++i)
+        {
+            if (bigEndian)
+                out.writeShortBigEndian ((short) ((i + 1) * 256));
+            else
+                out.writeShort ((short) ((i + 1) * 256));
+        }
+        return out.getMemoryBlock();
+    }
+
+    /** `block` の `at` バイト目からの 4 バイトを、`value` に書き換えたもの（`bigEndian` なら、上位のバイトから）。 */
+    juce::MemoryBlock withUint32At (juce::MemoryBlock block, size_t at, juce::uint32 value, bool bigEndian = false)
+    {
+        if (at + 4 <= block.getSize())
+            for (size_t k = 0; k < 4; ++k)
+                block[at + k] = (char) ((value >> (8 * (bigEndian ? 3 - k : k))) & 0xffu);
+        return block;
+    }
+
+    /** `block` の頭の `bytes` バイト（途中で切れたファイル）。 */
+    juce::MemoryBlock firstBytes (const juce::MemoryBlock& block, size_t bytes)
+    {
+        return juce::MemoryBlock (block.getData(), std::min (bytes, block.getSize()));
     }
 
     /** 単精度の値を、そのまま並べたもの（`bigEndian` なら、上位のバイトから）。 */
@@ -1926,8 +1956,6 @@ namespace
                 { "channels_65535", 65535, 44100, 16, 64, nullptr, "ヘッダーが壊れている（チャンネル数" },
                 { "channels_200", 200, 44100, 8, 64, nullptr, "ヘッダーが壊れている（チャンネル数 200" },
                 { "rate_4MHz", 1, 4000000, 16, 64, nullptr, "ヘッダーが壊れている（サンプリング周波数" },
-                { "data_4GB", 1, 44100, 16, 0xffffffffu, nullptr, "長すぎる" },
-                { "data_2GB_8bit", 1, 8000, 8, 0x7fffffffu, nullptr, "長すぎる" },
                 { "rf64_negative", 1, 44100, 16, 0xffffffffu, &negativeBytes, "ヘッダーが壊れている（長さ -4" },
             };
             for (const auto& bad : badWavs)
@@ -2025,7 +2053,7 @@ namespace
             }
             p->setStemFile ({});
 
-            // ---- 音声ファイルを、JUCE の読み手に渡す前の確かめ（AudioFileChecks.h の 1〜6）----
+            // ---- 音声ファイルを、JUCE の読み手に渡す前の確かめ（AudioFileChecks.h の 1〜7）----
             {
                 // キットの音・プレビュー・解析の、3 つの読む所とも、同じ理由で断る（前のキットのまま）
                 const auto refusedEverywhere = [&] (const char* name, const char* extension, const juce::MemoryBlock& bytes, const char* expected)
@@ -2236,6 +2264,78 @@ namespace
                 refusedEverywhere ("wav_chunks_10010", ".wav", wavBytes (1, 1, 44100, 16, pcm16, repeatedBlock (smallChunk, 10010)), "ヘッダーが壊れている（塊が 10000 個を超える");
                 refusedEverywhere ("aiff_chunks_10010", ".aiff", aiffBytes (1, frames, 16, big16, repeatedBlock (audioChunk ("MARK", {}, true), 10010)),
                                    "ヘッダーが壊れている（塊が 10000 個を超える");
+
+                // (7) ヘッダーの言う音の長さが、ファイルにある分より長い WAV・AIFF: ファイルにある分だけ読む（Python の libsndfile と同じ数。
+                // JUCE の読み手は、長さを、ファイルの大きさと突き合わせない ＝ 前は、「長すぎる」と断るか、無い所を無音として読んでいた）。
+                // 音は、値が 1 つずつ違う 16 bit（11 個目は 11 ÷ 128）。WAV のヘッダーは 44 バイト、AIFF は、音の最初のバイトが 54 バイト目
+                {
+                    const double at10 = 11.0 / 128.0;
+                    const auto ramp = rampPcm16 (frames, false), bigRamp = rampPcm16 (frames, true);
+                    const auto plainWav = wavBytes (1, 1, 44100, 16, ramp);
+                    const auto plainAiff = aiffBytes (1, frames, 16, bigRamp);
+                    // 長さを書かずに流しながら書いた WAV（ffmpeg がパイプに書く形: RIFF とデータの長さが 0xFFFFFFFF ＝ 811 分と読める）
+                    const auto streamed = withUint32At (wavBytes (1, 1, 44100, 16, ramp, {}, {}, {}, -1, 0xffffffffLL), 4, 0xffffffffu);
+                    // RF64 で、データの長さが 1 TB と書いてあるもの（中身は 64 バイト ＝ 32 コマ。0 のままだと、位置のずれが見えないので、
+                    // 同じ 16 bit の音の頭の 32 コマに書き換える）
+                    const juce::int64 terabyte = (juce::int64) 1 << 40;
+                    const auto rf64File = brokenFolder.getChildFile ("rf64_1TB.wav");
+                    juce::MemoryBlock rf64Long;
+                    const bool wroteRf64 = writeRawWav (rf64File, 1, 44100, 16, 0xffffffffu, &terabyte) && rf64File.loadFileAsData (rf64Long)
+                                           && rf64Long.getSize() > 64;
+                    if (wroteRf64)
+                        rf64Long.copyFrom (ramp.getData(), (int) rf64Long.getSize() - 64, 64);
+                    // AIFF で、形の塊（COMM）の言うコマ数と、音の塊（SSND）の長さの、両方が大きすぎるもの（SSND の長さの欄は 42 バイト目）
+                    const auto aiffBothLong = withUint32At (aiffBytes (1, 1000000, 16, bigRamp), 42, 0x7ffffff0u, true);
+                    const bool allRead =
+                        readEverywhere ("wav_streamed", ".wav", streamed, frames, at10)
+                        && readEverywhere ("wav_stated_double", ".wav", wavBytes (1, 1, 44100, 16, ramp, {}, {}, {}, -1, 4 * frames), frames, at10)
+                        && readEverywhere ("wav_cut_in_a_frame", ".wav", firstBytes (plainWav, 44 + 2 * 40 + 1), 40, at10)
+                        && readEverywhere ("wav_cut_24bit_stereo", ".wav", firstBytes (wavBytes (1, 2, 44100, 24, quarterPcm (3, 2 * frames, false)), 44 + 6 * 20 + 5), 20, 0.25)
+                        && wroteRf64 && readEverywhere ("wav_rf64_1TB", ".wav", rf64Long, 32, at10)
+                        && readEverywhere ("aiff_cut_in_a_frame", ".aiff", firstBytes (plainAiff, 54 + 2 * 40 + 1), 40, at10)
+                        && readEverywhere ("aiff_comm_too_many", ".aiff", aiffBytes (1, 1000000, 16, bigRamp), frames, at10)
+                        && readEverywhere ("aiff_both_too_many", ".aiff", aiffBothLong, frames, at10);
+                    check (allRead, "ヘッダーの言う音の長さが、ファイルにある分より長い WAV・AIFF（流しながら書いた WAV、長さの欄が 2 倍、コマの途中で切れた、"
+                                    "1 TB と書いた RF64、コマ数の大きすぎる AIFF）は、ファイルにある分だけ読む（8 本 × 3 か所）");
+                    // 詰めるだけで、伸ばさない: 長さの欄が、ファイルにある分より短ければ、欄の通りに読む（後ろに、ほかの塊のある WAV も）
+                    check (readEverywhere ("wav_stated_half", ".wav", wavBytes (1, 1, 44100, 16, ramp, {}, {}, {}, -1, frames), frames / 2, at10)
+                               && readEverywhere ("wav_chunks_after_data", ".wav",
+                                                  wavBytes (1, 1, 44100, 16, ramp, {}, joined ({ audioChunk ("junk", juce::MemoryBlock ((size_t) 300, true)),
+                                                                                                 audioChunk ("LIST", juce::MemoryBlock ((size_t) 40, true)) })),
+                                                  frames, at10)
+                               && readEverywhere ("aiff_comm_fewer", ".aiff", aiffBytes (1, frames / 2, 16, bigRamp), frames / 2, at10),
+                           "ヘッダーの言う音の長さが、ファイルにある分より短い WAV・AIFF と、音の後ろに塊のある WAV は、ヘッダーの通りに読む（伸ばさない）");
+                    // 音の塊の頭で切れた WAV（ヘッダーは 64 コマと言うが、音は 1 バイトも無い）: 長さ 0 の音になる（長さの欄が 0 のファイルと同じ）。
+                    // キットは、空の音として読んで、鳴らしても、何も出ない。プレビューと解析は、「音が入っていない」と断る
+                    {
+                        const auto emptyKitJson = writeTestKit (brokenFolder.getChildFile ("audio_wav_cut_before_audio"));
+                        const auto emptySound = emptyKitJson.getSiblingFile ("kick.wav");
+                        const auto headerOnly = firstBytes (plainWav, 44);
+                        const bool wrote = emptySound.replaceWithData (headerOnly.getData(), headerOnly.getSize());
+                        auto quiet = makeProcessor ({});
+                        juce::String kitError;
+                        const bool loaded = quiet->loadKit (emptyKitJson, kitError);
+                        const auto* kick = loaded ? quiet->currentKit()->partForNote (36) : nullptr;
+                        const bool emptyKick = kick != nullptr && kick->samples.size() == 1 && kick->samples[0].buffer.getNumSamples() == 0;
+                        prepare (*quiet, stereo, allAux);
+                        const auto played = render (*quiet, { { 16, 36, 127 }, { 700, 36, 40 }, { 1500, 36, 1 } }, 4096);
+                        bool silent = true;
+                        for (int ch = 0; ch < played.getNumChannels(); ++ch)
+                            for (int i = 0; i < played.getNumSamples(); ++i)
+                                silent = silent && juce::exactlyEqual (played.getSample (ch, i), 0.0f); // 数でない値も、ここで外れる
+                        quiet->setStemFile (emptySound);
+                        pumpUntil ([&quiet] { return ! quiet->stemLoading(); });
+                        std::vector<double> monoSamples;
+                        int monoRate = 0;
+                        juce::String monoError;
+                        const bool readForAnalysis = drum::readMono (emptySound, monoSamples, monoRate, monoError);
+                        const auto want = drum::utf8 ("音が入っていない");
+                        check (wrote && emptyKick && silent && quiet->stemAudio() == nullptr && quiet->stemMessage().contains (want)
+                                   && ! readForAnalysis && monoError.contains (want),
+                               "音の塊の頭で切れた WAV（音が 1 バイトも無い）は、キットでは、空の音になって、鳴らしても何も出ない。プレビューと解析は、"
+                               "「音が入っていない」と断る" + std::string (wrote && emptyKick ? "" : "（キット: ") + (wrote && emptyKick ? "" : text (kitError) + "）"));
+                    }
+                }
 
                 // (5) つなぎ合わせた OGG: 途中で、チャンネル数かサンプリング周波数が変わるものは、断る（JUCE の読み手は、チャンネル数が
                 // 減ると、無いチャンネルの場所を読んで、落ちる）。同じ形のものをつないだファイルと、WAV の入れ物の中の OGG は、読む

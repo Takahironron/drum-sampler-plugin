@@ -15,12 +15,18 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
     python pipeline_parity.py run   作業フォルダ --tool <AnalyzeStem の実行ファイル>     # 上の 3 つを続けて行う
     python pipeline_parity.py time  作業フォルダ --tool <AnalyzeStem の実行ファイル> [--seconds 180] [--limit 60]     # 所要時間を測る
 
-- 検査用のステムは合成音の 7 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
+- 検査用のステムは合成音の 11 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
   32 kHz モノラルの 32 bit の整数（ここまで WAV）、44.1 kHz ステレオの 16 bit の FLAC。
   整数の形式も、Python（libsndfile）と C++（JUCE で整数のまま読んで 2^31 で割る）は同じ値を読む。
   6 本目は、小さい音（−32 dBFS）のステムで、json に `input_level` を足したモデルの写しで解析する（採譜の前に入力の音量をそろえる経路。
   2026-12-20。キットの音は、元の音量のまま切り出される）。
   7 本目は、json の `features` に `log_scale` を足したモデルの写しで解析する（対数メルの床の高さ。v7 からのモデルの形。2026-12-23）。
+  8〜11 本目は、書いた後で、ファイルのバイト列に手を入れたもの（2026-12-26。`SHAPED_STEMS`）: 8 本目（24 bit の WAV）と 9 本目
+  （16 bit・ステレオの AIFF）は、DAW が書くような付属の塊（WAV は bext・iXML・LIST・cue・smpl・inst、AIFF は NAME・MARK・COMT・INST・
+  ANNO）を、音の塊の前と後ろに足したもの（C++ は、付属の塊を、JUCE の読み手に見せずに読む。音の始まる位置が 1 バイトでも
+  ずれれば、結果が変わる）。10 本目は、長さを書かずに流しながら書いた WAV（ffmpeg がパイプに書く形: RIFF とデータの長さの欄が
+  0xFFFFFFFF）、11 本目は、音の塊の途中（コマの途中）で切れた WAV。Python（libsndfile）も C++ も、ファイルにある分だけ読む
+  （`plugin/Source/AudioFileChecks.h` の 4 と 7）。
 - 断るステムが 2 本: 数でない値（NaN、無限大）の入った 32 bit 浮動小数点の WAV（書き出しに失敗した音）と、桁外れに大きい値
   （絶対値が 1000 を超える値）の入った 32 bit 浮動小数点の WAV。Python（`load_mono`）も C++（`readMono`）も、読む所で、同じ数を
   数えて断り、結果のフォルダを作らない（`run` だけが確かめる。2026-12-25。そのまま解析すると、C++ は、数でない値では、エラー無しで、
@@ -42,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import struct
 import sys
 import time
 from pathlib import Path
@@ -64,6 +71,18 @@ SYNTH_STEMS = (("mono_44100", "PCM_16", 16.0, "wav"), ("stereo_48000", "PCM_24",
 LEVEL_STEM = ("quiet_mono_44100", "mono_44100", "PCM_24", 8.0, "wav", 0.05)
 # 対数メルの床の高さの経路のステム（同じ形）。モデルは、json の features に log_scale を足した写し
 SCALE_STEM = ("wide_stereo_48000", "stereo_48000", "PCM_16", 8.0, "wav", 0.3)
+# 形に手を入れたステム: (名前, 元にする形, 形式, 秒, ファイルの種類, 手の入れ方)。音は、ふつうの合成のステム。soundfile で書いた後、
+# ファイルのバイト列に手を入れる（`reshape_audio_file`）
+# - tagged: 付属の塊を、音の塊の前と後ろに足す。C++ は、付属の塊を、JUCE の読み手に見せずに読む（`AudioFileChecks.h` の 4）
+# - streamed: 長さを書かずに流しながら書いた WAV（ffmpeg がパイプに書く形: RIFF とデータの長さの欄が 0xFFFFFFFF）
+# - cut: 音の塊の途中（頭から 6 割のコマと、次のコマの 4 バイト）で切れた WAV
+#   streamed と cut は、Python（libsndfile）も C++ も、ファイルにある分だけ読む（`AudioFileChecks.h` の 7）
+SHAPED_STEMS = (("tagged_mono_44100", "mono_44100", "PCM_24", 8.0, "wav", "tagged"),
+                ("tagged_stereo_44100", "stereo_44100", "PCM_16", 8.0, "aiff", "tagged"),
+                ("streamed_mono_44100", "mono_44100", "PCM_16", 8.0, "wav", "streamed"),
+                ("cut_stereo_48000", "stereo_48000", "PCM_24", 8.0, "wav", "cut"))
+SHAPE_NOTES = {"tagged": "付属の塊つき", "streamed": "長さの欄が 0xFFFFFFFF（流しながら書いた形）", "cut": "コマの途中で切れたファイル"}
+CUT_KEEPS = 0.6  # 切れたファイルに残すコマの割合
 # 断るステム: 名前、元にする合成のステム、秒、断る文に入る言葉、数。数えるのは、チャンネルごとの値（Python も C++ も）
 # - 数でない値: 左に NaN を 2 個、右に無限大を 1 個、置く
 # - 桁外れに大きい値: 左に 1000.5 と −2.0e30、右に 1.0e6 を 2 個、置く。断らない値（999.5 と、ちょうど 1000）も、1 個ずつ置く
@@ -75,6 +94,71 @@ REFUSED_MODEL_NAME = "uint8_output"
 REFUSED_MODEL_BASE64 = ("CAgSADqyAQoyCgNtZWwSAW0iClJlZHVjZU1lYW4qCwoEYXhlc0ACoAEHKg8KCGtlZXBkaW1zGAGgAQIKIQoBbQoBbQoBbRIBYyIGQ29uY2F0KgsKBGF4aXMYAqABAgob"
                         "CgFjEgVwcm9icyIEQ2FzdCoJCgJ0bxgCoAECEgFnWhsKA21lbBIUChIIARIOCgIIAQoDEgFUCgMSAU1iHAoFcHJvYnMSEwoRCAISDQoCCAEKAxIBVAoCCANCBAoAEA0=")
 REFUSED_MODEL_TEXT = "単精度の浮動小数点ではない"
+
+
+def _chunk(name: bytes, body: bytes, big_endian: bool = False) -> bytes:
+    """塊を 1 つ（名前、長さ、中身。中身が奇数バイトなら、0 を 1 つ足す）。AIFF は、長さを、上位のバイトから書く。"""
+    return name + struct.pack(">I" if big_endian else "<I", len(body)) + body + (b"\0" if len(body) % 2 else b"")
+
+
+def metadata_chunks(aiff: bool) -> tuple[bytes, bytes]:
+    """音の塊の前と後ろに足す、付属の塊（DAW が書くものの、小さい見本。中身は、正しい形）。"""
+    if aiff:
+        def pstring(text: bytes) -> bytes:
+            out = bytes([len(text)]) + text
+            return out + (b"\0" if len(out) % 2 else b"")
+
+        mark = struct.pack(">H", 2) + struct.pack(">HI", 1, 44100) + pstring(b"start") + struct.pack(">HI", 2, 132300) + pstring("サビ".encode("utf-8"))
+        comt = struct.pack(">H", 1) + struct.pack(">IHH", 3900000000, 1, 12) + b"comment here"
+        inst = struct.pack(">bbbbbbh", 60, 0, 0, 127, 1, 127, 0) + struct.pack(">hHH", 1, 1, 2) + struct.pack(">hHH", 0, 0, 0)
+        before = _chunk(b"NAME", "ドラムのステム".encode("utf-8"), True) + _chunk(b"MARK", mark, True) + _chunk(b"COMT", comt, True)
+        return before, _chunk(b"INST", inst, True) + _chunk(b"ANNO", b"note!", True)
+
+    def field(text: bytes, size: int) -> bytes:
+        return text[:size].ljust(size, b"\0")
+
+    bext = (field(b"drum stem export", 256) + field(b"SomeDAW", 32) + field(b"REF0001", 32) + field(b"2026-12-26", 10) + field(b"00:00:00", 8)
+            + struct.pack("<IIH", 123456, 0, 2) + bytes(64) + struct.pack("<hhhhh", -2300, 700, -100, -1800, -900) + bytes(180)
+            + b"A=PCM,F=44100,W=24,M=mono,T=SomeDAW\r\n")
+    ixml = ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<BWFXML><IXML_VERSION>1.61</IXML_VERSION><PROJECT>ドラムの曲</PROJECT>"
+            "<NOTE>スネアのステム &amp; そのほか</NOTE><TRACK_LIST><TRACK_COUNT>1</TRACK_COUNT><TRACK><CHANNEL_INDEX>1</CHANNEL_INDEX>"
+            "<NAME>Drums</NAME></TRACK></TRACK_LIST></BWFXML>\n").encode("utf-8")
+    info = b"INFO" + _chunk(b"INAM", "題名\0".encode("utf-8")) + _chunk(b"IART", b"artist\0") + _chunk(b"ISFT", b"SomeDAW 1.0\0")
+    cue = struct.pack("<I", 2) + b"".join(struct.pack("<II4sIII", i + 1, at, b"data", 0, 0, at) for i, at in enumerate((44100, 132300)))
+    adtl = b"adtl" + _chunk(b"labl", struct.pack("<I", 1) + "Aメロ\0".encode("utf-8")) + _chunk(b"note", struct.pack("<I", 2) + b"fill here\0")
+    smpl = struct.pack("<9I", 0, 0, 22676, 60, 0, 0, 0, 1, 0) + struct.pack("<6I", 0, 0, 1000, 200000, 0, 0)
+    before = _chunk(b"bext", bext) + _chunk(b"iXML", ixml) + _chunk(b"LIST", info)
+    return before, _chunk(b"cue ", cue) + _chunk(b"LIST", adtl) + _chunk(b"smpl", smpl) + _chunk(b"inst", bytes([60, 0, 0, 0, 127, 1, 127]))
+
+
+def reshape_audio_file(path: Path, how: str, frame_bytes: int, keep_frames: int) -> None:
+    """soundfile で書いた WAV・AIFF のバイト列に、手を入れる（`SHAPED_STEMS` の「手の入れ方」）。
+    `frame_bytes` は 1 コマのバイト数、`keep_frames` は、切れたファイル（cut）に残すコマの数。"""
+    raw = path.read_bytes()
+    aiff = raw[:4] == b"FORM"
+    if raw[:4] not in (b"RIFF", b"FORM"):
+        raise ValueError(f"{path.name}: WAV でも AIFF でもない")
+    size = ">I" if aiff else "<I"
+    at, length = 12, 0
+    while at + 8 <= len(raw):  # 音の塊を探す
+        length = struct.unpack(size, raw[at + 4:at + 8])[0]
+        if raw[at:at + 4] == (b"SSND" if aiff else b"data"):
+            break
+        at += 8 + length + (length & 1)
+    else:
+        raise ValueError(f"{path.name}: 音の塊が無い")
+    end = at + 8 + length + (length & 1)
+    if how == "tagged":
+        before, after = metadata_chunks(aiff)
+        body = raw[12:at] + before + raw[at:end] + raw[end:] + after
+        raw = raw[:4] + struct.pack(size, 4 + len(body)) + raw[8:12] + body
+    elif how == "streamed" and not aiff and end == len(raw):
+        raw = raw[:4] + b"\xff\xff\xff\xff" + raw[8:at + 4] + b"\xff\xff\xff\xff" + raw[at + 8:]
+    elif how == "cut" and not aiff and at + 8 + (keep_frames + 1) * frame_bytes <= end:
+        raw = raw[:at + 8 + keep_frames * frame_bytes + 4]
+    else:
+        raise ValueError(f"{path.name}: この形のファイルには、{how} の手を入れられない")
+    path.write_bytes(raw)
 
 
 def python_reference(wav: Path, model: Path, out_dir: Path) -> dict:
@@ -118,6 +202,20 @@ def cmd_make(work: Path, model: Path, seed: int, stems_dir: Path | None, max_ste
         return 1
     stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1]), "model": str(wide),
                   "model_note": "対数メルの床を変えたモデル（json の features.log_scale）"})
+    # 形に手を入れたステム（付属の塊つき、流しながら書いた WAV、途中で切れた WAV）。Python の読む音が、手を入れる前の音
+    # （切れたファイルは、その頭）と同じことを、先に確かめる
+    for i, (name, base, subtype, seconds, ext, how) in enumerate(SHAPED_STEMS):
+        x, sr = make_stem(base, seconds, seed + 155 + 10 * i)
+        file = folder / f"{name}.{ext}"
+        sf.write(file, x, sr, subtype=subtype)
+        plain, _ = sf.read(str(file), dtype="float64", always_2d=True)
+        keep = int(CUT_KEEPS * len(plain)) if how == "cut" else len(plain)
+        reshape_audio_file(file, how, int(x.shape[1]) * {"PCM_16": 2, "PCM_24": 3}[subtype], keep)
+        got, _ = sf.read(str(file), dtype="float64", always_2d=True)
+        if got.shape != plain[:keep].shape or not np.array_equal(got, plain[:keep]):
+            print(f"{name}: Python の読む音が、手を入れる前の音（頭の {keep} コマ）と違う（読んだのは {len(got)} コマ）")
+            return 1
+        stems.append({"name": name, "file": f"{name}.{ext}", "subtype": subtype, "channels": int(x.shape[1]), "note": SHAPE_NOTES[how]})
     if stems_dir is not None:  # 本物の録音（評価用のステムのフォルダ）。頭から切って、元と同じ形式で書く
         for d in sorted(p for p in stems_dir.iterdir() if (p / "drums.wav").exists())[:max_stems]:
             subtype = sf.info(str(d / "drums.wav")).subtype
@@ -194,7 +292,7 @@ def compare(work: Path, stem: dict) -> tuple[bool, str]:
     name = stem["name"]
     py_dir, cpp_dir = work / SUBFOLDER / f"python_{name}", work / SUBFOLDER / f"cpp_{name}"
     lines = [f"{stem['file']}: {stem['seconds']:.1f} 秒、{stem['sr']} Hz、{stem['channels']} ch、{stem['subtype']}"
-             + (f"、{stem.get('model_note') or 'モデルの写し'}" if stem.get("model") else "")]
+             + (f"、{stem.get('model_note') or 'モデルの写し'}" if stem.get("model") else "") + (f"、{stem['note']}" if stem.get("note") else "")]
     problems: list[str] = []
     for found, line in (compare_kit_folders(py_dir, cpp_dir), compare_result_files(py_dir, cpp_dir)):
         problems += found

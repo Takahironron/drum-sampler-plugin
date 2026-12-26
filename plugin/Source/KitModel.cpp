@@ -165,7 +165,7 @@ namespace kit
                     const auto rel = files[i].toString();
                     const auto file = dir.getChildFile (rel);
                     // 音声ファイルは、ここを通して開く（付属の塊を読み手に読ませない、ビット数とヘッダーの言う形を、確保の前に確かめる。
-                    // AudioFileChecks.h の 2〜5）
+                    // ヘッダーの言う長さがファイルより長ければ、ファイルにある分だけ読む。AudioFileChecks.h の 2〜7）
                     auto opened = drum::openAudioFile (file, maxSoundSeconds);
                     if (opened.reader == nullptr || opened.reader->numChannels == 0)
                     {

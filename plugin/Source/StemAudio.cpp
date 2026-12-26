@@ -15,7 +15,7 @@ namespace drum
     {
         error = {};
         // 音声ファイルは、ここを通して開く（付属の塊を読み手に読ませない、ビット数とヘッダーの言う形を、確保の前に確かめる。
-        // 長すぎるファイルも、ここで断る。AudioFileChecks.h の 2〜5）
+        // 長すぎるファイルも、ここで断る。ヘッダーの言う長さがファイルより長ければ、ファイルにある分だけ読む。AudioFileChecks.h の 2〜7）
         auto opened = openAudioFile (file, maxStemSeconds);
         if (opened.reader == nullptr)
         {

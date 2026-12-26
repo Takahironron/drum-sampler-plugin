@@ -25,7 +25,8 @@
 // 3. 壊れたヘッダー
 // 壊れたファイル（途中で切れた、何バイトか化けた）は、ヘッダーが、桁外れのチャンネル数や長さを言うことがある。JUCE の読み手は、
 // それを、そのまま返す: WAV のチャンネル数 32768 以上は、負の数を符号なしに直した値（40 億あまり）になり、長さは、ファイルの
-// 大きさと突き合わせない（「データは 4 GB」と書いた 1 KB のファイルは、長さ 20 億サンプルの音になる）。そのまま確保すると、
+// 大きさと突き合わせない（「データは 4 GB」と書いた 1 KB のファイルは、長さ 20 億サンプルの音になる。長さは、下の 7 で、
+// ファイルにある分に詰める）。そのまま確保すると、
 // 負の長さの確保（メモリを壊す）か、数 GB の確保（std::bad_alloc。受け止めないと、DAW ごと落ちる）になる
 // （2026-12-25 に、壊したファイルを 1,000 通りあまり読ませて確かめた。キットの音を読む所が、守られていなかった）。
 // なので、音声ファイルを読む 3 か所とも、確保の前に `audioShapeProblem` で確かめる（`openAudioFile` の中）。確保に失敗した
@@ -60,6 +61,16 @@
 // WAV・AIFF・FLAC・OGG だけなので、OS の読み手に行くのは、手で書いた kit.json や、保存した状態の中の場所だけ。OS の読み手は、
 // クラウド（Linux）では試せず、Python の参照実装（libsndfile）とも、読んだ値が合わない。なので、`openAudioFile` は、
 // ここで確かめた 4 つの形式の読み手だけを使う（どの OS でも、同じファイルを、同じ読み手で読む）。
+//
+// 7. ヘッダーの言う音の長さが、ファイルにある分より長い WAV・AIFF は、ファイルにある分だけ読む
+// 長さを書かずに流しながら書いた WAV は、長さの欄が埋まっていない（ffmpeg がパイプに書いた WAV は、RIFF とデータの長さが
+// 0xFFFFFFFF ＝ 16 bit・モノラル・44.1 kHz で 811 分と読める）。途中で切れたファイルも、ヘッダーの言う長さの方が長い。JUCE の
+// 読み手は、長さを、ファイルの大きさと突き合わせないので（上の 3）、前は、8 秒の音を「長すぎる」と断り、切れたファイルは、
+// 無い所を無音として読んでいた（2026-12-26 に確かめた）。Python の参照実装（libsndfile）は、ファイルにある分だけ読む。
+// なので、`scanAudioFile` が、音の最初のバイトの位置（読み手が、そこから読む位置）を覚えて、`openAudioFile` が、読み手の言う
+// 長さを、「（ファイルの大きさ − その位置）÷ 1 コマのバイト数」（端数は切り捨て）まで詰める。libsndfile と同じ数になる
+// （WAV・AIFF の、切れたファイルと、長さの欄を大きくしたファイルの 11 通りで確かめた）。詰めるだけで、伸ばさない
+// （長さの欄が 0 のファイルは、どちらも、空の音として読む）。ヘッダーの言う長さが正しいファイルは、何も変わらない。
 #pragma once
 
 #include "Text.h"
@@ -197,6 +208,7 @@ namespace drum
         std::vector<juce::int64> hidden;                   // 読み手に見せない塊の、名前（4 バイト）の位置。小さい順
         std::array<char, 4> hiddenAs { { 0, 0, 0, 0 } };   // その位置に、代わりに見せる名前
         bool oggInside = false;                            // WAV の入れ物の中の OGG（WAV の読み手が、OGG の読み手に渡す）
+        juce::int64 audioStart = -1;                       // 音の最初のバイトの位置（読み手が、そこから読む。上の 7）。音の塊が無ければ、負
     };
 
     /** ファイルを読む流れ。`AudioFileScan::hidden` の位置の 4 バイトだけ、`hiddenAs` に見せる（上の 4）。ほかは、ファイルのまま。 */
@@ -342,6 +354,7 @@ namespace drum
                 }
                 else if (type == tag ("data"))
                 {
+                    scan.audioStart = in.getPosition(); // 読み手は、データの塊を見るたびに、ここを、音の始まりにする
                     if (rf64 && rf64DataLength > 0)
                         chunkEnd = in.getPosition() + rf64DataLength + (rf64DataLength & 1);
                 }
@@ -414,6 +427,8 @@ namespace drum
                 else if (type == tag ("SSND"))
                 {
                     gotData = true;
+                    const juce::int64 offset = in.readIntBigEndian(); // 符号つき（読み手と同じ）
+                    scan.audioStart = in.getPosition() + 4 + offset;  // 読み手の、音の始まり（offset の後の 4 バイトは、区切りの大きさ）
                 }
                 else if (isOneOf (type, { "MARK", "COMT", "INST", "cate" }))
                 {
@@ -458,6 +473,7 @@ namespace drum
             scan.problem = walkAudioChunks (in, found);
             scan.hiddenAs = found.hiddenAs;
             scan.oggInside = found.oggInside;
+            scan.audioStart = found.audioStart;
             if (scan.problem.isNotEmpty() || found.hidden.empty())
                 return scan;
             scan.hidden.insert (scan.hidden.end(), found.hidden.begin(), found.hidden.end());
@@ -510,6 +526,19 @@ namespace drum
         return {};
     }
 
+    /** WAV・AIFF の読み手の言う長さが、ファイルにある分（`fileBytes` バイトのファイルの、音の最初のバイトから終わりまで）より
+        長ければ、ファイルにある分に詰める（上の 7）。1 コマのバイト数は、読み手と同じ数え方（チャンネル数 × ビット数 ÷ 8）。
+        音の塊の無いファイルと、長さが負のファイル（`audioShapeProblem` が断る）には、何もしない。 */
+    inline void limitLengthToFile (juce::AudioFormatReader& reader, const AudioFileScan& scan, juce::int64 fileBytes) noexcept
+    {
+        const juce::int64 frameBytes = static_cast<juce::int64> (reader.numChannels) * static_cast<juce::int64> (reader.bitsPerSample) / 8;
+        if (scan.audioStart < 0 || frameBytes <= 0)
+            return;
+        const juce::int64 available = fileBytes > scan.audioStart ? (fileBytes - scan.audioStart) / frameBytes : 0;
+        if (reader.lengthInSamples > available)
+            reader.lengthInSamples = available;
+    }
+
     /** `openAudioFile` の答え。 */
     struct OpenedAudioFile
     {
@@ -517,10 +546,11 @@ namespace drum
         juce::String problem; // 開けなかった理由（後ろに、ファイルの場所を続ける）。空なら、どの形式の読み手も、開けなかった
     };
 
-    /** 音声ファイルを開く。音声ファイルを読む所は、ここを通る（上の 2〜6 の守りを、全部通す）。
+    /** 音声ファイルを開く。音声ファイルを読む所は、ここを通る（上の 2〜7 の守りを、全部通す）。
         形式の選び方は、JUCE の `AudioFormatManager::createReaderFor (const File&)` と同じ（ファイルの名前の終わりで選んで、
         その形式の読み手に、ファイルの頭から読ませる）。ただし、形式は、WAV・AIFF・FLAC・OGG の 4 つだけ（上の 6）。
-        開けたときは、読み手の言う形が `audioShapeProblem` を通っている（`maxSeconds` は、長さの上限）。 */
+        開けたときは、読み手の言う形が `audioShapeProblem` を通っている（`maxSeconds` は、長さの上限）。WAV・AIFF の長さ
+        （読み手の `lengthInSamples`）は、ファイルにある分に詰めてある（上の 7）。 */
     inline OpenedAudioFile openAudioFile (const juce::File& file, double maxSeconds)
     {
         OpenedAudioFile opened;
@@ -558,7 +588,12 @@ namespace drum
             if (stream != nullptr)
                 opened.reader.reset (format->createReaderFor (stream.release(), true)); // 開けなければ、読み手の側が、流れを消す
             if (opened.reader != nullptr)
+            {
+                // WAV・AIFF の読み手（WAV の入れ物の中の OGG は、OGG の読み手）: 長さを、ファイルにある分に詰める（上の 7）
+                if ((format == &wav || format == &aiff) && ! scan.oggInside)
+                    limitLengthToFile (*opened.reader, scan, file.getSize());
                 break;
+            }
         }
         if (opened.reader == nullptr)
             return opened;
