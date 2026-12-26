@@ -18,6 +18,8 @@
 //   6. 採譜の段（間引き、対数メル）の途中でも、中止が効く（進み具合の関数が false を返したら、そこで止まる）
 //   7. 2 つのプラグインが、同時に解析しても（DAW で、2 つのトラックのプラグインで、続けて「解析」を押した場面）、どちらも終わり、
 //      結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ（ONNX Runtime と、その読み込みの状態は、プロセスに 1 つ）
+//   8. 2 つのプラグインが解析している間に、片方の解析を中止しても、片方のプロセッサーを壊しても（DAW で、片方のプラグインを
+//      トラックから外した場面）、残った方の解析は、最後まで進んで、結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ
 //   5. （`--check-settings`）選んだ採譜モデルの場所（日本語の入ったパス）を、別のプロセッサーも読める。先に作ってあった
 //      プロセッサーも、まだ選んでいなければ読み直す
 //
@@ -404,6 +406,66 @@ namespace
             const auto differenceSecond = folderDifference (job1, job7b, skip);
             check (differenceFirst.empty() && differenceSecond.empty(),
                    "結果は、2 つとも、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ " + differenceFirst + " " + differenceSecond);
+        }
+
+        std::cout << "8. 2 つのプラグインが解析している間に、片方を中止する・閉じる" << std::endl;
+        for (const bool close : { false, true })
+        {
+            // DAW で、片方の解析を中止する（close が false）、片方のプラグインをトラックから外す（true）場面。止める合図は、
+            // プラグインごと。残った方の解析は、そのまま最後まで進んで、結果は、1 つずつ解析したとき（1 の job1）と、バイト単位で同じはず
+            const std::string scene = close ? "閉じる: " : "中止する: ";
+            auto leaving = std::make_unique<DrumSamplerAudioProcessor>();
+            DrumSamplerAudioProcessor staying;
+            for (auto* p : { leaving.get(), &staying })
+            {
+                p->setRateAndBufferSizeDetails (44100.0, 512);
+                p->prepareToPlay (44100.0, 512);
+            }
+            auto audioLeaving = std::make_unique<AudioRunner> (*leaving);
+            AudioRunner audioStaying (staying);
+            const auto jobLeaving = work.getChildFile (close ? "job8_closed" : "job8_cancelled");
+            const auto jobStaying = work.getChildFile (close ? "job8_beside_closed" : "job8_beside_cancelled");
+            juce::String errorLeaving, errorStaying;
+            const bool startedLeaving = leaving->startAnalysis (stem, model, jobLeaving, errorLeaving);
+            const bool startedStaying = staying.startAnalysis (stem, model, jobStaying, errorStaying);
+            check (startedLeaving && startedStaying, scene + "2 つとも始められる " + text (errorLeaving) + text (errorStaying));
+            const bool reachedTogether = pumpUntil ([&]
+            {
+                const auto statusLeaving = leaving->analysisStatus();
+                const auto statusStaying = staying.analysisStatus();
+                return ! statusLeaving.running || ! statusStaying.running
+                       || (statusLeaving.stage == drum::AnalysisStage::separating && statusStaying.stage == drum::AnalysisStage::separating);
+            }, 300.0);
+            check (reachedTogether && leaving->analysisStatus().running && staying.analysisStatus().running,
+                   scene + "2 つとも、パート分けの途中まで進む");
+            const double leaveAt = nowSeconds();
+            bool left = false;
+            if (close)
+            {
+                audioLeaving.reset(); // DAW は、音の処理を止めてから、プラグインを壊す
+                leaving.reset();
+                left = true;
+            }
+            else
+            {
+                leaving->cancelAnalysis();
+                left = pumpUntil ([&] { return ! leaving->analysisStatus().running; }, 60.0)
+                       && leaving->analysisMessage().startsWith (drum::utf8 ("解析を中止した"));
+            }
+            const double leaveSeconds = nowSeconds() - leaveAt;
+            const bool stayingWasRunning = staying.analysisStatus().running;
+            check (left && leaveSeconds < 15.0, scene + "片方は、すぐ止まる（" + number (leaveSeconds, 2) + " 秒）");
+            const bool finished8 = pumpUntil ([&] { return ! staying.analysisStatus().running; }, 900.0);
+            const bool loaded8 = finished8 && staying.currentKitFile() == jobStaying.getChildFile ("kit.json");
+            check (loaded8, scene + "残った方は、最後まで進んで、自分の結果のキットを読み込む（片方が止まった時、残った方は、"
+                                + (stayingWasRunning ? "まだ解析の途中" : "もう終わっていた") + "）"
+                                + (loaded8 ? std::string() : " 知らせ: " + text (staying.analysisMessage())));
+            const juce::StringArray skip { "analysis.json" };
+            const auto difference = folderDifference (work.getChildFile ("job1"), jobStaying, skip);
+            check (difference.empty(), scene + "残った方の結果は、1 つずつ解析したとき（1 の結果）と、バイト単位で同じ " + difference);
+            check (! jobLeaving.getChildFile ("kit.json").exists() && (close || leaving->currentKitFile() != jobLeaving.getChildFile ("kit.json")),
+                   scene + "止めた方の結果のフォルダは、できない");
+            pumpFor (0.3); // 壊した後に、残っていた知らせが届いても落ちない
         }
 
         if (checkSettings)
