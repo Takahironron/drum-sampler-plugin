@@ -14,6 +14,8 @@ pip install --index-url https://download.pytorch.org/whl/cpu torch
 pip install -r analysis/requirements-ml.txt
 ```
 
+**結果をファイルに残すときは、`--out` を使う**（どの道具も、UTF-8 で書く）。日本語の Windows で、出力を `>` やパイプ（`| Tee-Object` など）に向けると、Python は、PC の文字コード（cp932）で書く。cp932 に無い字（表の「—」、外国語の曲名など）は、`\u2014` の形になる（2026-12-26 までは、その字の所で、`UnicodeEncodeError` で止まっていた ＝ `sweep_transcription.py` を `--out` なしで走らせると、計算を全部終えた後、表を書く所で止まって、何も残らなかった。`drumeval` を import すると、止まらない設定になる ＝ `drumeval/console.py`。クラウドで、`PYTHONIOENCODING=cp932` を付けて確かめた。Windows の実物では、見ていない）。画面にそのまま出すときは、前から、止まらない（Python は、Windows の画面には、文字コードに依らない書き方をする ＝ Python の決まり。PEP 528）。
+
 ## 採点スクリプト
 
 | スクリプト | 指標 | 使い方 |
