@@ -396,3 +396,69 @@ def test_open_hihat_outcomes_needs_fine_labels():
     assert open_hihat_outcomes([Hit(1.0, "hihat", 90), Hit(2.0, "hihat_closed", 90), Hit(3.0, "hihat_pedal", 90)], [Hit(1.0, "cymbal", 80)]) == zero
     # 正解のオープンのハイハットが、全部、正解のシンバルと同じ位置: 数える打が無い
     assert open_hihat_outcomes([Hit(1.0, "hihat_open", 90), Hit(1.0, "crash", 90)], [Hit(1.0, "cymbal", 80)]) == zero
+
+
+# ---------------------------------------------------------------------------
+# 打の時刻の正しさ（MIDI にする打の時刻を、正解の時刻と比べる）
+# ---------------------------------------------------------------------------
+
+def test_time_errors_are_estimate_minus_truth_in_truth_time_order():
+    """誤差は、推定の時刻 − 正解の時刻（正なら、遅い）。返る順は、正解の時刻の順（推定の打の並びには、よらない）。細かい種類は、粗い種類にまとめる。"""
+    from drumeval.metrics import hit_time_errors
+
+    times = 0.3 + 0.5 * np.arange(8)
+    offsets = np.array([0.001, -0.012, 0.0, 0.004, -0.006, 0.011, -0.002, 0.007])
+    ref = [Hit(float(t), "hihat_closed" if k % 2 else "hihat_open", 100) for k, t in enumerate(times)]
+    order = [5, 0, 7, 2, 4, 1, 6, 3]
+    est = [Hit(float(times[k] + offsets[k]), "hihat", 80) for k in order]
+    errs = hit_time_errors(ref, est)
+    assert set(errs) == {"hihat"} and np.allclose(errs["hihat"], offsets, atol=1e-12)
+    # 入力は、1 回しか読めないもの（ジェネレーター）でもよい
+    assert np.allclose(hit_time_errors((h for h in ref), (h for h in est))["hihat"], offsets, atol=1e-12)
+
+
+def test_time_errors_keep_the_constant_shift_of_a_class():
+    """その種類の打が、まとめて早い（か遅い）分は、引かない（見たいのは、それ）。種類ごとの一定のずれは、差の中央値。"""
+    from drumeval.metrics import TIME_OFF_SEC, TIME_SHIFT_SEC, hit_time_errors
+
+    times = 0.2 + 0.4 * np.arange(12)
+    ref = [Hit(float(t), "kick", 100) for t in times] + [Hit(float(t + 0.2), "hihat_closed", 90) for t in times]
+    est = [Hit(float(t + 0.001), "kick", 100) for t in times] + [Hit(float(t + 0.2 - 0.012), "hihat", 90) for t in times]
+    errs = hit_time_errors(ref, est)
+    assert abs(float(np.median(errs["kick"])) - 0.001) < 1e-9 and abs(float(np.median(errs["hihat"])) + 0.012) < 1e-9
+    assert int(np.sum(np.abs(errs["kick"]) > TIME_OFF_SEC[0])) == 0
+    assert int(np.sum(np.abs(errs["hihat"]) > TIME_OFF_SEC[0])) == 12 and int(np.sum(np.abs(errs["hihat"]) > TIME_OFF_SEC[1])) == 12
+    assert abs(float(np.median(errs["hihat"]))) > TIME_SHIFT_SEC > abs(float(np.median(errs["kick"])))
+
+
+def test_time_errors_compare_only_matched_hits_of_the_same_class():
+    """比べるのは、同じ種類で、30 ms 以内の打を、1 対 1 で対応させたものだけ。余分な打、取りこぼした打、ほかの種類の打は、入らない。"""
+    from drumeval.metrics import LEVEL_MATCH_SEC, hit_time_errors
+
+    times = 0.5 + 0.5 * np.arange(8)
+    ref = [Hit(float(t), "snare", 100) for t in times]
+    est = [Hit(float(t + 0.002), "snare", 100) for t in times[:6]]  # 終わりの 2 打は、取りこぼし
+    est += [Hit(float(times[6] + 0.040), "snare", 100)]  # 40 ms 離れた打は、同じ打とみなさない
+    est += [Hit(float(times[7] + 0.001), "kick", 100)]  # ほかの種類の打は、対応させない
+    est += [Hit(0.25, "snare", 100), Hit(0.26, "snare", 100)]  # 余分な打
+    errs = hit_time_errors(ref, est)
+    assert set(errs) == {"snare"} and errs["snare"].size == 6 and np.allclose(errs["snare"], 0.002, atol=1e-12)
+    assert LEVEL_MATCH_SEC == 0.030
+    wide = hit_time_errors(ref, est, tolerance=0.05)["snare"]
+    assert wide.size == 7 and abs(wide[-1] - 0.040) < 1e-12
+    # 1 つの正解の打に、推定の打が 2 つあっても、対応は 1 つ
+    twice = hit_time_errors(ref, est + [Hit(float(times[0] + 0.010), "snare", 100)])["snare"]
+    assert twice.size == 6
+
+
+def test_time_errors_need_enough_hits():
+    """対応の付いた打が 5 つに満たない種類は、返さない（中央値が、決まらない）。打の無い種類も。"""
+    from drumeval.metrics import LEVEL_MIN_HITS, hit_time_errors
+
+    ref = [Hit(0.5 * k, "tom", 100) for k in range(1, 6)]
+    assert LEVEL_MIN_HITS == 5
+    assert hit_time_errors(ref, ref)["tom"].size == 5 and not np.any(hit_time_errors(ref, ref)["tom"])
+    assert hit_time_errors(ref[:4], ref[:4]) == {}
+    assert hit_time_errors(ref[:4], ref[:4], min_hits=4)["tom"].size == 4
+    assert hit_time_errors(ref, []) == {} and hit_time_errors([], ref) == {}
+    assert hit_time_errors(ref, [Hit(h.time, "cymbal", 100) for h in ref]) == {}

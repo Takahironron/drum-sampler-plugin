@@ -192,6 +192,42 @@ def test_sweep_tool_writes_tables(tmp_path):
     assert "- 「オープンのハイハットの位置」は、正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの" in md
 
 
+def test_sweep_tool_writes_json(tmp_path):
+    """`--json`: 表 2 の数を、JSON でも書く（モデルどうしを比べる `model_report.py` が読む）。表の数と、同じ値。"""
+    pytest.importorskip("onnxruntime")
+    import json
+
+    import sweep_transcription
+
+    stems = _stems(tmp_path)
+    out, js = tmp_path / "sweep.md", tmp_path / "sub" / "sweep.json"
+    assert sweep_transcription.main([str(MODEL), str(stems), "--out", str(out), "--json", str(js), "--conditions", "peak:-15", "--sweep-at", "gain:0"]) == 0
+    d = json.loads(js.read_text(encoding="utf-8"))
+    assert d["model"] == MODEL.stem and d["n_songs"] == 2 and d["n_true"] == 2 and d["input_level"] is None
+    assert list(d["conditions"]) == ["gain:0", "peak:-15"]  # 「そのまま」は、いつも入る
+    assert set(d["thresholds"]) == set(d["classes"])
+    # 曲ごとの音量と長さ（同じ演奏の、そのままの音量と、20 dB 小さい音）
+    assert sorted(d["levels"]) == ["s01", "s02"] and d["levels"]["s01"]["seconds"] == d["levels"]["s02"]["seconds"] > 1.0
+    for key in ("peak_db", "p95_db", "rms_db"):
+        assert d["levels"]["s01"][key] - d["levels"]["s02"][key] == pytest.approx(20.0, abs=0.02)
+    md = out.read_text(encoding="utf-8")
+    for cond, name in (("gain:0", "そのまま"), ("peak:-15", "peak:-15")):
+        c = d["conditions"][cond]
+        assert c["name"] == name
+        row = [x.strip() for x in next(line for line in md.splitlines() if line.startswith(f"| {name} |")).split("|")[1:-1]]
+        assert row[len(d["classes"]) + 1] == f"{c['m0_pooled']:.3f}" and row[len(d["classes"]) + 2] == f"{c['m0_per_song_mean']:.3f}"
+        for k, cls in enumerate(d["classes"]):
+            n = c["pooled"][cls]
+            assert n["ref"] > 0 and n["hit"] <= min(n["ref"], n["est"])
+            assert row[1 + k].startswith(f"{c['f'][cls]:.3f}")
+        # 曲ごとの数を足すと、全部の曲の数になる
+        assert sorted(c["songs"]) == ["s01", "s02"]
+        for cls in d["classes"]:
+            assert {k: sum(c["songs"][sid][cls][k] for sid in c["songs"]) for k in ("ref", "est", "hit")} == c["pooled"][cls]
+        # このモデルは、タムを出さず、正解に、オープンのハイハットも無い
+        assert c["tom_at_kick"] == {"at_kick": 0, "hits": 0} and c["open_hihat"]["hits"] == 0 and c["open_hihat_run"]["hits"] == 0
+
+
 def test_sweep_tally_counts_toms_at_kick_positions():
     """表 2 の最後の列: 採譜の打のうち、キックと同じ位置のタム。推定の打だけで数える（正解にもラベルにも、よらない）。"""
     import sweep_transcription

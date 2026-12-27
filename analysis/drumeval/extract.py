@@ -198,9 +198,56 @@ def _rise_strength(env: np.ndarray, rate: float) -> np.ndarray:
     return np.maximum(env - np.concatenate([np.zeros(lag), env[:-lag]]), 0.0)
 
 
+ONSET_RULES = ("valley", "first-rise")  # 立ち上がりの位置の決め方（`refine_onsets` の `onset_rule`）。プラグインは "valley"
+# "first-rise"（試し）で、「はっきりした上がり」とみなす、上がりの強さの下限（その種類の、いちばん強い上がりに対する割合）。
+# キックは、頭の小さい立ち上がり（ビーターの音）の後に、低い音の大きい山が来るので、低くする。ほかの種類は、打の手前の坂
+# （ほかの音のにじみ、分離の前ぶれ）を拾わないように、高くする（`docs/phase0/結果/2026-12-27_打点の時刻の精度.md`）
+FIRST_RISE_SHARE = {"kick": 0.15}
+FIRST_RISE_SHARE_DEFAULT = 0.25
+
+
+def parse_onset_rule(text: str) -> tuple[str, float | None]:
+    """`onset_rule` の書き方（"valley"、"first-rise"、"first-rise:0.2"）を、（決め方, 割合）に分ける。割合が無ければ None（種類ごとの既定）。"""
+    name, _, share = text.partition(":")
+    if name not in ONSET_RULES or (share and name != "first-rise"):
+        raise ValueError(f"立ち上がりの位置の決め方が分からない: {text!r}（{'、'.join(ONSET_RULES)}、first-rise:割合）")
+    if not share:
+        return name, None
+    value = float(share)
+    if not 0.0 < value <= 1.0:
+        raise ValueError(f"first-rise の割合は、0 より大きく 1 以下: {text!r}")
+    return name, value
+
+
+def _first_rise_position(tmpl: np.ndarray, k_lo: int, k_peak: int, rate: float, rise: float, share: float) -> tuple[int, float] | None:
+    """ひな形の、最初の「はっきりした上がり」の位置（試し。`refine_onsets` の `onset_rule="first-rise"`）。
+
+    上がりの強さ（2 ms 前との差）が、山までの間の最大の `share` 倍に、初めて届く点を探す。その 2 ms 手前の高さを「床」として、
+    床から山までの `rise` の高さを、そこから後ろへ見て、最初に超える位置。返すのは（超えた点, 前の点との間の補い ＝ −1〜0）。
+    床が平らな（打の手前に音の無い）ひな形では、"valley" と、ほぼ同じ位置になる。上がりが無いひな形では None。
+    """
+    lag = max(int(0.002 * rate), 1)
+    seg = tmpl[k_lo : k_peak + 1]
+    if seg.size <= lag + 1:
+        return None
+    rs = seg[lag:] - seg[:-lag]
+    top = float(rs.max())
+    if top <= 0.0:
+        return None
+    k = k_lo + int(np.argmax(rs >= share * top))  # 「はっきりした上がり」の始まり（届いた点の 2 ms 手前）
+    floor = float(tmpl[k])
+    level = floor + rise * (float(tmpl[k_peak]) - floor)
+    while k < k_peak and tmpl[k] < level:
+        k += 1
+    f = 0.0
+    if k > 0 and tmpl[k] > tmpl[k - 1]:
+        f = float(np.clip((level - tmpl[k - 1]) / (tmpl[k] - tmpl[k - 1]), 0.0, 1.0)) - 1.0
+    return k, f
+
+
 def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], search_sec: float = 0.02, iterations: int = 3,
                   rise: float = 0.1, post_sec: float = 0.02, shape: str = "rise", stay: float = 0.2,
-                  stats: dict | None = None) -> list[Hit]:
+                  stats: dict | None = None, onset_rule: str = "valley") -> list[Hit]:
     """各打の時刻を、そのパートの音の立ち上がりに合わせ直す（採譜の時刻は約 10 ms 刻みで、最大 1 フレームずれる）。
 
     種類ごとに「立ち上がりの形のひな形」を作り、各打をひな形との相互相関が最大になる位置へ動かす。
@@ -234,9 +281,23 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
     いると、包絡の次の山に合わせることがある（どちらも、音が打の途中から始まるステムでだけ起きる）。
 
     `stats`（空の dict を渡す）には、打ごとの `"corr"`（ひな形との相関の最大値、0〜1。合わせなかった打は None）を `hits` と同じ順で入れる。
+    `"rise_gap_ms"` には、ひな形を作れた種類ごとに、2 つの決め方（下の `onset_rule`）の、立ち上がりの位置の差（"first-rise" の
+    既定の割合での位置 − "valley" の位置。ms。正なら、"first-rise" の方が後ろ）を入れる。どちらの決め方で合わせた回でも、同じ値。
+    正解が要らない目安: 3 ms を超える種類は、"valley"（プラグイン）が、打を、その分だけ早く出している疑いがある（クラウドの標本の、
+    3 ms を超えた（曲 × 種類）の 9 割あまりで、"valley" の時刻が、正解から 3 ms を超えてずれていた。2026-12-27）。
+
+    `onset_rule`: 最後の、ひな形の立ち上がりの位置の決め方。既定の "valley" は、上の通り（プラグインと同じ。C++ と一致させてある）。
+    "valley" は、打の手前から音のあるパート（ライドの刻みの中のハイハット、曲から分けたステムの、分離のにじみ）で、手前のゆるい坂を
+    立ち上がりとみなして、その種類の打を、まとめて 4〜15 ms 早く出す（2026-12-27 に測った。種類の中では一定なので、プラグインの中の
+    再生では、位置は合う。書き出した MIDI と、キットの音の頭から立ち上がりまでの長さが、ずれる）。"first-rise" は、その試し
+    （`_first_rise_position`。`"first-rise:0.2"` の形で、割合を、全部の種類に同じ値にもできる）。**評価の道具だけの試しで、
+    プラグイン・`analyzer.analyze`・C++ には、入れていない**（`run_eval.py --onset-rule`）。変わるのは、種類ごとの一定の量だけ
+    （打ごとの合わせ方は、同じ）。
     """
+    rule_name, rule_share = parse_onset_rule(onset_rule)
     out = list(hits)
     corr_out: list[float | None] = [None] * len(hits)
+    gap_out: dict[str, float] = {}
     by_cls: dict[str, list[int]] = {}
     for i, h in enumerate(hits):
         by_cls.setdefault(to_coarse(h.cls), []).append(i)
@@ -358,6 +419,15 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
         f = 0.0
         if k > 0 and tmpl[k] > tmpl[k - 1]:  # しきい値を超える位置を、前の点との間で直線で補う
             f = float(np.clip((level - tmpl[k - 1]) / (tmpl[k] - tmpl[k - 1]), 0.0, 1.0)) - 1.0
+        if stats is not None:
+            # 2 つの決め方の、立ち上がりの位置の差（"first-rise" の既定の割合 − "valley"。ms）。正解が要らない目安（下の説明）
+            other = _first_rise_position(tmpl, k_lo, k_peak, rate, rise, FIRST_RISE_SHARE.get(cls, FIRST_RISE_SHARE_DEFAULT))
+            gap_out[cls] = 0.0 if other is None else float((other[0] + other[1]) - (k + f)) / rate * 1000.0
+        if rule_name == "first-rise":  # 試し: 最初の「はっきりした上がり」の位置（決まらないひな形では、上の "valley" のまま）
+            share = rule_share if rule_share is not None else FIRST_RISE_SHARE.get(cls, FIRST_RISE_SHARE_DEFAULT)
+            found = _first_rise_position(tmpl, k_lo, k_peak, rate, rise, share)
+            if found is not None:
+                k, f = found
         shift = k + f - pre
         for j, i in enumerate(idx):
             t = ((cur[j] - pad) + frac[j] + shift) / rate
@@ -367,6 +437,7 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
                 corr_out[i] = float(corr[j])
     if stats is not None:
         stats["corr"] = corr_out
+        stats["rise_gap_ms"] = gap_out
     return out
 
 
@@ -716,8 +787,16 @@ def build_kit_by_level(segments: list[Segment], sr: int, n_per_class: int | dict
 
 
 def hit_segments_from_parts(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit],
-                            max_len_sec: float | dict[str, float] | None = None) -> list[np.ndarray | None]:
-    """各打の「自分の区間」（打点から同じ種類の次の打まで、上限は種類ごと）をパート別ステムから取る。hits と同じ順。"""
+                            max_len_sec: float | dict[str, float] | None = None, end_trim_sec: float = 0.0) -> list[np.ndarray | None]:
+    """各打の「自分の区間」（打点から同じ種類の次の打まで、上限は種類ごと）をパート別ステムから取る。hits と同じ順。
+
+    `end_trim_sec`（試し。既定の 0 は、いまのまま ＝ プラグインと同じ。C++ と一致させてあるのは、0 のとき）: 次の同じ種類の打で終わる
+    区間を、その打点の、この秒数だけ手前で切る。打の大きさ（区間の最大値 ＝ MIDI の強さの元）を測る区間の終わりに、次の打の
+    立ち上がりが入ると（打点が、音の立ち上がりより、少しでも後ろにあると、入る）、弱い打が、次の強い打の頭の大きさで測られる
+    （ゴーストノートが、大きすぎる強さになる）。キットの音の切り出し（`cut_segments`）は、次の打点の `2 × SAMPLE_LEAD_SEC` 手前で
+    終わるので、同じ値にすると、打の大きさと、キットの音の大きさが、同じ終わりで測られる。**評価の道具だけの試しで、プラグイン・
+    `analyzer.analyze`・C++ には、入れていない**（`run_eval.py --level-trim`。`docs/phase0/結果/2026-12-27_打点の時刻の精度.md` の 9.5）。
+    """
     out: list[np.ndarray | None] = [None] * len(hits)
     by_cls: dict[str, list[int]] = {}
     for i, h in enumerate(hits):
@@ -734,6 +813,8 @@ def hit_segments_from_parts(parts: dict[str, tuple[np.ndarray, int]], hits: list
             start = int(round(t * sr))
             end = min(start + int(min(next_t - t, limit) * sr), x.size)
             if end - start >= int(0.005 * sr):
+                if end_trim_sec > 0.0 and k + 1 < len(idx) and next_t - t <= limit:  # 試し: 次の打で終わる区間だけ、終わりを手前に
+                    end = max(end - int(round(end_trim_sec * sr)), start + int(0.005 * sr))
                 out[i] = x[start:end]
     return out
 

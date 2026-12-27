@@ -12,7 +12,10 @@ CI（`.github/workflows/analysis-regression.yml`）で、解析の本体を変�
     python analysis/check_regression.py data/results/regression_stemgmd.json stemgmd            # 基準より悪ければ終了コード 1
     python analysis/check_regression.py data/results/regression_stemgmd.json stemgmd --update   # 今の値を基準にする（良くなったとき）
 
-- 基準の指標は、どれも小さいほど良い（距離、位置がずれる打の割合、強さの外れた打の割合）。「今の値 > 基準 + 許容」なら悪化とみなす。
+- 基準の指標は、どれも小さいほど良い（距離、位置がずれる打の割合、強さの外れた打の割合、時刻の外れた打の割合）。「今の値 > 基準 + 許容」なら悪化とみなす。
+- 打の時刻は 2 つある: `midi_offsets_<種類>`（正解から 5 ms を超えてずれる打の割合。**その種類の、ずれの中央値を引いた後** ＝ 打ごとのばらつき）と、
+  `time_off5_<種類>`（**引かずに**比べたもの ＝ その種類の打が、まとめて早い・遅い分も入る。2026-12-27 から。
+  `docs/phase0/結果/2026-12-27_打点の時刻の精度.md`）。合わせ直しの、立ち上がりの位置の決め方が悪くなったことは、後の方で拾う。
 - 種類ごとの距離は 2 つある: `part_dist_midi_<種類>`（相手は、その回のパートの音 ＝ キットを切り出した元。キットと鳴らし方の損失を見る）と、
   `part_dist_true_<種類>`（相手は、本当のパート別の録音。StemGMD の側だけ。2026-12-25 から）。パート分けを変えると、前の方は、相手も変わる
   ので、**パート分けが悪くなったことは、後の方（と、強さの外れた打）で拾う**。
@@ -32,6 +35,7 @@ DEFAULT_BASELINE = Path(__file__).resolve().parent / "regression_baseline.json"
 
 # 基準に無い指標を --update で足すときの許容（指標の名前の頭で決める）
 DEFAULT_TOLERANCES = (("midi_offsets_hihat", 0.04), ("midi_offsets_", 0.02), ("level_off3_hihat", 0.04), ("level_off3_", 0.02),
+                      ("time_off5_hihat", 0.04), ("time_off5_", 0.02),
                       ("part_dist_midi_hihat", 0.05), ("part_dist_true_hihat", 0.05), ("part_dist_", 0.03), ("stft_", 0.03))
 
 

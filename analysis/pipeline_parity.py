@@ -16,6 +16,8 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
     python pipeline_parity.py time  作業フォルダ --tool <AnalyzeStem の実行ファイル> [--seconds 180] [--limit 60]     # 所要時間を測る
     python pipeline_parity.py module 作業フォルダ --tool <AnalyzeStem> --host <ModuleHostTest> --module <AnalyzeStemModule の共有ライブラリ>
         # プラグインと同じ形（ホストとは別のフォルダの DLL の中で解析する）でも、同じ結果になること（下の `module`）
+    python pipeline_parity.py real  作業フォルダ --tool <AnalyzeStem> --model <製品のモデル.onnx> --stems-dir data/stemgmd_stems
+        # 本物のモデルと、本物の録音だけで比べる（下の `real`。CI には無い ＝ モデルもステムも、リポジトリに無い）
 
 - 検査用のステムは合成音の 11 本: 44.1 kHz モノラルの 16 bit、48 kHz ステレオの 24 bit、22.05 kHz モノラルの 32 bit 浮動小数点、
   32 kHz モノラルの 32 bit の整数（ここまで WAV）、44.1 kHz ステレオの 16 bit の FLAC。
@@ -44,6 +46,13 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。
 - `time` は、長い合成のステム（既定は 3 分）を C++ のプログラムだけで解析して、所要時間（プログラムの起動から終了まで）を出す。
   `--limit` 秒を超えたら終了コード 1（Phase 1 段階 2 の判定「3 分の曲を 1 分以内で解析」。CI は Windows と Linux で毎回測る）。
   同梱の合成音のモデルは 3 種類（キック・スネア・ハイハット）なので、5 種類のモデルより、パート分けの計算が軽い。
+- `real` は、合成のステムと、断る入力を通さずに、`--stems-dir` の本物の録音（`drums.wav` のあるフォルダの集まり。既定は、全部を、
+  頭から終わりまで。`--max-stems`・`--stem-seconds` で減らせる）だけを、`--model` のモデルで比べる（2026-12-27）。CI の検査は、
+  合成音で学習した小さいモデル（3 種類）と、合成のステムなので、製品のモデル（5 種類。v7 からは、json に `log_scale`）と、本物の録音
+  （分け直したステムは、24 bit のステレオ）での一致は、これで確かめる。**採譜モデルを変えたら、プラグインで使う前に、これを通す**
+  （Python と C++ の ONNX Runtime の版が違うときは、上の注意の通り、しきい値の際の打が食い違うことがある）。C++ のプログラムは、
+  `--threads`（既定は、コアの数）で走らせる。結果は、`作業フォルダ/pipeline_real.json` にも書く。一致したステムの写しと結果のフォルダは、
+  比べた後で消す（100 本で 2 GB を超える。残すなら `--keep`）。食い違ったステムの分は、残る。
 - `module` は、Python とは比べない。同じステムを、実行ファイル（AnalyzeStem）と、共有ライブラリにした解析（AnalyzeStemModule。
   小さいホスト ModuleHostTest が、別のフォルダから、絶対パスで読み込む）で解析して、結果のフォルダが、バイト単位で同じことを
   確かめる（`analysis.json` は、所要時間の項目を除いて比べる）。プラグイン（VST3）は、DAW の実行ファイルとは別のフォルダの DLL で、
@@ -396,6 +405,69 @@ def folder_difference(reference: Path, other: Path) -> list[str]:
     return problems
 
 
+def cmd_real(work: Path, model: Path, tool: Path, stems_dir: Path, max_stems: int, stem_seconds: float, threads: int,
+             keep: bool = False) -> int:
+    """本物のモデルと、本物の録音（`stems_dir` の、`drums.wav` のあるフォルダ）だけで、Python と C++ を比べる。
+
+    `max_stems` が 0 以下なら全部、`stem_seconds` が 0 以下なら、頭から終わりまで。合成のステムと、断る入力は、通さない（`run`）。
+    一致したステムの写しと、2 つの結果のフォルダは、比べた後で消す（100 本で 2 GB を超える。`keep` なら残す）。食い違ったものは残す。
+    """
+    import shutil
+    import subprocess
+
+    import soundfile as sf
+
+    folder = work / SUBFOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    dirs = sorted(p for p in stems_dir.iterdir() if (p / "drums.wav").exists())
+    if max_stems > 0:
+        dirs = dirs[:max_stems]
+    if not dirs:
+        print(f"{stems_dir}: `drums.wav` のあるフォルダが無い")
+        return 1
+    stems: list[dict] = []
+    ok = True
+    totals = {"seconds": 0.0, "hits": 0, "kit": 0}
+    for d in dirs:
+        subtype = sf.info(str(d / "drums.wav")).subtype
+        subtype = subtype if subtype in ("PCM_16", "PCM_24", "FLOAT") else "PCM_24"
+        x, sr = sf.read(str(d / "drums.wav"), dtype="float64", always_2d=True)
+        if stem_seconds > 0:
+            x = x[: int(stem_seconds * sr)]
+        sf.write(folder / f"{d.name}.wav", x, sr, subtype=subtype)
+        stem = {"name": d.name, "file": f"{d.name}.wav", "subtype": subtype, "channels": int(x.shape[1])}
+        results = (folder / f"python_{d.name}", folder / f"cpp_{d.name}")
+        for out in results:  # 前の回の結果が残っていると、古いファイルを比べてしまう
+            shutil.rmtree(out, ignore_errors=True)
+        stem.update(python_reference(folder / stem["file"], model, results[0]))
+        cmd = [str(tool), str(folder / stem["file"]), str(results[1]), "--model", str(model)]
+        if threads > 0:
+            cmd += ["--threads", str(threads)]
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode != 0:
+            said = r.stderr.decode("utf-8", errors="replace").strip()[-300:]  # C++ は、Windows でも UTF-8 で書く（Tools/Console.h）
+            print(f"{stem['file']}: {tool.name} が失敗した（終了コード {r.returncode}）: {said}")
+            stem["same"] = False
+            ok = False
+        else:
+            good, text = compare(work, stem)
+            print(text, flush=True)
+            stem["same"] = good
+            ok &= good
+            if good and not keep:
+                for out in results:
+                    shutil.rmtree(out, ignore_errors=True)
+                (folder / stem["file"]).unlink(missing_ok=True)
+        stems.append(stem)
+        for k in totals:
+            totals[k] += stem[k]
+    (work / "pipeline_real.json").write_text(json.dumps({"model": str(model), "stems_dir": str(stems_dir), "stems": stems, "all_same": ok},
+                                                        ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"{len(stems)} 本（合わせて {totals['seconds']:.0f} 秒、打 {totals['hits']}、キットの音 {totals['kit']}）、モデル {model.name}: "
+          + ("一致" if ok else "不一致"))
+    return 0 if ok else 1
+
+
 def cmd_module(work: Path, model: Path, tool: Path, host: Path, module: Path, seed: int, seconds: float) -> int:
     """プラグインと同じ形（ホストの実行ファイルとは別のフォルダの共有ライブラリの中で、解析する）でも、実行ファイルでの解析と、
     同じ結果のフォルダができることを確かめる。
@@ -505,28 +577,37 @@ def cmd_time(work: Path, model: Path, tool: Path, seed: int, seconds: float, lim
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("make", "check", "run", "time", "module"))
+    ap.add_argument("command", choices=("make", "check", "run", "time", "module", "real"))
     ap.add_argument("work_dir", help="検査用のステムと、Python・C++ の結果を置くフォルダ")
     ap.add_argument("--model", default=str(DEFAULT_MODEL), help="ONNX の採譜モデル（同じ名前の .json が要る）")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--tool", default=None, help="AnalyzeStem の実行ファイル（run、time、module）")
+    ap.add_argument("--tool", default=None, help="AnalyzeStem の実行ファイル（run、time、module、real）")
     ap.add_argument("--host", default=None, help="ModuleHostTest の実行ファイル（module）")
     ap.add_argument("--module", default=None, help="AnalyzeStemModule の共有ライブラリ（module。ホストとは別のフォルダにあること）")
-    ap.add_argument("--threads", type=int, default=0, help="AnalyzeStem のスレッドの数（run、time。0 ならコアの数）")
+    ap.add_argument("--threads", type=int, default=0, help="AnalyzeStem のスレッドの数（run、time、real。0 ならコアの数）")
     ap.add_argument("--seconds", type=float, default=180.0, help="所要時間を測るステムの長さ（time）")
     ap.add_argument("--limit", type=float, default=0.0, help="所要時間の上限（秒。time。超えたら終了コード 1。0 なら測るだけ）")
-    ap.add_argument("--stems-dir", default=None, help="本物の録音でも比べるときの、評価用のステムのフォルダ（例: data/egmd_stems）")
-    ap.add_argument("--max-stems", type=int, default=2)
-    ap.add_argument("--stem-seconds", type=float, default=30.0)
+    ap.add_argument("--stems-dir", default=None, help="本物の録音でも比べるときの、評価用のステムのフォルダ（例: data/egmd_stems。real では必ず）")
+    ap.add_argument("--max-stems", type=int, default=None, help="本物の録音の本数（make・run の既定は 2。real の既定は全部 ＝ 0）")
+    ap.add_argument("--stem-seconds", type=float, default=None,
+                    help="本物の録音を、頭から何秒使うか（make・run の既定は 30。real の既定は、終わりまで ＝ 0）")
+    ap.add_argument("--keep", action="store_true", help="real で、一致したステムの写しと結果のフォルダも残す（既定は、比べた後で消す）")
     args = ap.parse_args(argv)
     work = Path(args.work_dir)
     stems_dir = Path(args.stems_dir) if args.stems_dir else None
+    is_real = args.command == "real"
+    max_stems = args.max_stems if args.max_stems is not None else 0 if is_real else 2
+    stem_seconds = args.stem_seconds if args.stem_seconds is not None else 0.0 if is_real else 30.0
     if args.command == "make":
-        return cmd_make(work, Path(args.model), args.seed, stems_dir, args.max_stems, args.stem_seconds)
-    if args.command in ("run", "time", "module") and not args.tool:
+        return cmd_make(work, Path(args.model), args.seed, stems_dir, max_stems, stem_seconds)
+    if args.command in ("run", "time", "module", "real") and not args.tool:
         ap.error(f"{args.command} には --tool が要る")
     if args.command == "run":
-        return cmd_run(work, Path(args.model), Path(args.tool), args.seed, stems_dir, args.max_stems, args.stem_seconds, args.threads)
+        return cmd_run(work, Path(args.model), Path(args.tool), args.seed, stems_dir, max_stems, stem_seconds, args.threads)
+    if is_real:
+        if stems_dir is None:
+            ap.error("real には --stems-dir が要る")
+        return cmd_real(work, Path(args.model), Path(args.tool), stems_dir, max_stems, stem_seconds, args.threads, args.keep)
     if args.command == "module":
         if not args.host or not args.module:
             ap.error("module には --host と --module が要る")

@@ -3,6 +3,7 @@
 import contextlib
 import csv
 import io
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -344,9 +345,18 @@ def test_eval_egmd_with_a_sample_kit(tmp_path):
     assert text.count("鳴らしたキット kit_a") == 2 and text.count("鳴らしたキット kit_b") == 2 and "ずれ 未測定" not in text
     plain = text
     out = io.StringIO()
+    js = tmp_path / "sub" / "squash.json"
     with contextlib.redirect_stdout(out):
-        assert eval_egmd.main(base + ["--sample-kit", "kit_a,kit_b", "--sample-kits-dir", str(kits), "--by-kit", "--worst", "4", "--squash"]) == 0
+        assert eval_egmd.main(base + ["--sample-kit", "kit_a,kit_b", "--sample-kits-dir", str(kits), "--by-kit", "--worst", "4", "--squash",
+                                      "--json", str(js)]) == 0
     assert "圧縮して最大値を 0 dBFS に（--squash）" in out.getvalue() and out.getvalue() != plain
+    # `--json`: 打をまとめた数を、JSON でも書く（モデルどうしを比べる道具が読む）。表の数と同じ
+    d = json.loads(js.read_text(encoding="utf-8"))
+    assert d["model"] == "crnn_synth_v0" and d["split"] == "train" and d["n_tracks"] == 4 and d["squash"] is True and d["sample_kit"] == ["kit_a", "kit_b"]
+    assert f"まとめた M0-1: {d['m0_pooled']:.3f}" in out.getvalue()
+    for c, n in d["pooled"].items():
+        assert n["hit"] <= min(n["ref"], n["est"]) and 0.0 <= d["f_pooled"][c] <= 1.0
+    assert sum(n["ref"] for n in d["pooled"].values()) > 0
     # 鳴らした音は、正解の時刻に打がある: 鳴らした音を、同じ時刻の正解と突き合わせると、立ち上がりが合う
     from drumeval import samplekit
     from drumeval.egmd import EGMD_NOTE_MAP

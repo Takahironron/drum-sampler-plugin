@@ -113,7 +113,7 @@ python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir dat
   python analysis\put_model.py crnn_egmd_v7
   python analysis\run_eval.py data\stems --model analysis\models\crnn_egmd_v7.onnx --parts nmfd --render --tag v7 --save-kit kit_v7 --out data\results\YYYY-MM-DD_v7.md
   ```
-  3〜4 行目（2026-12-23 に足した選択肢）は、E-GMD の test の演奏（MIDI）を、学習に使っていない生音のキット（bluebird、brooklyn）で鳴らして採点する。正解は、MIDI の時刻そのもの。`--squash` は、圧縮して、最大値を 0 dBFS に上げてから採譜する（区分 A のステムに近い音）。**同じ 2 行を、v6（`analysis\models\crnn_egmd_v6.onnx`）でも走らせて、並べる**（クラウドの一部（演奏 28 本）では、v6 は 0.892 と 0.750）。
+  3〜4 行目（2026-12-23 に足した選択肢）は、E-GMD の test の演奏（MIDI）を、学習に使っていない生音のキット（bluebird、brooklyn）で鳴らして採点する。正解は、MIDI の時刻そのもの。`--squash` は、圧縮して、最大値を 0 dBFS に上げてから採譜する（区分 A のステムに近い音）。**同じ 2 行を、v6（`analysis\models\crnn_egmd_v6.onnx`）でも走らせて、並べる**（クラウドの一部では、v6 は、演奏 28 本のときに 0.892 と 0.750 ＝ 2026-12-23。フォルダにある test の演奏が 44 本に増えた後は、0.874 と 0.743 ＝ 2026-12-27。**使う演奏が違えば、数は変わる ＝ v6 と v7 は、同じフォルダで、同じ打ち方で測って、並べる**）。
   比べる相手は v6（test の 58 本で、打をまとめた値 0.936、曲ごとの平均 0.887。区分 A は `--tag v6` の回）。**区分 A は、距離の平均だけで決めない**: まとめの「打をまとめた数」（スネアとキックの当たり）と、聞き比べ（`rerender_midi_v7.wav` と `rerender_midi_v6.wav` を、`original_cut.wav` と）で決める。
   **ハイハットの「余分」の数も、v6 と比べる**: クラウドで、標本に合成の伴奏を混ぜて、分離の道具で分け直した音では、試しのモデルのハイハットは、当たりも余分も増えた（余分が v6 の 1.3〜2.5 倍。同じ記録の 6.9）。余分なハイハットが気になるときは、学習し直す前に、しきい値を上げた回を足して、聞き比べる（最後の行に `--thresholds hihat=0.9 --tag v7h --save-kit kit_v7h` を付けて、もう 1 回）。
   **キックとタムの取り違えも、v6 と比べる**（2026-12-25）: v6 は、音の大きい、生音のキットのステムで、1 つの音を、キックとタムの両方として出すことがある（キックの位置に、元に無いタム。タムの位置に、元に無いキック）。区分 A の結果のまとめの「キックと同じ位置のタム」の行（打点だけで数える ＝ 正解が要らない）と、「MIDI にする打の、打をまとめた数」のタムの余分を、v6 の回（`--tag v6k`）と並べる。割合の高い曲は、キックの位置で、タムが鳴っているかを聞く（`結果/2026-12-25_打の強さの正しさ.md` の 16）。
@@ -123,7 +123,18 @@ python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir dat
   python analysis\sweep_transcription.py analysis\models\crnn_egmd_v7.onnx data\egmd_openhat --conditions gain:0,peak:-15,squash:0 --out data\results\YYYY-MM-DD_v7_openhat.md
   ```
   v6 は、174 打のうち、ハイハットだけが、そのままの音で 163（163／1／0／10）、圧縮して音量を上げた音（表の「圧縮して、最大値を 0 dBFS に」の行）で 54（54／8／23／89 ＝ v6 は、圧縮した音で、ここが崩れる）。v7 は、どちらでも、ハイハットが出ることを期待する。クラウドで、v7 の条件で試しに学習した小さいモデルは、6〜31 だったが、これは、小さい学習に使ったデータに、この叩き方が無かったため（足して学習すると、出る。v7 の増強のせいではない ＝ v7 の条件は、変えていない。`結果/2026-12-25_パート分けの調べ_打の音の行き先と直せる範囲.md` の 12 節）。**本物の v7 で、ここが崩れていたら、v7 を使う前に、知らせてください。**
+  **置き場に置いた後の、クラウドでの v6 との比べは、1 つのコマンドにまとめてある**（2026-12-27。`analysis/model_report.py`。PC で打たなくてよい ＝ `put_model.py` で置いたら、知らせてください）: この節の、クラウドで測れる数（上の、オープンのハイハットの (1) と (2)、下の段落の、生音の標本・分け直したステム・製品の経路の数、3〜4 行目と同じ、生音のキットで鳴らした採点）を、まとめて走らせて、どの数にも、v6 の数を、かっこの中に並べた、1 つの表（作業フォルダの `report.md`）にする:
+  ```
+  python analysis/model_report.py <置き場>/crnn_egmd_v6.onnx --work data/results/model_report_v6 --egmd <E-GMD のフォルダ>
+  python analysis/model_report.py <置き場>/crnn_egmd_v7.onnx --work data/results/model_report_v7 --baseline data/results/model_report_v6 --egmd <E-GMD のフォルダ>
+  ```
+  v6 では、走らせてあり（クラウドの 4 コアで、17 分ほど。ほとんどが、製品の経路の 2 つ）、表の数は、この節と、これまでの記録の v6 の数と、合った（`結果/2026-12-27_採譜モデルの比べ_v6の表.md` ＝ 突き合わせと、v6 の表そのもの）。**v7 を測るときは、v6 も、そのときの標本と、そのときの E-GMD のフォルダで、走らせ直す**（作業フォルダは、コミットしない。標本や、E-GMD のフォルダの中身が、相手と違えば、表の頭に出る ＝ その行は、比べない）。表は、クラウドの標本での数で、区分 A の結果と、聞き比べの代わりには、ならない（上の最後の行の `run_eval.py data\stems …` と、聞き比べは、PC で）。
   置き場に置いた後は、クラウドで、生音の標本（見ていないキットの曲、圧縮した音）と、分け直したステム（`analysis/make_separated_stems.py` で作った音。v6 と、同じ音で比べる）も測る。StemGMD の標本（`run_eval.py data/stemgmd_stems … --parts nmfd`）では、タムの余分（v6 は、12 曲で 36 打。正解のタムは 1 打）、キックの「強さの外れた打」（v6 は 36／19／729）、「キックと同じ位置のタム」（v6 は 34／36）を、v6 と比べる（同じ記録の 12）。分け直したステムでも、「強さの外れた打」を比べる（`python analysis/make_separated_stems.py data/stemgmd_stems data/sep/stemgmd_master --master --no-separate` で、本当のパート別の音を足してから、`run_eval.py data/sep/stemgmd_master … --parts nmfd`。v6 は、12 曲で、キック 75／23／723、スネア 26／15／483、ハイハット 480／284／911。スネアとハイハットは、比べた打の数も見る ＝ 当たりが増えると、弱い打が入って、割合は上がりうる。同じ記録の 17）。
+- **プラグインで v7 を使う前に、Python と C++ の解析の全体が、v7 でも一致することを確かめる**（2026-12-27。`analysis/pipeline_parity.py real`）: CI の一致の検査が通すのは、合成音で学習した小さいモデルと、合成のステムだけ。v6 は、クラウドの標本の 122 本で、Python と C++ の結果が、全部一致した（`結果/2026-12-27_本物のモデルでの一致と解析の時間.md`）。v7 は、対数メルの式の中の定数（json の `log_scale`）が変わるので、あらためて通す。**置き場に置いた後なら、クラウドで走らせる**（PC で打たなくてよい）。PC でやるなら（区分 A のステムで。手元でビルドした `AnalyzeStem.exe` が要る）:
+  ```
+  python analysis\pipeline_parity.py real data\results\parity_v7 --tool build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe --model analysis\models\crnn_egmd_v7.onnx --stems-dir data\stems
+  ```
+  最後の行が「…: 一致」で、終了コードが 0 なら、よい（「不一致」のときは、食い違ったステムの分が、作業フォルダに残る ＝ 行ごとに、何が違ったかが出るので、貼ってください）。
 - **v7 のモデルは、2026-12-23 より前にビルドしたプラグインでは、正しく動かない**（古いプラグインは、json の `features.log_scale` を読まないので、対数メルが合わない。エラーにもならない）。DAW で v7 を選ぶ前に、`git pull` して、プラグインをビルドし直す。Python の道具は、`git pull` だけでよい。v6 は、新しいプラグインでも、今まで通りに動く。
 
 ### v6（製品に入れるモデル。2026-11-16 から）

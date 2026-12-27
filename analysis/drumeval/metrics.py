@@ -127,6 +127,43 @@ def hit_level_errors(
     return out
 
 
+# 打の時刻の正しさ（正解の打がある標本で）
+TIME_OFF_SEC = (0.005, 0.010)  # 「外れた打」「大きく外れた打」と数える、時刻の差（秒）
+TIME_SHIFT_SEC = 0.003  # 種類ごとの一定のずれ（曲ごとの、差の中央値）が、これを超える曲を、「ずれた曲」と数える
+
+
+def hit_time_errors(reference: Iterable[Hit], estimated: Iterable[Hit], tolerance: float = LEVEL_MATCH_SEC,
+                    min_hits: int = LEVEL_MIN_HITS) -> dict[str, np.ndarray]:
+    """打の時刻の誤差（秒）を、種類ごとに返す: 推定の時刻 − 正解の時刻（正なら、遅い）。
+
+    MIDI にする打の時刻が、正解の時刻と、どれだけ違うかを見る。プラグインの中の再生（解析した曲の打を、その曲から切り出した
+    キットで鳴らす）では、その種類の打が、まとめて同じだけ早くても、音の位置は合う（切り出した音の頭も、同じだけ早い）。
+    書き出した MIDI を、ほかの音源で鳴らすときと、キットを、ほかの MIDI（鍵盤、打ち込み、展開の生成）で鳴らすときには、
+    種類ごとの一定のずれが、そのまま、種類の間のずれになる。MIDI だけで鳴らした音の距離では、見えない
+    （`docs/phase0/結果/2026-12-27_打点の時刻の精度.md`）。
+
+    - 対応: 同じ種類（5 種類）で、`tolerance` 秒以内の打を、1 対 1 で（`hit_level_errors` と同じ）。比べるのは、対応の付いた打だけ
+      （余分な打、取りこぼした打は、入らない）。
+    - 中央値は、引かない（種類ごとの一定のずれも、見たいもの）。曲と種類ごとの、差の中央値が、その種類の一定のずれ。
+    - 対応の付いた打が `min_hits` に満たない種類は、返さない。
+    正解の時刻が、音と合っている標本でだけ、読める（手で付けた正解や、疑似正解では、正解の側の誤差が入る）。
+    返す配列は、対応の付いた打の、正解の時刻の順。
+    """
+    import mir_eval
+
+    reference, estimated = list(reference), list(estimated)
+    out: dict[str, np.ndarray] = {}
+    for c in COARSE_CLASSES:
+        ref_t = np.asarray(sorted(h.time for h in reference if to_coarse(h.cls) == c), dtype=float)
+        est_t = np.asarray(sorted(h.time for h in estimated if to_coarse(h.cls) == c), dtype=float)
+        if ref_t.size == 0 or est_t.size == 0:
+            continue
+        pairs = sorted(mir_eval.util.match_events(ref_t, est_t, tolerance))
+        if len(pairs) >= min_hits:
+            out[c] = np.asarray([est_t[j] - ref_t[i] for i, j in pairs], dtype=float)
+    return out
+
+
 # 同じ位置の打（打点だけで数える。正解が要らない）
 SAME_POSITION_SEC = 0.030  # 「同じ位置」と数える幅
 SAME_POSITION_MIN_HITS = 5  # 曲ごとの割合を読むのに要る打の数（これより少ない曲は、「多い曲」に数えない）

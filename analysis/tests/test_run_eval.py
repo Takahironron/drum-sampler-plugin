@@ -249,6 +249,37 @@ def test_level_off_needs_truth_hits_and_true_part_recordings(tmp_path):
     assert not any(k.startswith("part_dist_true") for sid in ("s02", "s03") for k in s["per_song"][sid])
     line_true = next(ln for ln in lines if ln.startswith("- 種類ごとの距離の平均（MIDI だけ。本当のパートの録音が相手）: "))
     assert f"kick {s['means']['part_dist_true_kick']:.3f}（1 曲）" in line_true and "tom" not in line_true.split("。")[0]
+    # 時刻の外れた打（MIDI にする打の時刻を、正解の時刻と比べる）: 正解の打がある曲（s01、s02）に出る。本当のパートの録音は、要らない。
+    # 疑似正解の曲（s03。正解の時刻が粗い）には、出ない
+    head_time = "時刻の外れた打（5 ms 超／10 ms 超／比べた打（その種類の、ずれの中央値 ms）。MIDI にする打。正解の打がある標本だけ）"
+    cells_time = {}
+    for ln in lines[4:7]:
+        row = dict(zip(heads, [v.strip() for v in ln.split("|")[1:-1]]))
+        cells_time[row["曲ID"]] = row[head_time]
+    assert cells_time["s03"] == "" and cells_time["s01"] and cells_time["s02"], cells_time
+    pooled = {cls: [0, 0, 0] for cls in ("kick", "snare", "hihat")}
+    for sid in ("s01", "s02"):
+        got_time = {}
+        for t in cells_time[sid].split():
+            counts, shift = t[2:].rstrip("）").split("（")
+            got_time[t[:2]] = (*(int(v) for v in counts.split("/")), float(shift))
+        assert set(got_time) == {"ki", "sn", "hi"}, cells_time
+        for short, cls in (("ki", "kick"), ("sn", "snare"), ("hi", "hihat")):
+            n5, n10, m, shift = got_time[short]
+            # 正解の打点から始めた、重なりの無い合成の音では、どの打も、正解の近く（立ち上がりの頭）に置かれる
+            assert m == n_truth[cls] and n10 <= n5 <= 0.1 * m and abs(shift) < 3.0, (sid, cls, got_time)
+            assert abs(s["per_song"][sid][f"time_shift_ms_{cls}"] - shift) < 0.051
+            assert s["per_song"][sid][f"time_off5_{cls}"] == n5 / m and s["per_song"][sid][f"time_off10_{cls}"] == n10 / m
+            for k, n in enumerate((n5, n10, m)):
+                pooled[cls][k] += n
+    assert not any(k.startswith("time_") for k in s["per_song"]["s03"])
+    for cls, (n5, n10, m) in pooled.items():
+        v = s["pooled_time_off"][cls]
+        assert (v["off5"], v["off10"], v["hits"], v["songs"], v["shifted_songs"]) == (n5, n10, m, 2, 0), (cls, v)
+    assert set(s["pooled_time_off"]) == set(pooled) and s["counts"]["time_off5_kick"] == 2
+    line_time = next(ln for ln in lines if ln.startswith("- 時刻の外れた打（全部の曲の合計。5 ms 超／10 ms 超／比べた打）: "))
+    assert f"kick {pooled['kick'][0]}／{pooled['kick'][1]}／{pooled['kick'][2]}（" in line_time and "3 ms を超える曲が 0／2）" in line_time
+    assert "tom" not in line_time.split("。MIDI にする打の時刻")[0]
 
 
 def test_tom_at_kick_is_counted_from_the_hits_alone(tmp_path):
@@ -326,6 +357,131 @@ def test_tom_at_kick_line_names_songs_with_a_high_share():
     assert s["pooled_tom_at_kick"] == {"at_kick": 6, "hits": 13}
     assert s["per_song"]["a01"]["midi_tom_at_kick"] == 0.125 and "midi_tom_at_kick" not in s["per_song"]["a06"]
     assert s["means"]["midi_tom_at_kick"] == 0.5625 and s["counts"]["midi_tom_at_kick"] == 2
+
+
+def test_time_off_line_adds_up_songs_and_counts_shifted_songs():
+    """まとめの行「時刻の外れた打」: 種類ごとに、曲をまたいで足した数と、一定のずれ（曲ごとの、差の中央値）が 3 ms を超える曲の数。
+    正解の打のある曲が無ければ、行を出さない。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import run_eval
+
+    def row(song_id: str, values: dict) -> dict:
+        return {"id": song_id, "time_off_values": values}
+
+    assert run_eval.time_off_line([]) is None and run_eval.time_off_line([{"id": "a00"}]) is None
+    rows = [row("a01", {"kick": [0, 0, 50, 0.4], "hihat": [58, 56, 60, -12.6]}),
+            row("a02", {"kick": [1, 0, 30, 1.2], "hihat": [2, 1, 40, -0.6], "tom": [3, 1, 6, 3.5]}),
+            row("a03", {"kick": [0, 0, 20, -3.1]}),
+            {"id": "a04"}]
+    pooled = run_eval.pooled_time_off(rows)
+    assert list(pooled) == ["kick", "hihat", "tom"]  # 種類は、決まった順（kick、snare、hihat、tom、cymbal）
+    assert pooled["kick"] == {"off5": 1, "off10": 0, "hits": 100, "songs": 3, "shifted_songs": 1, "median_shift_ms": 0.4}
+    assert pooled["hihat"] == {"off5": 60, "off10": 57, "hits": 100, "songs": 2, "shifted_songs": 1, "median_shift_ms": -6.6}
+    assert pooled["tom"]["shifted_songs"] == 1 and pooled["tom"]["songs"] == 1
+    line = run_eval.time_off_line(rows)
+    assert line.startswith("- 時刻の外れた打（全部の曲の合計。5 ms 超／10 ms 超／比べた打）: kick 1／0／100（1.0%／0.0%。")
+    assert "hihat 60／57／100（60.0%／57.0%。一定のずれは、曲の中央が -6.6 ms、3 ms を超える曲が 1／2）" in line
+    s = run_eval.summary(rows)
+    assert s["pooled_time_off"] == pooled
+    assert s["per_song"]["a01"]["time_off5_hihat"] == 58 / 60 and s["per_song"]["a01"]["time_shift_ms_hihat"] == -12.6
+    assert s["means"]["time_shift_ms_kick"] == (0.4 + 1.2 - 3.1) / 3 and s["counts"]["time_off10_tom"] == 1
+    assert not any(k.startswith("time_") for k in s["per_song"]["a04"])
+
+
+def test_rise_gap_line_counts_songs_without_truth():
+    """まとめの行「立ち上がりの位置の、2 つの決め方の差」: 種類ごとに、差が 3 ms を超える曲の数と、差の中央値。正解の要らない数なので、
+    正解の無い曲（区分 A）でも出る。ひな形のある曲が無ければ、行を出さない。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import run_eval
+
+    assert run_eval.rise_gap_line([]) is None and run_eval.rise_gap_line([{"id": "a00"}]) is None
+    rows = [{"id": "a01", "rise_gap_values": {"kick": 0.1, "snare": 0.4, "hihat": 12.5}},
+            {"id": "a02", "rise_gap_values": {"kick": 0.3, "hihat": 2.9, "cymbal": -4.0}},
+            {"id": "a03", "rise_gap_values": {"kick": 3.5, "hihat": 7.0}},
+            {"id": "a04"}]
+    pooled = run_eval.pooled_rise_gap(rows)
+    assert list(pooled) == ["kick", "snare", "hihat", "cymbal"]  # 種類は、決まった順
+    assert pooled["kick"] == {"songs": 3, "over3": 1, "median_ms": 0.3}
+    assert pooled["hihat"] == {"songs": 3, "over3": 2, "median_ms": 7.0}
+    assert pooled["cymbal"] == {"songs": 1, "over3": 1, "median_ms": -4.0}  # 向きによらず、絶対値で数える
+    line = run_eval.rise_gap_line(rows)
+    assert line.startswith("- 立ち上がりの位置の、2 つの決め方の差（種類ごと。差が 3 ms を超える曲／その種類のひな形がある曲（差の、曲の中央））: "
+                           "kick 1／3（+0.3 ms）、snare 0／1（+0.4 ms）、hihat 2／3（+7.0 ms）、cymbal 1／1（-4.0 ms）。")
+    assert "3 ms を超える曲と種類: a01（hi+12.5）、a02（cy-4.0）、a03（ki+3.5 hi+7.0）。" in line
+    assert "3 ms を超える曲と種類: 無い。" in run_eval.rise_gap_line([{"id": "a05", "rise_gap_values": {"kick": 0.2}}])
+    s = run_eval.summary(rows)
+    assert s["pooled_rise_gap"] == pooled
+    assert s["per_song"]["a01"]["rise_gap_ms_hihat"] == 12.5 and s["counts"]["rise_gap_ms_snare"] == 1
+    assert not any(k.startswith("rise_gap") for k in s["per_song"]["a04"])
+
+
+def test_onset_rule_option(tmp_path):
+    """`--onset-rule`: 知らない書き方は、始める前に止まる。first-rise の回は、表の「パートの出どころ」に、決め方が出る。"""
+    import soundfile as sf
+
+    from drumeval import Hit
+
+    script = Path(__file__).resolve().parents[1] / "run_eval.py"
+    r = subprocess.run([sys.executable, str(script), str(tmp_path), "--onset-rule", "steepest"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--onset-rule" in r.stderr and "steepest" in r.stderr
+    r = subprocess.run([sys.executable, str(script), str(tmp_path), "--onset-rule", "valley:0.2"], capture_output=True, text=True)
+    assert r.returncode == 2
+
+    sr, beat = 22050, 0.5
+    truth = sorted([Hit(0.1 + k * beat, "kick" if k % 2 == 0 else "snare", 100) for k in range(16)]
+                   + [Hit(0.1 + (k + 0.5) * beat, "hihat_closed", 80) for k in range(16)], key=lambda h: h.time)
+    dur = max(h.time for h in truth) + 1.0
+    song = tmp_path / "stems" / "s01"
+    song.mkdir(parents=True)
+    sf.write(song / "drums.wav", render(truth, sr=sr, duration=dur).astype(np.float32), sr)
+    save_hits_csv(truth, song / "hits.csv")
+    cells = {}
+    for rule in ("valley", "first-rise", "first-rise:0.2"):
+        out = tmp_path / f"{rule.replace(':', '_')}.md"
+        r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--parts", "nmfd-oracle", "--start", "0", "--onset-rule", rule,
+                            "--out", str(out)], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        lines = out.read_text(encoding="utf-8").splitlines()
+        heads = [h.strip() for h in lines[2].split("|")[1:-1]]
+        cells[rule] = dict(zip(heads, [v.strip() for v in lines[4].split("|")[1:-1]]))
+    assert cells["valley"]["パートの出どころ"] == "nmfd-oracle"  # 既定は、何も足さない（前の結果のファイルと、同じ書き方）
+    assert cells["first-rise"]["パートの出どころ"] == "nmfd-oracle、立ち上がりの位置 first-rise"
+    assert cells["first-rise:0.2"]["パートの出どころ"] == "nmfd-oracle、立ち上がりの位置 first-rise:0.2"
+    head_time = next(h for h in cells["valley"] if h.startswith("時刻の外れた打"))
+    assert cells["valley"][head_time] and cells["first-rise"][head_time]
+    # 2 つの決め方の、位置の差（正解が要らない目安）は、どの決め方の回でも、同じ値（既定の割合の first-rise − valley）
+    head_gap = next(h for h in cells["valley"] if h.startswith("立ち上がりの位置の、2 つの決め方の差"))
+    assert cells["valley"][head_gap] and cells["valley"][head_gap] == cells["first-rise"][head_gap] == cells["first-rise:0.2"][head_gap]
+    assert [c[:2] for c in cells["valley"][head_gap].split()] == ["ki", "sn", "hi"]
+
+
+def test_level_trim_option(tmp_path):
+    """`--level-trim`: 範囲の外の値と、パート分けをしない回では、始める前に止まる。付けた回は、表の「パートの出どころ」に出る。"""
+    import soundfile as sf
+
+    from drumeval import Hit
+
+    script = Path(__file__).resolve().parents[1] / "run_eval.py"
+    r = subprocess.run([sys.executable, str(script), str(tmp_path), "--parts", "nmfd-oracle", "--level-trim", "25"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--level-trim" in r.stderr
+    r = subprocess.run([sys.executable, str(script), str(tmp_path), "--level-trim", "4"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--parts nmfd" in r.stderr
+
+    sr, beat = 22050, 0.5
+    truth = sorted([Hit(0.1 + k * beat, "kick" if k % 2 == 0 else "snare", 100) for k in range(16)]
+                   + [Hit(0.1 + (k + 0.5) * beat, "hihat_closed", 80) for k in range(16)], key=lambda h: h.time)
+    song = tmp_path / "stems" / "s01"
+    song.mkdir(parents=True)
+    sf.write(song / "drums.wav", render(truth, sr=sr, duration=max(h.time for h in truth) + 1.0).astype(np.float32), sr)
+    save_hits_csv(truth, song / "hits.csv")
+    out = tmp_path / "trim.md"
+    r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--parts", "nmfd-oracle", "--start", "0", "--level-trim", "4",
+                        "--out", str(out)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    lines = out.read_text(encoding="utf-8").splitlines()
+    heads = [h.strip() for h in lines[2].split("|")[1:-1]]
+    cells = dict(zip(heads, [v.strip() for v in lines[4].split("|")[1:-1]]))
+    assert cells["パートの出どころ"] == "nmfd-oracle、強さの区間の終わり −4 ms"
 
 
 def test_open_hihat_outcomes_in_table_summary_and_json(tmp_path):

@@ -38,7 +38,7 @@ from drumeval.extract import (  # noqa: E402
     estimate_velocities,
     head_embedding,
     hit_segments_from_parts,
-    SAMPLE_LEAD_SEC, _onset_lag, level_for_velocity, level_range_for, refine_onsets, render_kit, render_midi, segment_features,
+    SAMPLE_LEAD_SEC, _onset_lag, level_for_velocity, level_range_for, parse_onset_rule, refine_onsets, render_kit, render_midi, segment_features,
     self_render_from_parts, short_ringing_hits, silent_hits, velocity_for_level,
 )
 from drumeval.labels import COARSE_CLASSES, M0_CLASSES, save_hits_midi as write_hits_midi, to_coarse  # noqa: E402
@@ -49,7 +49,10 @@ from drumeval.metrics import (  # noqa: E402
     SAME_POSITION_MIN_HITS,
     SAME_POSITION_SEC,
     SAME_POSITION_SHARE,
+    TIME_OFF_SEC,
+    TIME_SHIFT_SEC,
     hit_level_errors,
+    hit_time_errors,
     hits_at_same_position,
     open_hihat_outcomes,
 )
@@ -224,7 +227,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                   choke: str = "all", start_sec: float | None = None, fit_fx: bool = False, fit_seconds: float = 20.0,
                   parts_mode: str = "sl", save_kit_dir: str | None = None, nmfd_residual: bool = True, nmfd_options: dict | None = None,
                   nmfd_legacy: bool = False, tag: str = "", input_level: str | None = None, second_pass: tuple[str, ...] = (),
-                  kit_styles: tuple[str, ...] = ()) -> dict:
+                  kit_styles: tuple[str, ...] = (), onset_rule: str = "valley", level_trim_sec: float = 0.0) -> dict:
     wav = wav or find_stem(song_dir)
 
     def out_path(name: str) -> Path:
@@ -377,11 +380,16 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
     if part_audio and ref_v:
         # 打点を、各パートの音の立ち上がりに合わせ直す（採譜の時刻は約 10 ms 刻み。切り出す音の頭と MIDI の時刻がそろう）
         refine_stats: dict = {}
-        ref_v = refine_onsets(part_audio, ref_v, stats=refine_stats)
+        ref_v = refine_onsets(part_audio, ref_v, stats=refine_stats, onset_rule=onset_rule)
         corr_v = refine_stats["corr"]  # ひな形との相関（`ref_v` と同じ順）。合わせられなかった打は None
+        # 立ち上がりの位置の、2 つの決め方の差（first-rise − valley、ms。ひな形のある種類ごと。正解が要らない ＝ 区分 A でも出る）
+        gaps = refine_stats.get("rise_gap_ms") or {}
+        if gaps:
+            row["rise_gap_values"] = {c: float(gaps[c]) for c in COARSE_CLASSES if c in gaps}
+            row["rise_gap"] = " ".join(f"{c[:2]}{g:+.1f}" for c, g in row["rise_gap_values"].items())
         if parts_mode == "nmfd":
             # 製品の経路（`drumeval.analyzer` と同じ）: そのパートに音の無い打（採譜の誤検出）を、MIDI とキットから除く
-            own0 = hit_segments_from_parts(part_audio, ref_v)
+            own0 = hit_segments_from_parts(part_audio, ref_v, end_trim_sec=level_trim_sec)
             drop = silent_hits(ref_v, [20.0 * np.log10(np.max(np.abs(a)) + 1e-9) if a is not None else None for a in own0])
             if any(drop):
                 row["dropped"] = _counts([h for h, d in zip(ref_v, drop) if d])
@@ -392,6 +400,13 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                 row["f_midi"] = " ".join(f"{c[:2]}{sc[c].f_measure:.3f}" for c in M0_CLASSES)
                 row["midi_match_counts"] = {c: match_counts(sc[c]) for c in labeled}
                 _put_open_hihat(row, "midi_open_hihat", ref, ref_v)
+        if truth_path and ref is not None:
+            # 時刻の外れた打: MIDI にする打の時刻を、正解の時刻と比べる（正解の打がある標本だけ。疑似正解は、時刻が粗いので、出さない）。
+            # 種類ごとの値は（5 ms 超の数, 10 ms 超の数, 比べた打, 差の中央値 ms ＝ その種類の一定のずれ）
+            row["time_off_values"] = {
+                c: [int(np.sum(np.abs(e) > TIME_OFF_SEC[0])), int(np.sum(np.abs(e) > TIME_OFF_SEC[1])), int(e.size), float(np.median(e)) * 1000.0]
+                for c, e in hit_time_errors(ref, ref_v).items()}
+            row["time_off"] = " ".join(f"{c[:2]}{n5}/{n10}/{m}（{med:+.1f}）" for c, (n5, n10, m, med) in row["time_off_values"].items())
         # 位置を合わせられなかった打（音の頭や終わりの間際）は、キットの音の候補にしない（`drumeval.analyzer` と同じ）
         segs_p = aligned_segments(cut_segments_from_parts(part_audio, ref_v), ref_v, corr_v)
         if nmfd_stats:
@@ -409,13 +424,15 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
         row["bands_sum_db"] = band_balance_db(x, total, sr, match_rms=False)
         row["bands_sum"] = _fmt_bands(row["bands_sum_db"])
         row["parts_mode"] = parts_mode + ("" if nmfd_residual or not parts_mode.startswith("nmfd") else "（残差なし）") + (
-            "（従来の設定）" if nmfd_legacy and parts_mode.startswith("nmfd") else "")
+            "（従来の設定）" if nmfd_legacy and parts_mode.startswith("nmfd") else "") + (
+            f"、立ち上がりの位置 {onset_rule}" if onset_rule != "valley" else "") + (
+            f"、強さの区間の終わり −{level_trim_sec * 1000:g} ms" if level_trim_sec > 0.0 else "")
         ys = _match_rms(self_render_from_parts(part_audio, ref_v, x.size / sr), x)
         row["stft_self"] = multi_resolution_stft_distance(x, ys)["total"]  # 自己再現: 打点の誤りと区間の切り方だけの損失
         row["bands_self_db"] = band_balance_db(x, ys, sr)
         row["bands_self"] = _fmt_bands(row["bands_self_db"])
         # 各打の「自分の区間」から、元の音量と特徴（音量・減衰・明るさ）を取る
-        own = hit_segments_from_parts(part_audio, ref_v)
+        own = hit_segments_from_parts(part_audio, ref_v, end_trim_sec=level_trim_sec)
         levels = [20.0 * np.log10(np.max(np.abs(a)) + 1e-9) if a is not None else None for a in own]
         feats = [segment_features(a, sr) if a is not None else None for a in own]
         if nmfd_hits and truth_path and ref is not None and sl_parts:
@@ -792,6 +809,65 @@ def kit_styles_line(rows: list[dict]) -> str | None:
             "「開・半・閉」は、鳴りの長さに付けた名前で、叩き方そのものではない。")
 
 
+def pooled_time_off(rows: list[dict]) -> dict[str, dict[str, float]]:
+    """時刻の外れた打を、曲をまたいで足す: 種類 → `off5`・`off10`・`hits`（打の数）、`songs`（その種類を比べた曲）、`shifted_songs`
+    （一定のずれ ＝ 曲ごとの、差の中央値、の絶対値が `TIME_SHIFT_SEC` を超える曲）、`median_shift_ms`（一定のずれの、曲をまたいだ中央値）。"""
+    out: dict[str, dict[str, float]] = {}
+    for c in COARSE_CLASSES:
+        vals = [r["time_off_values"][c] for r in rows if c in (r.get("time_off_values") or {})]
+        if vals:
+            shifts = np.array([v[3] for v in vals])
+            out[c] = {"off5": int(sum(v[0] for v in vals)), "off10": int(sum(v[1] for v in vals)), "hits": int(sum(v[2] for v in vals)),
+                      "songs": len(vals), "shifted_songs": int(np.sum(np.abs(shifts) > TIME_SHIFT_SEC * 1000.0)),
+                      "median_shift_ms": float(np.median(shifts))}
+    return out
+
+
+def time_off_line(rows: list[dict]) -> str | None:
+    """まとめの行「時刻の外れた打」（`metrics.hit_time_errors`）。正解の打のある曲が無ければ None。"""
+    pooled = pooled_time_off(rows)
+    if not pooled:
+        return None
+    txt = [f"{c} {v['off5']}／{v['off10']}／{v['hits']}（{100.0 * v['off5'] / v['hits']:.1f}%／{100.0 * v['off10'] / v['hits']:.1f}%。"
+           f"一定のずれは、曲の中央が {v['median_shift_ms']:+.1f} ms、{TIME_SHIFT_SEC * 1000:g} ms を超える曲が {v['shifted_songs']}／{v['songs']}）"
+           for c, v in pooled.items()]
+    return (f"- 時刻の外れた打（全部の曲の合計。{TIME_OFF_SEC[0] * 1000:g} ms 超／{TIME_OFF_SEC[1] * 1000:g} ms 超／比べた打）: " + "、".join(txt) + "。"
+            "MIDI にする打の時刻（合わせ直しの後）と、正解の時刻の差。比べるのは、正解の打と 30 ms 以内で対応の付いた打だけ（余分な打、"
+            "取りこぼした打は、入らない）。「一定のずれ」は、曲と種類ごとの、差の中央値（その種類の打が、まとめて早いか遅いか）。"
+            "プラグインの中の再生では、一定のずれは、音の位置に出ない（切り出した音の頭も、同じだけずれる）。書き出した MIDI を、ほかの音源で"
+            "鳴らすときと、キットを、ほかの MIDI で鳴らすときに、種類の間のずれになる。MIDI だけで鳴らした音の距離では、見えない。"
+            "正解の打がある標本だけに出る（正解の時刻が、音と合っている標本で読む）。")
+
+
+def pooled_rise_gap(rows: list[dict]) -> dict[str, dict[str, float]]:
+    """立ち上がりの位置の、2 つの決め方の差（`refine_onsets` の `stats["rise_gap_ms"]`）を、曲をまたいで数える: 種類 → `songs`
+    （その種類のひな形がある曲）、`over3`（差の絶対値が `TIME_SHIFT_SEC` を超える曲）、`median_ms`（差の、曲をまたいだ中央値）。"""
+    out: dict[str, dict[str, float]] = {}
+    for c in COARSE_CLASSES:
+        vals = np.array([r["rise_gap_values"][c] for r in rows if c in (r.get("rise_gap_values") or {})])
+        if vals.size:
+            out[c] = {"songs": int(vals.size), "over3": int(np.sum(np.abs(vals) > TIME_SHIFT_SEC * 1000.0)), "median_ms": float(np.median(vals))}
+    return out
+
+
+def rise_gap_line(rows: list[dict]) -> str | None:
+    """まとめの行「立ち上がりの位置の、2 つの決め方の差」（正解が要らない）。ひな形のある曲が無ければ None。"""
+    pooled = pooled_rise_gap(rows)
+    if not pooled:
+        return None
+    limit = TIME_SHIFT_SEC * 1000.0
+    txt = [f"{c} {v['over3']}／{v['songs']}（{v['median_ms']:+.1f} ms）" for c, v in pooled.items()]
+    many = [f"{r['id']}（" + " ".join(f"{c[:2]}{g:+.1f}" for c, g in r["rise_gap_values"].items() if abs(g) > limit) + "）"
+            for r in rows if any(abs(g) > limit for g in (r.get("rise_gap_values") or {}).values())]
+    return (f"- 立ち上がりの位置の、2 つの決め方の差（種類ごと。差が {limit:g} ms を超える曲／その種類のひな形がある曲（差の、曲の中央））: "
+            + "、".join(txt) + f"。{limit:g} ms を超える曲と種類: " + ("、".join(many) if many else "無い") + "。"
+            "打点の合わせ直しの最後に、ひな形の立ち上がりの位置を決める 2 つの決め方（いまの valley と、試しの first-rise ＝ `--onset-rule`）の、"
+            "位置の差（first-rise − valley、ms。正なら、いまの決め方の方が、手前）。音と打点だけで数える（正解が要らない）。差の大きい種類は、"
+            "いまの決め方が、打の手前の音（ほかの種類の音の残り、分離のにじみ）の坂を、立ち上がりとみなして、その種類の打を、まとめて早く"
+            f"出している疑いがある（クラウドの標本では、差が {limit:g} ms を超えた（曲 × 種類）の 9 割あまりで、いまの決め方の時刻が、正解から "
+            f"{limit:g} ms を超えてずれていた）。どちらの決め方で合わせた回でも、同じ値が出る。")
+
+
 def tom_at_kick_line(rows: list[dict]) -> str | None:
     """まとめの行「キックと同じ位置のタム」（`metrics.hits_at_same_position`。打点だけで数える）。タムの打のある曲が無ければ None。"""
     tkv = [(str(r["id"]), *r["midi_tom_at_kick_values"]) for r in rows if r.get("midi_tom_at_kick_values")]
@@ -812,7 +888,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
             "dropped", "second_pass", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
-            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "kit_styles", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "midi_tom_at_kick", "open_hihat", "midi_open_hihat", "level_off", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
+            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "kit_styles", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "midi_tom_at_kick", "open_hihat", "midi_open_hihat", "level_off", "time_off", "rise_gap", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
@@ -828,6 +904,8 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "正解のオープンのハイハットの位置に出た打（ハイハットだけ/両方/シンバルだけ/無い。採譜の打）",
              "正解のオープンのハイハットの位置に出た打（同じ順。MIDI にする打）",
              "強さの外れた打（3 dB 超／6 dB 超／比べた打。本当のパートの録音がある標本だけ）",
+             "時刻の外れた打（5 ms 超／10 ms 超／比べた打（その種類の、ずれの中央値 ms）。MIDI にする打。正解の打がある標本だけ）",
+             "立ち上がりの位置の、2 つの決め方の差（first-rise − valley、ms。種類ごと。正解が要らない）",
              "種類ごとの距離（その種類だけを鳴らした音 vs そのパートの音。MIDI だけ／方式 C／自己再現）",
              "種類ごとの距離（MIDI だけ。本当のパートの録音が相手。ある標本だけ）",
              "C の損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "STFT（自己再現）", "パートの和 vs 元",
@@ -943,6 +1021,12 @@ def to_markdown(rows: list[dict], title: str) -> str:
                              "（曲と種類ごとに、差の中央値を引く）。比べるのは、正解の打と 30 ms 以内で対応の付いた打だけ（余分な打、取りこぼした打は、"
                              "入らない）。正解の打と、本当のパートの録音がある標本だけに出る。MIDI だけで鳴らした音の距離は、強さの正しさを測れない"
                              "（打の大きさを本当の値に近づけても、距離は悪くなる側に動く）ので、強さの決め方を変えるときは、この数を見る。")
+        line = time_off_line(rows)
+        if line:
+            lines.append(line)
+        line = rise_gap_line(rows)
+        if line:
+            lines.append(line)
         pdv = [r["part_dist_values"] for r in rows if r.get("part_dist_values")]
         if pdv:
             txt = []
@@ -1019,6 +1103,13 @@ def summary(rows: list[dict]) -> dict:
     - `midi_double_<種類>`: 2 つ鳴る打の割合（`extract.double_sounding_hits`。スネアとハイハット）。足した数は `pooled_double`（`double`・`hits`）。
     - `level_off3_<種類>`／`level_off6_<種類>`: 強さの外れた打（本当のパートの録音での大きさから、3 dB／6 dB を超えて外れる打）の割合
       （`metrics.hit_level_errors`。正解の打と、本当のパートの録音がある標本だけ）。足した数は `pooled_level_off`（`off3`・`off6`・`hits`）。
+    - `time_off5_<種類>`／`time_off10_<種類>`: 時刻の外れた打（MIDI にする打の時刻が、正解から 5 ms／10 ms を超えて外れる打）の割合と、
+      `time_shift_ms_<種類>`（その種類の、一定のずれ ＝ 差の中央値、ms。正なら、遅い）（`metrics.hit_time_errors`。正解の打がある標本だけ）。
+      足した数は `pooled_time_off`（`off5`・`off10`・`hits`、比べた曲 `songs`、一定のずれが 3 ms を超える曲 `shifted_songs`、
+      一定のずれの、曲をまたいだ中央値 `median_shift_ms`）。`means` の `time_shift_ms_<種類>` は、符号つきの平均（早い曲と遅い曲が
+      打ち消し合う ＝ 曲の数は `pooled_time_off` で見る）。
+    - `rise_gap_ms_<種類>`: 立ち上がりの位置の、2 つの決め方の差（first-rise − valley、ms。`refine_onsets` の `stats["rise_gap_ms"]`。
+      正解が要らない）。曲をまたいだ数は `pooled_rise_gap`（ひな形のある曲 `songs`、差が 3 ms を超える曲 `over3`、差の中央値 `median_ms`）。
     - `midi_tom_at_kick`: タムの打のうち、キックと同じ位置の打の割合（`metrics.hits_at_same_position`。タムの打のある曲だけ）。足した数は
       `pooled_tom_at_kick`（`at_kick`・`hits`）。
     - `open_hihat_cymbal`／`midi_open_hihat_cymbal`: 正解のオープンのハイハットのうち、その位置に、シンバルが出た打の割合（採譜の打／MIDI に
@@ -1060,6 +1151,10 @@ def summary(rows: list[dict]) -> dict:
             pooled_level.setdefault(c, [0, 0, 0])
             for k, n in enumerate((n_off3, n_off6, n_hits)):
                 pooled_level[c][k] += n
+        for c, (n_off5, n_off10, n_hits, shift_ms) in (r.get("time_off_values") or {}).items():
+            v[f"time_off5_{c}"], v[f"time_off10_{c}"], v[f"time_shift_ms_{c}"] = n_off5 / n_hits, n_off10 / n_hits, float(shift_ms)
+        for c, gap_ms in (r.get("rise_gap_values") or {}).items():
+            v[f"rise_gap_ms_{c}"] = float(gap_ms)
         if r.get("midi_tom_at_kick_values"):
             n_at_kick, n_tom = r["midi_tom_at_kick_values"]
             v["midi_tom_at_kick"] = n_at_kick / n_tom
@@ -1082,6 +1177,8 @@ def summary(rows: list[dict]) -> dict:
             "pooled_short": {c: {"short": v[0], "hits": v[1]} for c, v in pooled_short.items()},
             "pooled_double": {c: {"double": v[0], "hits": v[1]} for c, v in pooled_double.items()},
             "pooled_level_off": {c: {"off3": v[0], "off6": v[1], "hits": v[2]} for c, v in pooled_level.items()},
+            "pooled_time_off": pooled_time_off(rows),
+            "pooled_rise_gap": pooled_rise_gap(rows),
             "pooled_tom_at_kick": {"at_kick": pooled_tom_at_kick[0], "hits": pooled_tom_at_kick[1]},
             "pooled_kit_styles": pooled_kit_styles(rows),
             "pooled_open_hihat": pooled_open_hihat(rows),
@@ -1116,6 +1213,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kit-styles", default=None, metavar="種類,...",
                     help="キットを、奏法ごとに分ける試し（評価の道具だけで、プラグインには無い）: その種類の打を、パートの音で奏法に分けて、キットの音も、"
                          "打も、その組の中で当てる。いま書けるのは hihat（鳴りの長さで、開・半・閉）。--parts nmfd か nmfd-oracle と一緒に使う")
+    ap.add_argument("--onset-rule", default="valley", metavar="決め方",
+                    help="打点の合わせ直しの最後の、立ち上がりの位置の決め方（試し。評価の道具だけで、プラグインには無い）: valley = いまの決め方"
+                         "（既定。プラグインと同じ）、first-rise = 最初の、はっきりした上がりの位置（種類ごとの割合は `extract.FIRST_RISE_SHARE`。"
+                         "first-rise:0.2 の形で、全部の種類に同じ割合）。前後は、まとめの「時刻の外れた打」で比べる")
+    ap.add_argument("--level-trim", type=float, default=0.0, metavar="ms",
+                    help="打の大きさ（MIDI の強さの元）を測る区間の終わりを、次の同じ種類の打点の、この ms だけ手前で切る（試し。評価の道具だけで、"
+                         "プラグインには無い。既定の 0 は、いまのまま ＝ 次の打点まで）。次の打の立ち上がりが、区間の終わりに入って、弱い打が、"
+                         "大きく測られるのを防ぐ。キットの音の切り出しの終わりと同じにするなら 4。--parts nmfd か nmfd-oracle と一緒に使う。"
+                         "前後は、「強さの外れた打」で比べる")
     ap.add_argument("--kit-size", default="24", help="キット（MIDI 用と方式 C）で種類ごとに残す音の数（既定 24）。種類別なら kick=48,snare=24,hihat=24,cymbal=24")
     ap.add_argument("--choke", choices=sorted(CHOKE_POLICIES), default="all", help="rerender_parts.wav に使うチョークの方針（表には 3 通りとも出る）")
     ap.add_argument("--only", default=None, help="曲 ID をコンマ区切りで指定すると、その曲だけ評価する（例: a01,a07）")
@@ -1163,6 +1269,15 @@ def main(argv: list[str] | None = None) -> int:
         if unknown or not second_pass:
             ap.error(f"--second-pass は、種類をコンマで並べる（{'、'.join(COARSE_CLASSES)}。例: hihat）: {args.second_pass}")
 
+    try:
+        parse_onset_rule(args.onset_rule)
+    except ValueError as e:
+        ap.error(f"--onset-rule: {e}")
+    if not 0.0 <= args.level_trim <= 20.0:
+        ap.error(f"--level-trim は、0〜20（ms）: {args.level_trim}")
+    if args.level_trim > 0.0 and not args.parts.startswith("nmfd"):
+        ap.error("--level-trim は、--parts nmfd か nmfd-oracle と一緒に使う")
+
     kit_styles: tuple[str, ...] = ()
     if args.kit_styles is not None:
         kit_styles = tuple(dict.fromkeys(c.strip() for c in args.kit_styles.split(",") if c.strip()))
@@ -1197,7 +1312,8 @@ def main(argv: list[str] | None = None) -> int:
         rows.append(evaluate_song(d, est, args.max_seconds, song_id=song_id, wav=f, model=model, render=args.render, threshold=threshold, kit_size=args.kit_size, choke=args.choke, start_sec=args.start,
                                   fit_fx=args.fit_fx, fit_seconds=args.fit_seconds, parts_mode=args.parts,
                                   save_kit_dir=args.save_kit, nmfd_residual=not args.nmfd_no_residual, nmfd_legacy=args.nmfd_legacy, tag=args.tag,
-                                  input_level=args.input_level, second_pass=second_pass, kit_styles=kit_styles))
+                                  input_level=args.input_level, second_pass=second_pass, kit_styles=kit_styles,
+                                  onset_rule=args.onset_rule, level_trim_sec=args.level_trim / 1000.0))
     if args.json:
         import json
 

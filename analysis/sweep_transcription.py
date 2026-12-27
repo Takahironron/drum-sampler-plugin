@@ -25,11 +25,16 @@
 
 入力の音量をそろえる処理は、モデルの `.json` の `input_level`（最大値をそろえる。`drumeval.infer`）で、プラグインにも入っている
 （2026-12-20）。この道具は、条件を自分で並べて比べるので、json の値には従わない（json の値は、結果の頭に書く）。
+
+`--json` を付けると、表 2 の数（入力の条件ごとの、種類ごとの「正解／出した打／当たり」、M0-1、キックと同じ位置のタム、オープンの
+ハイハットの位置に出たもの）と、曲ごとの音量と長さ（`levels`。2 つのモデルが、同じ音を測ったかを、後から確かめるため）を、JSON にも
+書く（モデルどうしを比べる `model_report.py` が読む。2026-12-27）。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -86,6 +91,7 @@ class Tally:
         self.classes = classes
         self.pooled = {c: [0, 0, 0] for c in classes}
         self.per_song: list[dict[str, float]] = []  # 曲ごとの {種類: F}（ラベルのある種類だけ）
+        self.per_song_counts: list[dict[str, list[int]]] = []  # 曲ごとの {種類: [正解, 出した打, 当たり]}（ラベルのある種類だけ）
         self.tom_at_kick = [0, 0]  # キックと同じ位置のタム、タムの打（推定の打だけで数える。正解もラベルも要らない）
         # 正解のオープンのハイハットの位置に出たもの（`metrics.open_hihat_outcomes`。細かい種類のある正解だけ）
         self.open_hihat = {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}
@@ -101,16 +107,18 @@ class Tally:
         for k, n in open_hihat_outcomes(ref, est, after_open_sec=OPEN_HIHAT_RUN_SEC).items():
             self.open_hihat_run[k] += n
         st = transcription_scores(ref, est, self.classes)
-        f = {}
+        f, counts = {}, {}
         for c in self.classes:
             if c not in labeled:
                 continue
             f[c] = st[c].f_measure
+            n_hit = int(round(st[c].recall * st[c].n_ref)) if st[c].n_ref and st[c].n_est else 0
             self.pooled[c][0] += st[c].n_ref
             self.pooled[c][1] += st[c].n_est
-            if st[c].n_ref and st[c].n_est:
-                self.pooled[c][2] += int(round(st[c].recall * st[c].n_ref))
+            self.pooled[c][2] += n_hit
+            counts[c] = [st[c].n_ref, st[c].n_est, n_hit]
         self.per_song.append(f)
+        self.per_song_counts.append(counts)
 
     def prf(self, c: str) -> tuple[float, float, float]:
         n_ref, n_est, n_hit = self.pooled[c]
@@ -135,6 +143,19 @@ class Tally:
         n_at, n_tom = self.tom_at_kick
         return f"{n_at}／{n_tom}" if n_tom else "—"
 
+    def summary(self, song_ids: list[str] | None = None) -> dict:
+        """表 2 の 1 行の数を、JSON に書く形で返す（`--json`。`model_report.py` が読む）。`song_ids`（`add` した順）があれば、曲ごとの数も。"""
+        songs = {}
+        if song_ids is not None:
+            songs = {"songs": {sid: {c: {"ref": n[0], "est": n[1], "hit": n[2]} for c, n in counts.items()}
+                               for sid, counts in zip(song_ids, self.per_song_counts)}}
+        return {**songs, "pooled": {c: {"ref": n[0], "est": n[1], "hit": n[2]} for c, n in self.pooled.items()},
+                "f": {c: self.prf(c)[2] for c in self.classes},
+                "m0_pooled": self.m0_pooled(),
+                "m0_per_song_mean": float(np.nanmean(self.m0_per_song())) if self.per_song else float("nan"),
+                "tom_at_kick": {"at_kick": self.tom_at_kick[0], "hits": self.tom_at_kick[1]},
+                "open_hihat": dict(self.open_hihat), "open_hihat_run": dict(self.open_hihat_run)}
+
     def open_hihat_cell(self) -> str:
         """「ハイハットだけ／両方／シンバルだけ／無い」。続けて叩かれる打があれば、その分を、かっこの中に。数える打が無ければ「—」。"""
         def text(oh: dict[str, int]) -> str:
@@ -156,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="表 2 の入力の条件（コンマ区切り）。gain:-12 = 一律に 12 dB 下げる、peak:-15 = 最大値を −15 dBFS に、p95:-30 = p95 を −30 dBFS に、"
                          "squash:0 = 圧縮（コンプ ＋ リミッター）してから、最大値を 0 dBFS に")
     ap.add_argument("--sweep-at", default=",".join(DEFAULT_SWEEP_AT), help="表 3（しきい値ごとの F）を出す入力の条件（コンマ区切り）")
+    ap.add_argument("--json", default=None, help="表 2 の数（入力の条件ごと）を、JSON でも書く先（model_report.py が読む）")
     args = ap.parse_args(argv)
 
     conditions = [c.strip() for c in args.conditions.split(",") if c.strip()]
@@ -225,11 +247,14 @@ def main(argv: list[str] | None = None) -> int:
               "| 曲 | 正解 | 最大値（dBFS） | p95（dBFS） | RMS（dBFS） | " + " | ".join(f"M0-1（{condition_name(c)}）" for c in show) + " |",
               "|---|---|---|---|---|" + "---|" * len(show)]
     peaks, p95s = [], []
+    levels: dict[str, dict[str, float]] = {}  # 曲ごとの音量と長さ（`--json`。同じ音を測ったかを、後から確かめられるように）
     for i, (s, x) in enumerate(zip(songs, audio)):
         peak, p95 = level_db(x, cfg.hop, "peak"), level_db(x, cfg.hop, "p95")
         rms = 10.0 * np.log10(max(float(np.mean(x**2)), 1e-30))
         peaks.append(peak)
         p95s.append(p95)
+        levels[s.song_id] = {"peak_db": round(float(peak), 2), "p95_db": round(float(p95), 2), "rms_db": round(float(rms), 2),
+                             "seconds": round(x.size / cfg.sr, 3)}
         lines.append(f"| {s.song_id} | {'正解' if s.truth == 'hits' else '疑似正解'} | {peak:.1f} | {p95:.1f} | {rms:.1f} | "
                      + " | ".join(f"{per_song[c][i]:.3f}" for c in show) + " |")
     lines += ["", f"- 最大値の中央 {np.median(peaks):.1f} dBFS（{min(peaks):.1f}〜{max(peaks):.1f}）、p95 の中央 {np.median(p95s):.1f} dBFS（{min(p95s):.1f}〜{max(p95s):.1f}）", ""]
@@ -267,6 +292,15 @@ def main(argv: list[str] | None = None) -> int:
         t = tally(probs[cond], thr)
         lines.append("| モデルの値 | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} |")
         lines += ["", "- F が最も高いしきい値: " + "、".join(f"{c} {best[c][1]:g}（{best[c][0]:.3f}）" for c in classes), ""]
+
+    if args.json:
+        summary = {"model": Path(args.model).stem, "stems_dir": str(stems_dir), "n_songs": len(songs), "n_true": n_true,
+                   "max_seconds": args.max_seconds, "classes": list(classes), "thresholds": {c: float(thr_of(c)) for c in classes},
+                   "input_level": str(model_level) if model_level else None, "levels": levels,
+                   "conditions": {cond: {"name": condition_name(cond), **at_model[cond].summary([s.song_id for s in songs])} for cond in conditions}}
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        print(f"書き出した: {args.json}", file=sys.stderr)
 
     text = "\n".join(lines) + "\n"
     if args.out:

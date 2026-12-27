@@ -158,6 +158,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="1 打ずつの音のフォルダ（既定は data/stemgmd_single_hits。fetch_stemgmd_single_hits.py が置く場所）")
     ap.add_argument("--squash", action="store_true", help="圧縮（コンプ ＋ リミッター）して、最大値を 0 dBFS にしてから採譜する（sweep_transcription.py の squash:0 と同じ）")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--json", default=None, help="打をまとめた数（種類ごとの 正解／出した打／当たり）と M0-1 を、JSON でも書く先（model_report.py が読む）")
     args = ap.parse_args(argv)
     if args.input_level and args.input_level != "none":
         try:
@@ -327,7 +328,17 @@ def main(argv: list[str] | None = None) -> int:
         rr = d["hit"] / d["ref"] if d["ref"] else 0.0
         pooled_f[c] = 2 * pp * rr / (pp + rr) if pp + rr > 0 else 0.0
         print(f"{c:8s} {pp:6.3f} {rr:6.3f} {pooled_f[c]:6.3f}  {d['ref']:8d}  {d['tracks']:4d} / {len(tracks)}")
-    print(f"まとめた M0-1: {float(np.mean([pooled_f[c] for c in M0_CLASSES if c in pooled_f])):.3f}")
+    m0_pooled = float(np.mean([pooled_f[c] for c in M0_CLASSES if c in pooled_f]))
+    print(f"まとめた M0-1: {m0_pooled:.3f}")
+    if args.json:
+        # モデルどうしを比べる道具（`model_report.py`）が読む。数は、上の「打をまとめた値」の表と同じ
+        summary = {"model": Path(args.model).stem, "split": args.split, "n_tracks": len(tracks), "seconds": args.seconds,
+                   "sample_kit": [k.name for k in kits], "squash": bool(args.squash), "input_level": str(level) if level else None,
+                   "pooled": {c: {"ref": int(pooled[c]["ref"]), "est": int(pooled[c]["est"]), "hit": int(pooled[c]["hit"]),
+                                  "tracks": int(pooled[c]["tracks"])} for c in classes},
+                   "f_pooled": {c: float(pooled_f[c]) for c in classes}, "m0_pooled": m0_pooled, "m0_per_track_mean": m0}
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
     if by_offset["shifted"] or by_offset["aligned"]:
         def _mean(v: list[float]) -> str:
             return f"{np.mean(v):.3f}（{len(v)} 本）" if v else "（0 本）"
