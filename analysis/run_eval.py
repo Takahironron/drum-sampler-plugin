@@ -38,6 +38,7 @@ from drumeval.extract import (  # noqa: E402
     estimate_velocities,
     head_embedding,
     hit_segments_from_parts,
+    LEVEL_TAIL_DB, LEVEL_TAIL_TRIM_SEC, level_tail_hits,
     SAMPLE_LEAD_SEC, _onset_lag, level_for_velocity, level_range_for, parse_onset_rule, refine_onsets, render_kit, render_midi, segment_features,
     self_render_from_parts, short_ringing_hits, silent_hits, velocity_for_level,
 )
@@ -435,6 +436,11 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
         own = hit_segments_from_parts(part_audio, ref_v, end_trim_sec=level_trim_sec)
         levels = [20.0 * np.log10(np.max(np.abs(a)) + 1e-9) if a is not None else None for a in own]
         feats = [segment_features(a, sr) if a is not None else None for a in own]
+        # 次の打の頭で、大きさが決まる打: 区間の終わり（次の打の立ち上がりの頭）を切ると、大きさが 3 dB を超えて下がる打（音と打点だけで数える）
+        tail = level_tail_hits(part_audio, ref_v)
+        if tail:
+            row["level_tail_values"] = {c: [n, m] for c, (n, m) in tail.items()}
+            row["level_tail"] = " ".join(f"{c[:2]}{n}/{m}" for c, (n, m) in tail.items())
         if nmfd_hits and truth_path and ref is not None and sl_parts:
             # 強さの外れた打: 打の大きさ（MIDI の強さの元）を、本当のパート別の録音での、同じ打の大きさと比べる。正解の打と、
             # 本当のパートの録音がある標本だけ（区分 A のパート別ステムは、分離の道具の出力 ＝ 本当の大きさではないので、出さない）
@@ -883,12 +889,36 @@ def tom_at_kick_line(rows: list[dict]) -> str | None:
             "キックの位置にタムのノートがあり、どちらの強さも、小さく出る。本当に、タムとキックを一緒に叩く曲もあるので、数だけでは、決まらない。")
 
 
+def pooled_level_tail(rows: list[dict]) -> dict[str, dict[str, int]]:
+    """「次の打の頭で、大きさが決まる打」を、曲をまたいで足した数。種類 → その打の数（`tail`）と、比べた打の数（`hits`）。"""
+    out: dict[str, dict[str, int]] = {}
+    for c in COARSE_CLASSES:
+        vals = [r["level_tail_values"][c] for r in rows if c in (r.get("level_tail_values") or {})]
+        if vals:
+            out[c] = {"tail": int(sum(v[0] for v in vals)), "hits": int(sum(v[1] for v in vals))}
+    return out
+
+
+def level_tail_line(rows: list[dict]) -> str | None:
+    """まとめの行「次の打の頭で、大きさが決まる打」（`extract.level_tail_hits`。正解が要らない）。パートの音のある曲が無ければ None。"""
+    pooled = pooled_level_tail(rows)
+    if not pooled:
+        return None
+    txt = [f"{c} {v['tail']}／{v['hits']}（{100.0 * v['tail'] / v['hits']:.1f}%）" for c, v in pooled.items()]
+    return ("- 次の打の頭で、大きさが決まる打（MIDI にする打。全部の曲の合計。その打／比べた打）: " + "、".join(txt) + "。"
+            "打の大きさ（MIDI の強さの元）は、打点から、次の同じ種類の打点までの区間の最大値。その最大値が、区間の終わりの "
+            f"{1000 * LEVEL_TAIL_TRIM_SEC:g} ms（次の打の立ち上がりの頭）にあって、そこを切ると {LEVEL_TAIL_DB:g} dB を超えて下がる打を数える"
+            "（音と打点だけで数える。正解が要らない）。そういう打は、自分の音ではなく、次の打の頭の大きさで、強さが決まっている"
+            "（弱い打の次に、強い打が来ると、弱い打が、大きすぎる強さになる）。区間の終わりを切って測る試しは `--level-trim 4`"
+            "（付けた回でも、この行は、切る前と比べた数を出す）。")
+
+
 def to_markdown(rows: list[dict], title: str) -> str:
     cols = ("id", "start", "seconds", "est_source", "truth", "parts_mode", "f_kick", "f_snare", "f_hihat", "m0_1", "est_counts", "ref_counts", "pseudo_levels",
             "dropped", "second_pass", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
-            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "kit_styles", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "midi_tom_at_kick", "open_hihat", "midi_open_hihat", "level_off", "time_off", "rise_gap", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
+            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "kit_styles", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "midi_tom_at_kick", "open_hihat", "midi_open_hihat", "level_off", "level_tail", "time_off", "rise_gap", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
@@ -904,6 +934,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "正解のオープンのハイハットの位置に出た打（ハイハットだけ/両方/シンバルだけ/無い。採譜の打）",
              "正解のオープンのハイハットの位置に出た打（同じ順。MIDI にする打）",
              "強さの外れた打（3 dB 超／6 dB 超／比べた打。本当のパートの録音がある標本だけ）",
+             "次の打の頭で、大きさが決まる打／比べた打（MIDI にする打。種類別。正解が要らない）",
              "時刻の外れた打（5 ms 超／10 ms 超／比べた打（その種類の、ずれの中央値 ms）。MIDI にする打。正解の打がある標本だけ）",
              "立ち上がりの位置の、2 つの決め方の差（first-rise − valley、ms。種類ごと。正解が要らない）",
              "種類ごとの距離（その種類だけを鳴らした音 vs そのパートの音。MIDI だけ／方式 C／自己再現）",
@@ -1008,6 +1039,9 @@ def to_markdown(rows: list[dict], title: str) -> str:
         line = tom_at_kick_line(rows)
         if line:
             lines.append(line)
+        line = level_tail_line(rows)
+        if line:
+            lines.append(line)
         lov = [r["level_off_values"] for r in rows if r.get("level_off_values")]
         if lov:
             txt = []
@@ -1110,6 +1144,8 @@ def summary(rows: list[dict]) -> dict:
       打ち消し合う ＝ 曲の数は `pooled_time_off` で見る）。
     - `rise_gap_ms_<種類>`: 立ち上がりの位置の、2 つの決め方の差（first-rise − valley、ms。`refine_onsets` の `stats["rise_gap_ms"]`。
       正解が要らない）。曲をまたいだ数は `pooled_rise_gap`（ひな形のある曲 `songs`、差が 3 ms を超える曲 `over3`、差の中央値 `median_ms`）。
+    - `level_tail_<種類>`: 次の打の頭で、大きさが決まる打の割合（`extract.level_tail_hits`。正解が要らない）。足した数は `pooled_level_tail`
+      （`tail`・`hits`）。
     - `midi_tom_at_kick`: タムの打のうち、キックと同じ位置の打の割合（`metrics.hits_at_same_position`。タムの打のある曲だけ）。足した数は
       `pooled_tom_at_kick`（`at_kick`・`hits`）。
     - `open_hihat_cymbal`／`midi_open_hihat_cymbal`: 正解のオープンのハイハットのうち、その位置に、シンバルが出た打の割合（採譜の打／MIDI に
@@ -1151,6 +1187,8 @@ def summary(rows: list[dict]) -> dict:
             pooled_level.setdefault(c, [0, 0, 0])
             for k, n in enumerate((n_off3, n_off6, n_hits)):
                 pooled_level[c][k] += n
+        for c, (n_tail, n_hits) in (r.get("level_tail_values") or {}).items():
+            v[f"level_tail_{c}"] = n_tail / n_hits
         for c, (n_off5, n_off10, n_hits, shift_ms) in (r.get("time_off_values") or {}).items():
             v[f"time_off5_{c}"], v[f"time_off10_{c}"], v[f"time_shift_ms_{c}"] = n_off5 / n_hits, n_off10 / n_hits, float(shift_ms)
         for c, gap_ms in (r.get("rise_gap_values") or {}).items():
@@ -1177,6 +1215,7 @@ def summary(rows: list[dict]) -> dict:
             "pooled_short": {c: {"short": v[0], "hits": v[1]} for c, v in pooled_short.items()},
             "pooled_double": {c: {"double": v[0], "hits": v[1]} for c, v in pooled_double.items()},
             "pooled_level_off": {c: {"off3": v[0], "off6": v[1], "hits": v[2]} for c, v in pooled_level.items()},
+            "pooled_level_tail": pooled_level_tail(rows),
             "pooled_time_off": pooled_time_off(rows),
             "pooled_rise_gap": pooled_rise_gap(rows),
             "pooled_tom_at_kick": {"at_kick": pooled_tom_at_kick[0], "hits": pooled_tom_at_kick[1]},

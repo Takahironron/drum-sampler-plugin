@@ -819,6 +819,31 @@ def hit_segments_from_parts(parts: dict[str, tuple[np.ndarray, int]], hits: list
     return out
 
 
+LEVEL_TAIL_TRIM_SEC = 2 * SAMPLE_LEAD_SEC  # 「次の打の頭」とみなす、区間の終わりの長さ（キットの音の切り出しの終わりと同じ ＝ 4 ms）
+LEVEL_TAIL_DB = 3.0  # 区間の終わりを切ると、大きさがこれを超えて下がる打を、「次の打の頭で、大きさが決まる打」と数える
+
+
+def level_tail_hits(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], trim_sec: float = LEVEL_TAIL_TRIM_SEC,
+                    drop_db: float = LEVEL_TAIL_DB) -> dict[str, tuple[int, int]]:
+    """「次の打の頭で、大きさが決まる打」を、種類ごとに数える: 種類 → (その打の数, 比べた打の数)。
+
+    打の大きさ（MIDI の強さの元）は、打点から、次の同じ種類の打点までの区間の最大値（`hit_segments_from_parts`）。その最大値が、区間の
+    終わりの `trim_sec`（次の打の立ち上がりの頭）にあって、そこを切ると `drop_db` を超えて下がる打を数える。そういう打は、自分の音ではなく、
+    次の打の頭の大きさで、強さが決まっている（弱い打の次に、強い打が来ると、弱い打が、大きすぎる強さになる）。音と打点だけで数える
+    （正解が要らない ＝ 区分 A でも出る）。数えるだけで、打の大きさは、変えない。記録は `docs/phase0/結果/2026-12-27_打点の時刻の精度.md` の 9.5。
+    """
+    full = hit_segments_from_parts(parts, hits)
+    cut = hit_segments_from_parts(parts, hits, end_trim_sec=trim_sec)
+    out: dict[str, tuple[int, int]] = {}
+    for h, a, b in zip(hits, full, cut):
+        if a is None or b is None:
+            continue
+        drop = 20.0 * np.log10(np.max(np.abs(a)) + 1e-9) - 20.0 * np.log10(np.max(np.abs(b)) + 1e-9)
+        n, m = out.get(to_coarse(h.cls), (0, 0))
+        out[to_coarse(h.cls)] = (n + int(drop > drop_db), m + 1)
+    return {c: out[c] for c in COARSE_CLASSES if c in out}
+
+
 def build_kit(
     segments: list[Segment],
     sr: int,

@@ -163,6 +163,33 @@ def test_segment_limit_is_longer_for_cymbals():
     assert np.sum(short[int(3.0 * sr) : int(4.9 * sr)] ** 2) < 0.2 * np.sum(cym[int(3.0 * sr) : int(4.9 * sr)] ** 2)
 
 
+def test_level_tail_hits_counts_hits_whose_level_comes_from_the_next_attack():
+    """`level_tail_hits`（正解の要らない数）: 打の大きさを測る区間の終わり（次の打の立ち上がりの頭）を切ると、大きさが 3 dB を超えて
+    下がる打を、種類ごとに数える。次の打で終わらない区間の打（最後の打、次の打が遠い打）は、下がらない。"""
+    from drumeval.extract import LEVEL_TAIL_DB, LEVEL_TAIL_TRIM_SEC, SAMPLE_LEAD_SEC, level_tail_hits
+
+    assert LEVEL_TAIL_TRIM_SEC == 2 * SAMPLE_LEAD_SEC and LEVEL_TAIL_DB == 3.0  # キットの音の切り出しの終わりと、同じ長さ
+    sr = 8000
+    x = np.zeros(sr * 4)
+
+    def burst(at_sec: float, amp: float, lead_sec: float = 0.0) -> None:  # `lead_sec` だけ、打点より前から鳴り始める音
+        a = int(round((at_sec - lead_sec) * sr))
+        n = int(0.05 * sr)
+        x[a : a + n] += amp * np.exp(-np.arange(n) / (0.01 * sr))
+
+    burst(0.5, 0.05)  # 弱い打（ゴーストノート）
+    burst(0.7, 1.0, 0.002)  # 強い打。音は、打点の 2 ms 前から立ち上がる ＝ 弱い打の区間の終わりに、頭が入る（26 dB 大きい）
+    burst(1.0, 0.8, 0.002)  # 前の打と、ほぼ同じ大きさの打（頭が入っても、3 dB を超えては、変わらない）
+    burst(3.0, 0.5)  # 離れた打
+    hits = [Hit(0.5, "snare", 30), Hit(0.7, "snare", 120), Hit(1.0, "snare", 110), Hit(3.0, "snare", 100), Hit(1.5, "kick", 100)]
+    parts = {"snare": (x, sr), "kick": (np.full(sr * 4, 0.3), sr)}
+    assert level_tail_hits(parts, hits) == {"snare": (1, 4), "kick": (0, 1)}
+    assert level_tail_hits(parts, hits, drop_db=30.0)["snare"] == (0, 4)  # 26 dB の差は、30 dB のしきい値では、数えない
+    assert level_tail_hits(parts, hits, trim_sec=0.001)["snare"] == (0, 4)  # 1 ms だけ切っても、2 ms 前からの頭は、残る
+    assert level_tail_hits({"snare": (x, sr)}, hits) == {"snare": (1, 4)}  # パートの音の無い種類は、数えない
+    assert level_tail_hits(parts, []) == {}
+
+
 def test_hit_segments_end_trim_keeps_the_next_attack_out_of_a_weak_hit():
     """`end_trim_sec`（試し）: 次の打で終わる区間を、次の打点の手前で切る。次の強い打の立ち上がりが、弱い打の区間の終わりに
     入って、弱い打が、強い打の頭の大きさで測られるのを防ぐ。既定（0）は、いまのまま。"""

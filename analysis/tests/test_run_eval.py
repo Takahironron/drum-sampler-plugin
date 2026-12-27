@@ -474,14 +474,24 @@ def test_level_trim_option(tmp_path):
     song.mkdir(parents=True)
     sf.write(song / "drums.wav", render(truth, sr=sr, duration=max(h.time for h in truth) + 1.0).astype(np.float32), sr)
     save_hits_csv(truth, song / "hits.csv")
-    out = tmp_path / "trim.md"
+    out, js = tmp_path / "trim.md", tmp_path / "trim.json"
     r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--parts", "nmfd-oracle", "--start", "0", "--level-trim", "4",
-                        "--out", str(out)], capture_output=True, text=True)
+                        "--out", str(out), "--json", str(js)], capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
     lines = out.read_text(encoding="utf-8").splitlines()
     heads = [h.strip() for h in lines[2].split("|")[1:-1]]
     cells = dict(zip(heads, [v.strip() for v in lines[4].split("|")[1:-1]]))
     assert cells["パートの出どころ"] == "nmfd-oracle、強さの区間の終わり −4 ms"
+    # 正解の要らない数「次の打の頭で、大きさが決まる打」（`extract.level_tail_hits`）: 表の欄、まとめの行、JSON に出る
+    tail = cells["次の打の頭で、大きさが決まる打／比べた打（MIDI にする打。種類別。正解が要らない）"].split()
+    assert [t[:2] for t in tail] == ["ki", "sn", "hi"] and all(int(t[2:].split("/")[0]) <= int(t.split("/")[1]) for t in tail)
+    assert sum(line.startswith("- 次の打の頭で、大きさが決まる打") for line in lines) == 1
+    import json
+
+    summary = json.loads(js.read_text(encoding="utf-8"))
+    assert set(summary["pooled_level_tail"]) == {"kick", "snare", "hihat"}
+    assert all(v["hits"] > 0 and 0 <= v["tail"] <= v["hits"] for v in summary["pooled_level_tail"].values())
+    assert {"level_tail_kick", "level_tail_snare", "level_tail_hihat"} <= set(summary["per_song"]["s01"])
 
 
 def test_open_hihat_outcomes_in_table_summary_and_json(tmp_path):
