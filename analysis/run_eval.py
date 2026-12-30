@@ -71,8 +71,8 @@ from drumeval.metrics import (  # noqa: E402
 )
 from drumeval.second_pass import SECOND_PASS_THRESHOLD, added_with_other_class, second_pass_hits  # noqa: E402
 from drumeval.styles import (  # noqa: E402
-    HAT_BAND_HZ, HAT_HALF_DB, HAT_LATE_SEC, HAT_OPEN_DB, HAT_STYLE_NAMES, HAT_STYLES, STYLE_CLASSES, StyleKit, build_style_kit, hihat_styles,
-    picked_samples, render_midi_styled, short_and_double_by_style, styled_short_and_double,
+    HAT_BAND_HZ, HAT_HALF_DB, HAT_LATE_SEC, HAT_OPEN_DB, HAT_STYLE_NAMES, HAT_STYLES, STYLE_CLASSES, TOGETHER_NAMES, TOGETHER_SEC, StyleKit,
+    build_style_kit, hihat_styles, picked_samples, render_midi_styled, short_and_double_by_style, styled_short_and_double, together_groups,
 )
 from drumeval.timbre import LEVEL_WEIGHT as TIMBRE_LEVEL_WEIGHT, match_timbre  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
@@ -258,7 +258,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                   parts_mode: str = "sl", save_kit_dir: str | None = None, nmfd_residual: bool = True, nmfd_options: dict | None = None,
                   nmfd_legacy: bool = False, tag: str = "", input_level: str | None = None, second_pass: tuple[str, ...] = (),
                   kit_styles: tuple[str, ...] = (), onset_rule: str = "valley", level_trim_sec: float = 0.0,
-                  match_timbre_db: float = 0.0) -> dict:
+                  match_timbre_db: float = 0.0, kit_together: bool = False) -> dict:
     wav = wav or find_stem(song_dir)
 
     def out_path(name: str) -> Path:
@@ -545,9 +545,24 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                 row["kit_styles_values"] = {"hihat": {"hits": n_hat, "samples": {name: n_smp.get(name, 0) for name in HAT_STYLES}}}
                 row["kit_styles"] = "hihat " + "／".join(f"{HAT_STYLE_NAMES[name]} {n_hat[name]}" for name in HAT_STYLES) + (
                     "（音 " + "+".join(str(n_smp.get(name, 0)) for name in HAT_STYLES) + "）" if n_smp else "（分けない: 奏法が 1 つ）")
+            # キットを、一緒に鳴る打ごとに分ける試し（`--kit-together`。`drumeval.styles` の `together_groups`。評価の道具だけ）: 同じ位置で、ほかの
+            # どの種類が鳴っているかで、全部の種類の音の組を分けて、打も、その組の中で当てる。打と、保存するキット・MIDI は、そのまま
+            if kit_together and parts_mode.startswith("nmfd"):
+                styles_m = list(together_groups(hits_midi))
+                kit_s = build_style_kit(segs_p, sr, kit_m, {(to_coarse(h.cls), h.time): g for h, g in zip(hits_midi, styles_m)},
+                                        n_per_class=parse_kit_size(kit_size), confident_in_class=True)
+                row["kit_together_values"] = {}
+                for c in kit_m.parts:
+                    own_g = [g for h, g in zip(hits_midi, styles_m) if to_coarse(h.cls) == c]
+                    n_smp = kit_s.n_samples(c)  # 組が 1 つしか無い種類は、分けない（空）
+                    row["kit_together_values"][c] = {"hits": {g: own_g.count(g) for g in TOGETHER_NAMES if g in own_g},
+                                                     "samples": n_smp or {"all": len(kit_m.all_samples(c))}}
+                row["kit_together"] = " ".join(
+                    f"{c[:2]} " + "・".join(f"{TOGETHER_NAMES[g]}{n}" + (f"({v['samples'].get(g, 0)})" if "all" not in v["samples"] else "") for g, n in v["hits"].items())
+                    + (f"({v['samples']['all']}、分けない)" if "all" in v["samples"] else "") for c, v in row["kit_together_values"].items() if v["hits"])
 
             def midi_render(sel_idx: list[int] | None = None) -> np.ndarray:
-                """MIDI だけで鳴らす（`sel_idx` を渡すと、その打だけ）。`--kit-styles` の回は、打の奏法の組から音を選ぶ。"""
+                """MIDI だけで鳴らす（`sel_idx` を渡すと、その打だけ）。`--kit-styles`・`--kit-together` の回は、打の組から音を選ぶ。"""
                 sel_hits = hits_midi if sel_idx is None else [hits_midi[i] for i in sel_idx]
                 if kit_s is None:
                     return render_midi(sel_hits, kit_m, duration=x.size / sr)
@@ -579,13 +594,14 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
             # 短く鳴る打: 余韻の途中で切れたキットの音が当たり、次の同じ種類の打までの間隔が、その音より長い打（正解が要らない数え方）
             if kit_s is not None:
                 short, double_s = styled_short_and_double(hits_midi, styles_m, kit_s, x.size / sr)
-                # 奏法ごとの、短く鳴る打と 2 つ鳴る打（正解が要らない）: 「開」と出た打に、2 つ鳴る打が多い曲は、その位置を聞く
-                by_style = short_and_double_by_style(hits_midi, styles_m, kit_s, x.size / sr, "hihat")
-                hat_v = row["kit_styles_values"]["hihat"]
-                hat_v["short"] = {name: by_style.get(name, (0, 0, 0))[1] for name in HAT_STYLES}
-                hat_v["double"] = {name: by_style.get(name, (0, 0, 0))[2] for name in HAT_STYLES}
-                row["kit_styles"] = (row["kit_styles"][:-1] + "。2 つ鳴る打 " + "+".join(str(hat_v["double"][name]) for name in HAT_STYLES)
-                                     + "、短く鳴る打 " + "+".join(str(hat_v["short"][name]) for name in HAT_STYLES) + "）")
+                if kit_styles:
+                    # 奏法ごとの、短く鳴る打と 2 つ鳴る打（正解が要らない）: 「開」と出た打に、2 つ鳴る打が多い曲は、その位置を聞く
+                    by_style = short_and_double_by_style(hits_midi, styles_m, kit_s, x.size / sr, "hihat")
+                    hat_v = row["kit_styles_values"]["hihat"]
+                    hat_v["short"] = {name: by_style.get(name, (0, 0, 0))[1] for name in HAT_STYLES}
+                    hat_v["double"] = {name: by_style.get(name, (0, 0, 0))[2] for name in HAT_STYLES}
+                    row["kit_styles"] = (row["kit_styles"][:-1] + "。2 つ鳴る打 " + "+".join(str(hat_v["double"][name]) for name in HAT_STYLES)
+                                         + "、短く鳴る打 " + "+".join(str(hat_v["short"][name]) for name in HAT_STYLES) + "）")
             else:
                 short, double_s = short_ringing_hits(hits_midi, kit_m, x.size / sr), None
             row["midi_short"] = " ".join(f"{c[:2]}{n}/{m}" for c, (n, m) in short.items())
@@ -595,7 +611,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
             row["midi_double"] = " ".join(f"{c[:2]}{n}/{m}" for c, (n, m) in double.items())
             row["midi_double_values"] = {c: [n, m] for c, (n, m) in double.items()}
             # 打の細かい種類（開いた／閉じたハイハット、タムの高さ、ライド／クラッシュ、スネアの打面／リム）と、当たるキットの音の細かい種類が、
-            # 同じ打（正解に、細かい種類がある標本だけ）。音の選び方は `render_midi` と同じ ＝ 打の強さだけ（`--kit-styles` の回は、奏法の組の中で）
+            # 同じ打（正解に、細かい種類がある標本だけ）。音の選び方は `render_midi` と同じ ＝ 打の強さだけ（`--kit-styles`・`--kit-together` の回は、組の中で）
             picked = picked_samples(hits_midi, styles_m, kit_s if kit_s is not None else StyleKit(kit_m))
             if ref is not None:
                 cut_at = {id(s.audio): s.time for s in segs_p}
@@ -1147,6 +1163,44 @@ def pooled_hit_bands(rows: list[dict]) -> dict:
     return out
 
 
+
+
+def pooled_kit_together(rows: list[dict]) -> dict[str, dict]:
+    """`--kit-together` の回の、種類 → `hits`（一緒に鳴る打の組 → 打の数。全部の曲の合計）、`samples`（その種類の音の数の、曲の平均）、`songs`。"""
+    out: dict[str, dict] = {}
+    for r in rows:
+        for c, v in (r.get("kit_together_values") or {}).items():
+            if not v["hits"]:
+                continue
+            tot = out.setdefault(c, {"songs": 0, "hits": {}, "samples": 0.0})
+            tot["songs"] += 1
+            tot["samples"] += sum(v["samples"].values())
+            for g, n in v["hits"].items():
+                tot["hits"][g] = tot["hits"].get(g, 0) + n
+    for tot in out.values():
+        tot["samples"] /= tot["songs"]
+    return out
+
+
+def kit_together_line(rows: list[dict]) -> str | None:
+    """まとめの行「キットを、一緒に鳴る打ごとに分ける試し」（`--kit-together` の回だけ）。"""
+    pooled = pooled_kit_together(rows)
+    if not pooled:
+        return None
+    n_songs = sum(1 for r in rows if r.get("kit_together_values"))
+    return (f"- **キットを、一緒に鳴る打ごとに分ける試し（`--kit-together`）**: {n_songs} 曲。打の組（合計）と、音の数（曲の平均）は、"
+            + "。".join(f"{c} " + "／".join(f"{TOGETHER_NAMES[g]} {v['hits'][g]}" for g in TOGETHER_NAMES if g in v["hits"]) + f"（音 {v['samples']:.0f}）"
+                       for c, v in pooled.items())
+            + f"。同じ位置（{1000 * TOGETHER_SEC:g} ms 以内）で、ほかのどの種類が鳴っているかで、キットの音の組を分けて、打も、その組の中で、強さで当てる"
+            "（音の無い組の打は、分けないキットの音で鳴る。候補は、分けないキットと同じ打 ＝ 分離の確からしさの低い打は、使わない）"
+            "（`drumeval/styles.py` の `together_groups`）。評価の道具だけの試しで、プラグインには無い。打（時刻・種類・強さ）と、書き出す MIDI・"
+            "保存するキットは、分けない回と同じ。変わるのは、MIDI だけで鳴らした音（`rerender_midi.wav`、「STFT（MIDI だけで鳴らす）」、種類ごとの"
+            "距離、位置のずれる打、短く鳴る打、2 つ鳴る打）。組ごとに `--kit-size` 個まで選ぶので、音の数は、分けない回より多い ＝ 距離は、音が"
+            "増えただけでも良くなる（対照は、`--kit-together` を付けずに、`--kit-size` で、上の音の数まで増やした回）。距離が良くなるのは、パート分けで"
+            "分け合った音どうしが、同時の打で、足すと元に戻る組み合わせになる分が大きい、と読んだ ＝ 1 つのパートだけを聞く・別のパターンで"
+            "鳴らすときに、同じだけ良くなるとは限らない。聞くまで、決めない。")
+
+
 def hit_bands_lines(rows: list[dict]) -> list[str]:
     """まとめの行「打の位置での、帯域の差」（種類ごとに 1 行。正解が要らない）。値のある曲が無ければ、空。"""
     pooled = pooled_hit_bands(rows)
@@ -1232,7 +1286,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
             "dropped", "second_pass", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
-            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "kit_styles", "timbre", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "same_type", "midi_tom_at_kick", "open_hihat", "midi_open_hihat", "crash", "midi_crash", "level_off", "level_tail", "time_off", "rise_gap", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
+            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "kit_styles", "kit_together", "timbre", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "same_type", "midi_tom_at_kick", "open_hihat", "midi_open_hihat", "crash", "midi_crash", "level_off", "level_tail", "time_off", "rise_gap", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
@@ -1240,7 +1294,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "分離の確からしさ（種類別の中央値、0〜1）",
              "重ならない打（混合）", "層/音（混合）", "STFT（混合）", "重ならない打（パート別）", "層/音（パート別 3層×3音）", "STFT（A: 3層×3音）",
              "STFT（B: A＋音量合わせ＋チョーク）", "音の数（C: 特徴で選ぶ）", "STFT（C: チョーク全部）", "STFT（C: ハイハットだけ）", "STFT（C: チョーク無し）",
-             "STFT（上限: 全部を代表・自分以外）", "STFT（D: 埋め込みで選ぶ）", "STFT（D の上限）", "音の数（MIDI 用のキット）", "奏法ごとに分けたキット（--kit-styles。打の数と、音の数・2 つ鳴る打・短く鳴る打）", "音色で、強さを動かした打（--match-timbre。種類ごとの 動かした打/打）", "STFT（MIDI だけで鳴らす）", "STFT（MIDI だけ、代表 48 音）",
+             "STFT（上限: 全部を代表・自分以外）", "STFT（D: 埋め込みで選ぶ）", "STFT（D の上限）", "音の数（MIDI 用のキット）", "奏法ごとに分けたキット（--kit-styles。打の数と、音の数・2 つ鳴る打・短く鳴る打）", "一緒に鳴る打ごとに分けたキット（--kit-together。打の数と、かっこの中は音の数）", "音色で、強さを動かした打（--match-timbre。種類ごとの 動かした打/打）", "STFT（MIDI だけで鳴らす）", "STFT（MIDI だけ、代表 48 音）",
              "STFT（MIDI だけ、k-means のキット）",
              "MIDI だけの損失の内訳（種類を自己再現に置き換えたときの下がり幅）", "位置が 5 ms 以上ずれる打の割合（MIDI だけ、種類別）",
              "短く鳴る打／打（MIDI だけ、種類別）", "2 つ鳴る打／打（MIDI だけ。スネアとハイハット）",
@@ -1282,7 +1336,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
                      f"（{SECOND_PASS_THRESHOLD:g}）で拾い直した候補のうち、その種類のパートの音に立ち上がりがあるものを足す（`drumeval/second_pass.py`）。"
                      "評価の道具だけの試しで、プラグインには無い。上の表の「F kick」〜「M0-1」と「推定の打」は、足す前の採譜の打。"
                      "足した後は、「F（MIDI にした打点）」と、下の「MIDI にする打」の行")
-    lines += [line for line in (kit_styles_line(rows), timbre_line(rows), same_type_line(rows)) if line]
+    lines += [line for line in (kit_styles_line(rows), kit_together_line(rows), timbre_line(rows), same_type_line(rows)) if line]
     if m0_true:
         lines.append(f"- M0-1（kick/snare/hihat の F の平均）の平均: {np.mean(m0_true):.3f}（目安 0.85）")
         if text := pooled_counts_text(true_rows):
@@ -1483,6 +1537,7 @@ def summary(rows: list[dict]) -> dict:
       （`hits`・`cymbal`・`hihat`・`none`）。
     - `pooled_kit_styles`: `--kit-styles` の回の、種類 → 奏法ごとの打の数（`open`・`half`・`closed`）と、曲の数（`songs`）、キットを分けた曲の数
       （`split_songs`）、奏法ごとの、短く鳴る打（`short_open` など）と 2 つ鳴る打（`double_open` など）。付けない回は、空。
+    - `pooled_kit_together`: `--kit-together` の回の、種類 → 一緒に鳴る打の組ごとの打の数（`hits`）、音の数の曲の平均（`samples`）、曲の数（`songs`）
     - `same_type_<種類>`: 打と同じ細かい種類の、キットの音が当たる打の割合（`metrics.same_type_hits`。細かい種類のある正解で、その種類の打が 2 つ以上の
       組に分かれる曲だけ）。足した数は `pooled_same_type`（種類 → 組 → `[同じ組の音が当たった打, 比べた打]`）。
     - `pooled_timbre`: `--match-timbre` の回の、種類 → 強さを動かした打の数（`moved`）、打の数（`hits`）、動いた幅の合計（`sum_db`）。付けない回は、空。
@@ -1557,6 +1612,7 @@ def summary(rows: list[dict]) -> dict:
             "hit_bands": pooled_hit_bands(rows),
             "pooled_tom_at_kick": {"at_kick": pooled_tom_at_kick[0], "hits": pooled_tom_at_kick[1]},
             "pooled_kit_styles": pooled_kit_styles(rows),
+            "pooled_kit_together": pooled_kit_together(rows),
             "pooled_timbre": pooled_timbre(rows),
             "pooled_same_type": pooled_same_type(rows),
             "pooled_open_hihat": pooled_open_hihat(rows),
@@ -1593,6 +1649,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--kit-styles", default=None, metavar="種類,...",
                     help="キットを、奏法ごとに分ける試し（評価の道具だけで、プラグインには無い）: その種類の打を、パートの音で奏法に分けて、キットの音も、"
                          "打も、その組の中で当てる。いま書けるのは hihat（鳴りの長さで、開・半・閉）。--parts nmfd か nmfd-oracle と一緒に使う")
+    ap.add_argument("--kit-together", action="store_true",
+                    help="キットを、一緒に鳴る打ごとに分ける試し（評価の道具だけで、プラグインには無い）: 同じ位置で、ほかのどの種類が鳴っているか"
+                         "（ひとり、スネアと、キックと、など）で、全部の種類のキットの音を組に分けて、打も、その組の中で当てる。--parts nmfd か "
+                         "nmfd-oracle と一緒に使う。--kit-styles・--match-timbre とは、一緒に使えない")
     ap.add_argument("--onset-rule", default="valley", metavar="決め方",
                     help="打点の合わせ直しの最後の、立ち上がりの位置の決め方（試し。評価の道具だけで、プラグインには無い）: valley = いまの決め方"
                          "（既定。プラグインと同じ）、first-rise = 最初の、はっきりした上がりの位置（種類ごとの割合は `extract.FIRST_RISE_SHARE`。"
@@ -1666,6 +1726,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.match_timbre > 0.0 and (not args.parts.startswith("nmfd") or args.kit_styles is not None):
         ap.error("--match-timbre は、--parts nmfd か nmfd-oracle と一緒に使う（--kit-styles とは、一緒に使えない）")
 
+    if args.kit_together and (not args.parts.startswith("nmfd") or args.kit_styles is not None or args.match_timbre > 0.0):
+        ap.error("--kit-together は、--parts nmfd か nmfd-oracle と一緒に使う（--kit-styles・--match-timbre とは、一緒に使えない）")
     kit_styles: tuple[str, ...] = ()
     if args.kit_styles is not None:
         kit_styles = tuple(dict.fromkeys(c.strip() for c in args.kit_styles.split(",") if c.strip()))
@@ -1700,7 +1762,7 @@ def main(argv: list[str] | None = None) -> int:
         rows.append(evaluate_song(d, est, args.max_seconds, song_id=song_id, wav=f, model=model, render=args.render, threshold=threshold, kit_size=args.kit_size, choke=args.choke, start_sec=args.start,
                                   fit_fx=args.fit_fx, fit_seconds=args.fit_seconds, parts_mode=args.parts,
                                   save_kit_dir=args.save_kit, nmfd_residual=not args.nmfd_no_residual, nmfd_legacy=args.nmfd_legacy, tag=args.tag,
-                                  input_level=args.input_level, second_pass=second_pass, kit_styles=kit_styles,
+                                  input_level=args.input_level, second_pass=second_pass, kit_styles=kit_styles, kit_together=args.kit_together,
                                   onset_rule=args.onset_rule, level_trim_sec=args.level_trim / 1000.0,
                                   match_timbre_db=args.match_timbre))
     if args.json:

@@ -24,6 +24,14 @@
 （生音のキットの「閉」の打にも、鳴りの長いものがある。足で踏んだ音は、たいてい「閉」に入る）。
 
 クラウドでの比べ（v6。きれいな標本と、分け直したステム）は `docs/phase0/結果/2026-12-27_奏法の分類_キットを奏法ごとに分ける.md`。
+
+**一緒に鳴る打ごとに分ける試し**（`run_eval.py --kit-together`。`together_groups`。同じく、評価の道具だけ）: 奏法ではなく、「同じ位置で、
+ほかのどの種類が鳴っているか」で、全部の種類の音の組を分ける。なぜ: パート分け（NMFD）は、混ざった音を、マスクで分け合うので、スネアと同時の
+ハイハットのパートの音は、ひとりで鳴るハイハットの音と違う（一部が、スネアのパートに入っている）。強さだけで音を選ぶと、ひとりの打に、
+同時の打の音が当たり（その逆も）、足した音が、元と合わない。組を分けると、同時の打の音どうしが、足すと元に戻る組み合わせで鳴る。
+音の選び方・鳴らし方は、奏法のとき（上の 4〜5）と同じだが、候補は、製品のキットと同じ打に限る（分離の確からしさの低い打 ＝ 取り出した音の
+大半が、同時に鳴ったほかの太鼓の打、を、組の中でも使わない。`build_style_kit` の `confident_in_class`）。打（時刻・種類・強さ）も、書き出す
+MIDI のノートも、変わらない ＝ 組は、鳴らすときに、打点から決まる。クラウドでの比べは `docs/phase0/結果/2026-12-31_一緒に鳴る打ごとのキットの音_クラウドの標本での測定.md`。
 """
 
 from __future__ import annotations
@@ -33,8 +41,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .extract import (
-    CHOKE_CLASSES, CHOKE_FADE_SEC, DOUBLE_SOUND_CLASSES, MAX_BOOST_DB, SAMPLE_LEAD_SEC, TAIL_CUT_DB, Kit, Segment, build_kit_by_level,
-    level_for_velocity, level_range_for, max_len_for, second_onset_sec, tail_level_db,
+    CHOKE_CLASSES, CHOKE_FADE_SEC, DOUBLE_SOUND_CLASSES, MAX_BOOST_DB, MIN_CONFIDENCE, SAMPLE_LEAD_SEC, TAIL_CUT_DB, Kit, Segment,
+    build_kit_by_level, confident_segments, level_for_velocity, level_range_for, max_len_for, second_onset_sec, tail_level_db,
 )
 from .labels import Hit, to_coarse
 
@@ -52,6 +60,38 @@ HAT_OPEN_DB = -6.0  # 鳴りを見る所の高さが、頭の山からこれ以�
 HAT_HALF_DB = -15.0  # これ以内なら「半」
 HAT_WEAK_DB = -12.0  # 頭の山が、その曲の大きい打（95% の打）から、これより小さい打は「閉」（弱い打の守り）
 HAT_STRONG_PERCENTILE = 95.0
+
+TOGETHER_SEC = 0.03  # 打点の差がこれ以内の、ほかの種類の打を、「一緒に鳴る打」とする（`metrics.hits_at_same_position` と同じ幅）
+TOGETHER_ALONE = "alone"  # 一緒に鳴る打の無い打の組の名前
+# 一緒に鳴る種類がいくつもあるときに、組の名前にする種類の順（左が先）。音の大きい種類、同じ帯域で重なる種類を、先に見る
+TOGETHER_ORDER = {
+    "kick": ("snare", "cymbal", "hihat"),
+    "snare": ("kick", "cymbal", "hihat"),
+    "hihat": ("snare", "kick", "cymbal"),
+    "tom": ("kick", "snare", "cymbal", "hihat"),
+    "cymbal": ("snare", "kick", "hihat"),
+}
+TOGETHER_NAMES = {"alone": "ひとり", "kick": "キックと", "snare": "スネアと", "hihat": "ハイハットと", "tom": "タムと", "cymbal": "シンバルと"}
+
+
+def together_groups(hits: list[Hit], within_sec: float = TOGETHER_SEC) -> list[str]:
+    """打ごとの、一緒に鳴る打の組の名前（`hits` と同じ順）: 打点の差が `within_sec` 以内にある、ほかの種類の 1 つ（`TOGETHER_ORDER` の順で、
+    先に見つかったもの）。無ければ "alone"。打点と種類だけで決まる（音も、正解も使わない）。
+
+    キックとスネアから見た、同じ位置のタムは、組にしない（v6 は、キックの位置に、余分なタムを出すことがある ＝ 採譜の誤りで、組が割れる）。
+    """
+    times = {c: np.sort(np.array([h.time for h in hits if to_coarse(h.cls) == c], dtype=np.float64)) for c in TOGETHER_ORDER}
+    out = []
+    for h in hits:
+        name = TOGETHER_ALONE
+        for other in TOGETHER_ORDER.get(to_coarse(h.cls), ()):
+            t = times[other]
+            i = int(np.searchsorted(t, h.time - within_sec - 1e-9))
+            if i < t.size and t[i] <= h.time + within_sec + 1e-9:
+                name = other
+                break
+        out.append(name)
+    return out
 
 
 def hihat_ring_db(part: np.ndarray, sr: int, times: list[float] | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -137,20 +177,28 @@ class StyleKit:
 
 
 def build_style_kit(segments: list[Segment], sr: int, base: Kit, styles: dict[tuple[str, float], str],
-                    n_per_class: int | dict[str, int] = 24) -> StyleKit:
+                    n_per_class: int | dict[str, int] = 24, confident_in_class: bool = False) -> StyleKit:
     """キットの音の候補（`segments`）を、奏法ごとに分けて、それぞれから `build_kit_by_level`（製品のキットの選び方）で音を選ぶ。
 
     `styles` は、(粗い種類, 打の時刻) → 奏法。候補の時刻（`Segment.time`）は、打の時刻そのもの。奏法が 1 つしか無い種類は、分けない
     （`base` の音で鳴る ＝ 分けないときと同じ音）。奏法ごとの音の数は、`n_per_class` まで（分けた種類の音は、合わせると増える）。
+
+    `confident_in_class`: 分離の確からしさの低い打を候補から外す下限（`extract.confident_segments`。0.8 と、中央値の小さい方）を、
+    組ごとではなく、その種類の全体で決める ＝ 候補は、製品のキットと同じ打。**一緒に鳴る打で分けるときは、これを付ける**: スネアと同時の
+    ハイハットの組は、どの打も確からしさが低いので、組ごとの中央値で決めると、ほとんどスネアの音のハイハットが、キットに入る
+    （2026-11-16 に、キットから外すと決めた音）。候補の残らない組の打は、`base` の音で鳴る。
     """
     kit = StyleKit(base)
     for cls in sorted({c for c, _ in styles}):
         names = sorted({s for (c, _), s in styles.items() if c == cls})
         if len(names) < 2:
             continue
+        cands = [s for s in segments if s.cls == cls]
+        if confident_in_class:
+            cands = confident_segments(cands)
         for name in names:
-            own = [s for s in segments if s.cls == cls and styles.get((cls, s.time)) == name]
-            sub = build_kit_by_level(own, sr, n_per_class=n_per_class, classes=(cls,))
+            own = [s for s in cands if styles.get((cls, s.time)) == name]
+            sub = build_kit_by_level(own, sr, n_per_class=n_per_class, classes=(cls,), min_confidence=0.0 if confident_in_class else MIN_CONFIDENCE)
             pool = sorted(((smp, peak) for smp, peak, _ in sub.all_samples(cls)), key=lambda t: t[1])
             if pool:
                 kit.pools[(cls, name)] = pool
