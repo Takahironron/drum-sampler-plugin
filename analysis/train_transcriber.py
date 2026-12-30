@@ -15,6 +15,8 @@ E-GMD（実データ。CC BY 4.0。GPU があれば自動で使う）::
   CD 曲のステムを混ぜたモデルは評価用に限る（製品のモデルには権利の明確な音だけを使う。R3）。
 - 出力: `<out>.onnx` と、特徴量の設定・種類・しきい値を書いた `<out>.json`。チェックポイント `<out>.pt` も毎エポック書く。
   エポックごとの検証の結果は `<out>.log.txt` に残る。
+- 途中で止まったら（PC の再起動など）: 同じコマンドの終わりに `--resume` を付けると、最後に終わったエポックの次から続ける
+  （`<out>.resume.pt`。学習が終わると消える）。できる重みは、止めずに走らせたときと同じ（CPU で確かめた。GPU の計算は、もともと最後の桁が揺れる）。
 微調整（実ステムの疑似ラベル。評価用ステムに合わせる。leave-one-out で曲ごとに前後を測る）::
 
     python train_transcriber.py --finetune-stems data\\stems --init-from models/crnn_egmd_v5.pt --holdout all --egmd D:\\data\\e-gmd-v1.0.0 --out models/crnn_ft_v5.onnx
@@ -124,6 +126,13 @@ def format_scores(scores: dict, classes: tuple[str, ...]) -> str:
 
 
 def export_onnx(model, cfg: FeatureConfig, classes: tuple[str, ...], out: Path, threshold: float | dict[str, float], meta_extra: dict) -> Path:
+    """モデルを ONNX と json に書き出す。**渡したモデルは、動かさない**（写しを CPU に移して書き出す）。
+
+    2026-12-31 まで、渡したモデルそのものを CPU に移していて、EMA の重みを書き出した後、GPU に戻していなかった ＝ 途中のエポックで EMA が
+    最良になると、次のエポックの最初の更新（CPU の EMA と、GPU の重みを足す所）で、学習が止まる形だった（v6 までの学習では、たまたま、起きていない）。
+    """
+    import copy
+
     import torch
 
     from drumeval.infer import import_onnxruntime
@@ -131,8 +140,7 @@ def export_onnx(model, cfg: FeatureConfig, classes: tuple[str, ...], out: Path, 
     ort = import_onnxruntime()
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    model.eval()
-    model_cpu = model.to("cpu")
+    model_cpu = copy.deepcopy(model).to("cpu").eval()
     dummy = torch.zeros(1, 200, cfg.n_mels)
     torch.onnx.export(model_cpu, dummy, str(out), input_names=["log_mel"], output_names=["prob"],
                       dynamic_axes={"log_mel": {0: "batch", 1: "frames"}, "prob": {0: "batch", 1: "frames"}},
@@ -235,6 +243,60 @@ def chunk_loader(dataset, batch: int, workers: int, context: str | None = None):
 
     return DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=workers, drop_last=True,
                       multiprocessing_context=context if workers > 0 else None)
+
+
+# 続きから始めるとき（`--resume`）に、違っていてもよい引数（結果に効かないものと、フォルダの場所。中身は `resume_signature` で見る）
+RESUME_FREE_ARGS = ("out", "workers", "device", "resume", "egmd", "bleed_dir", "sample_kits")
+
+
+def resume_signature(args, cfg: FeatureConfig, train, val, bleed: list[Path], sample_kit_names: list[str]) -> dict[str, str]:
+    """途中の学習が、いまの条件の続きかを見分ける印: 引数、学習と検証のトラック（順も）と正解の時刻の直し、にじみの音、キット、対数メル。"""
+    import hashlib
+
+    def digest(lines) -> str:
+        return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+
+    return {**{"--" + k.replace("_", "-"): str(v) for k, v in vars(args).items() if k not in RESUME_FREE_ARGS},
+            "学習のトラック": f"{len(train)} 本 {digest(f'{t.key} {t.offset:.6f}' for t in train)}",
+            "検証のトラック": f"{len(val)} 本 {digest(f'{t.key} {t.offset:.6f}' for t in val)}",
+            "にじみの音": f"{len(bleed)} 本 {digest(b.name for b in bleed)}",
+            "生音のキット": "、".join(sample_kit_names),
+            "対数メル": json.dumps(cfg.__dict__, sort_keys=True)}
+
+
+def save_resume(path: Path, state: dict) -> str:
+    """続きから始めるためのファイルを書く。書き終えてから置き換える（書いている途中で止まっても、前のエポックのものが残る）。
+
+    書けなければ、理由を返す（学習は止めない ＝ 一晩の学習を、続きのファイルのために失わない）。書けたら ""。
+    """
+    import os
+
+    import torch
+
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        torch.save(state, tmp)
+        os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001（ディスクがいっぱい、ほかのプログラムが開いている、など）
+        return f"{type(e).__name__}: {e}"
+    return ""
+
+
+def load_resume(path: Path, signature: dict[str, str]) -> tuple[dict | None, str]:
+    """途中の学習を読む。返すのは（状態、続けられない理由）。条件が違えば、読まない。"""
+    import torch
+
+    if not path.is_file():
+        return None, f"途中の学習が見つからない: {path}（1 つ目のエポックが終わる前に止まったか、もう終わっている）"
+    try:
+        state = torch.load(str(path), map_location="cpu")
+        old = state["signature"]
+    except Exception as e:  # noqa: BLE001（壊れたファイル）
+        return None, f"途中の学習を読めない: {path}（{type(e).__name__}: {e}）"
+    diff = [f"{k}: {old.get(k, '（無い）')} → {signature.get(k, '（無い）')}" for k in {**old, **signature} if old.get(k) != signature.get(k)]
+    if diff:
+        return None, "途中の学習と、いまの条件が違うので、続きから始められない（最初から始めるなら、--resume を外す）:\n  " + "\n  ".join(diff)
+    return state, ""
 
 
 def train_egmd(args) -> int:
@@ -366,11 +428,31 @@ def train_egmd(args) -> int:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     log_path = out.with_suffix(".log.txt")
-    log_path.write_text(f"E-GMD: 学習 {len(train)} 本（キット {len(kits)} 種）、検証 {len(val)} 本、にじみ用の音声 {len(bleed)} 本、"
+    # 途中で止まった学習の続き（エポックの終わりごとに書く。学習が終わったら消す）
+    resume_path = out.with_suffix(".resume.pt")
+    signature = resume_signature(args, cfg, train, val, bleed, sample_kit_names)
+    resumed = None
+    if args.resume:
+        resumed, why = load_resume(resume_path, signature)
+        if resumed is None:
+            print(why, file=sys.stderr)
+            return 1
+        model.load_state_dict(resumed["model"])
+        ema.load_state_dict(resumed["ema"])
+        opt.load_state_dict(resumed["opt"])
+        sched.load_state_dict(resumed["sched"])
+    elif resume_path.is_file():
+        old, _ = load_resume(resume_path, signature)
+        if old:
+            print(f"途中までの学習がある（エポック {old['epoch']}/{args.epochs} まで）: {resume_path}\n"
+                  "  続きから始めるなら、いま止めて、同じコマンドに --resume を付ける。このままなら、最初から始める", flush=True)
+    header = (f"E-GMD: 学習 {len(train)} 本（キット {len(kits)} 種）、検証 {len(val)} 本、にじみ用の音声 {len(bleed)} 本、"
                         f"合成の混ぜ込み {args.synthetic_ratio:g}、hidden {args.hidden}、layers {args.layers}、n_mels {args.n_mels}、pools {args.pools}、"
                         f"delta {not args.no_delta}、EMA {args.ema}、batch {args.batch}、epochs {args.epochs}、lr {args.lr}、"
                         f"増強 {'なし' if args.no_augment else args.augment}、対数メルの log_scale {cfg.log_scale:g}、区間 {args.seconds:g} 秒、"
-                        f"生音のキット {len(sample_kit_names)} 種 × {args.sample_kit_ratio if sample_kit_names else 0:g}{init_note}\n", encoding="utf-8")
+                        f"生音のキット {len(sample_kit_names)} 種 × {args.sample_kit_ratio if sample_kit_names else 0:g}{init_note}\n")
+    # 続きからのときは、ログも、そのエポックまでのものに戻す（--resume を付け忘れて始め直した後だと、前のログは消えている）
+    log_path.write_text(header if resumed is None else resumed["log"], encoding="utf-8")
 
     def log(msg: str) -> None:
         print(msg, flush=True)
@@ -381,8 +463,15 @@ def train_egmd(args) -> int:
     val_examples = load_eval_examples(val, cfg, args.val_seconds)
     best_m0, best_thr = -1.0, 0.5
     t_start = time.time()
-    step = 0
-    for epoch in range(1, args.epochs + 1):
+    step, first_epoch = 0, 1
+    if resumed is not None:
+        best_m0, best_thr, step, first_epoch = resumed["best_m0"], resumed["best_thr"], resumed["step"], resumed["epoch"] + 1
+        t_start -= resumed["elapsed"]
+        log(f"続きから: エポック {first_epoch}/{args.epochs} から（{resume_path.name}。ここまでの最良の検証 M0-1 {best_m0:.3f}）")
+        torch.set_rng_state(resumed["rng"])  # 区間を配る順と、dropout。止めずに走らせたときと同じにする
+        if device.startswith("cuda") and resumed["cuda_rng"]:
+            torch.cuda.set_rng_state_all(resumed["cuda_rng"])
+    for epoch in range(first_epoch, args.epochs + 1):
         ds.set_epoch(epoch)
         model.train()
         losses = []
@@ -440,8 +529,18 @@ def train_egmd(args) -> int:
                          # 生音のキットで鳴らした区間（StemGMD の 1 打ずつの音、CC BY 4.0）。使ったキットの名前と、区間に占める割合
                          **({"sample_kits": sample_kit_names, "sample_kit_ratio": args.sample_kit_ratio} if sample_kit_names else {}),
                          "val_m0_1": best_m0, "val_scores": {str(k): v for k, v in scores.items()}, "seed": args.seed})
-            model.to(device)
+        why = save_resume(resume_path, {"signature": signature, "epoch": epoch, "step": step, "best_m0": float(best_m0), "best_thr": best_thr,
+                                        "elapsed": time.time() - t_start, "log": log_path.read_text(encoding="utf-8"),
+                                        "model": model.state_dict(), "ema": ema.state_dict(),
+                                        "opt": opt.state_dict(), "sched": sched.state_dict(), "rng": torch.get_rng_state(),
+                                        "cuda_rng": torch.cuda.get_rng_state_all() if device.startswith("cuda") else []})
+        if why:
+            print(f"  続きから始めるためのファイルを書けない（学習は続ける）: {resume_path}（{why}）", flush=True)
     log(f"終了。最良の検証 M0-1 {best_m0:.3f}（しきい値 {best_thr}）。モデル: {out}。ログ: {log_path}")
+    try:
+        resume_path.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"途中の学習のファイルを消せない（消してよい）: {resume_path}（{e}）", flush=True)
     return 0
 
 
@@ -802,7 +901,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seconds", type=float, default=60.0, help="古い hits_pseudo.csv（コメント行なし）の区間の長さ（run_eval.py の既定と同じ）")
     ap.add_argument("--mix-init", type=float, default=0.0,
                     help="微調整の後に初期値の重みを混ぜる割合（0〜1。0.5 で半々）。学習した曲に寄り過ぎるのを抑える（robust fine-tuning）。既定 0")
+    ap.add_argument("--resume", action="store_true",
+                    help="途中で止まった E-GMD の学習を、続きから始める（同じコマンドの終わりに付ける。エポックの終わりごとに <out>.resume.pt を書いてある。"
+                         "止まったエポックは、頭からやり直す。条件が違えば、始めない）")
     args = ap.parse_args(argv)
+    if args.resume and (args.finetune_stems or not args.egmd):
+        print("--resume は、--egmd の学習（微調整でないもの）だけ", file=sys.stderr)
+        return 2
     if args.finetune_stems:
         if not args.init_from:
             print("--finetune-stems には --init-from（初期値の .pt）が要る", file=sys.stderr)

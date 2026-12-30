@@ -443,3 +443,84 @@ def test_train_egmd_with_v7_options(tmp_path):
     meta = json.loads(old.with_suffix(".json").read_text(encoding="utf-8"))
     assert meta["features"]["log_scale"] == 1000.0 and meta["augment"] == "v6" and "sample_kits" not in meta and "augment_peak_dbfs" not in meta
     assert "StemGMD" not in meta["trained_on"]
+
+
+def test_interrupted_training_resumes_to_the_same_weights(tmp_path, monkeypatch, capsys):
+    """途中で止まった学習（PC の再起動など）を、`--resume` で、次のエポックから続ける。できる重みは、止めずに走らせたときと同じ。条件が違えば、始めない。"""
+    import torch
+
+    import train_transcriber as tt
+
+    root = tmp_path / "e-gmd"
+    _fake_egmd(root)
+    base = ["--egmd", str(root), "--no-label-offsets", "--epochs", "3", "--batch", "2", "--seconds", "3", "--chunks-per-track", "2", "--workers", "0",
+            "--hidden", "16", "--val-tracks", "1", "--val-seconds", "5", "--max-tracks", "3", "--device", "cpu", "--augment", "v7"]
+    whole, cut = tmp_path / "whole.onnx", tmp_path / "cut.onnx"
+    assert tt.main([*base, "--out", str(whole)]) == 0
+    assert not whole.with_suffix(".resume.pt").exists()  # 終わったら、残さない
+
+    # 2 つ目のエポックの終わり（検証の途中）で止まる。1 つのエポックで 2 回呼ばれる（生の重みと、EMA）
+    real, calls = tt.best_thresholds, []
+
+    def stops_in_the_second_epoch(*a, **k):
+        calls.append(1)
+        if len(calls) > 2:
+            raise KeyboardInterrupt
+        return real(*a, **k)
+
+    monkeypatch.setattr(tt, "best_thresholds", stops_in_the_second_epoch)
+    with pytest.raises(KeyboardInterrupt):
+        tt.main([*base, "--out", str(cut)])
+    monkeypatch.setattr(tt, "best_thresholds", real)
+    assert torch.load(cut.with_suffix(".resume.pt"))["epoch"] == 1
+
+    # 条件が違う・途中の学習が無い・E-GMD の学習でない、のときは、始めない（途中の学習も、そのまま残る）
+    capsys.readouterr()
+    assert tt.main([*base, "--out", str(cut), "--resume", "--lr", "0.002"]) == 1
+    assert "--lr: 0.001 → 0.002" in capsys.readouterr().err
+    assert tt.main([*base, "--out", str(tmp_path / "none.onnx"), "--resume"]) == 1
+    assert "途中の学習が見つからない" in capsys.readouterr().err and not (tmp_path / "none.log.txt").exists()
+    assert tt.main(["--resume", "--out", str(cut)]) == 2
+
+    cut.with_suffix(".log.txt").unlink()  # 付け忘れて始め直した後など、ログが無くても、前のエポックの分は戻る
+    assert tt.main([*base, "--out", str(cut), "--resume"]) == 0
+    a, b = torch.load(whole.with_suffix(".pt")), torch.load(cut.with_suffix(".pt"))
+    assert a["epoch"] == b["epoch"] == 3
+    for part in ("state_dict", "ema_state_dict"):
+        assert a[part].keys() == b[part].keys() and all(torch.equal(a[part][k], b[part][k]) for k in a[part]), part
+    ma, mb = (json.loads(f.with_suffix(".json").read_text(encoding="utf-8")) for f in (whole, cut))
+    assert {k: v for k, v in ma.items() if k != "date"} == {k: v for k, v in mb.items() if k != "date"}
+    log = cut.with_suffix(".log.txt").read_text(encoding="utf-8")
+    assert log.count("E-GMD: 学習") == 1 and "続きから: エポック 2/3 から" in log and all(f"epoch {k} " in log for k in (1, 2, 3))
+    assert not cut.with_suffix(".resume.pt").exists()
+
+    # 続きのファイルを書けなくても、学習は止まらない（理由は出る）
+    def cannot_write(path, state):
+        return "OSError: ディスクがいっぱい"
+
+    monkeypatch.setattr(tt, "save_resume", cannot_write)
+    capsys.readouterr()
+    assert tt.main([*base, "--epochs", "1", "--out", str(tmp_path / "full.onnx")]) == 0
+    assert "書けない（学習は続ける）" in capsys.readouterr().out and (tmp_path / "full.onnx").is_file()
+
+
+def test_export_does_not_move_the_model(tmp_path):
+    """ONNX の書き出しは、渡したモデルを、別の計算機（CPU）に移さず、学習の形（train）も変えない。
+
+    GPU での学習では、書き出した後も、同じ EMA の重みに、GPU の重みを足し続ける。書き出しが EMA を CPU に移すと、次のエポックで止まる
+    （2026-12-31 まで、その形だった。GPU の無い計算機では、止まることそのものは試せないので、「移さない」ことを確かめる）。"""
+    import train_transcriber as tt
+    from drumeval.model import DrumCRNN
+
+    class Watched(DrumCRNN):
+        moves = 0
+
+        def to(self, *args, **kwargs):
+            self.moves += 1  # 写しの分は、写しの側に数えられる
+            return super().to(*args, **kwargs)
+
+    cfg = FeatureConfig()
+    net = Watched(cfg.n_mels, 3, hidden=8, delta=True).train()
+    tt.export_onnx(net, cfg, ("kick", "snare", "hihat"), tmp_path / "m.onnx", 0.5, {"trained_on": "test"})
+    assert net.moves == 0 and net.training
+    assert (tmp_path / "m.onnx").is_file() and json.loads((tmp_path / "m.json").read_text(encoding="utf-8"))["threshold"] == 0.5
