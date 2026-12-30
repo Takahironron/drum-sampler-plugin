@@ -492,15 +492,19 @@ def test_interrupted_training_resumes_to_the_same_weights(tmp_path, monkeypatch,
     assert {k: v for k, v in ma.items() if k != "date"} == {k: v for k, v in mb.items() if k != "date"}
     log = cut.with_suffix(".log.txt").read_text(encoding="utf-8")
     assert log.count("E-GMD: 学習") == 1 and "続きから: エポック 2/3 から" in log and all(f"epoch {k} " in log for k in (1, 2, 3))
+    assert "道具のコード" not in log
     assert not cut.with_suffix(".resume.pt").exists()
 
-    # 続きのファイルを書けなくても、学習は止まらない（理由は出る）
+    # 続きのファイルを書けなくても、学習は止まらない（理由は出る）。学習の途中で、道具のコードが変わったら（git pull）、ログに残る
     def cannot_write(path, state):
         return "OSError: ディスクがいっぱい"
 
     monkeypatch.setattr(tt, "save_resume", cannot_write)
+    codes = iter(["前", "前", "後", "後"])  # 始める前、エポック 1 の頭、エポック 2 の頭（変わった。読み直す）
+    monkeypatch.setattr(tt, "code_digest", lambda: next(codes))
     capsys.readouterr()
-    assert tt.main([*base, "--epochs", "1", "--out", str(tmp_path / "full.onnx")]) == 0
+    assert tt.main([*base, "--epochs", "2", "--out", str(tmp_path / "full.onnx")]) == 0
+    assert "道具のコードが変わった（git pull？）。エポック 2 から" in (tmp_path / "full.log.txt").read_text(encoding="utf-8")
     assert "書けない（学習は続ける）" in capsys.readouterr().out and (tmp_path / "full.onnx").is_file()
 
 

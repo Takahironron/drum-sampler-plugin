@@ -264,6 +264,21 @@ def resume_signature(args, cfg: FeatureConfig, train, val, bleed: list[Path], sa
             "対数メル": json.dumps(cfg.__dict__, sort_keys=True)}
 
 
+def code_digest() -> str:
+    """学習の道具のコード（このファイルと drumeval）の印。学習の途中で変わったことに、気付くため。
+
+    Windows では、エポックごとに作り直すワーカーが、コードをファイルから読み直す（spawn）＝ 学習中に `git pull` すると、次のエポックから、
+    区間の作り方や増強が、新しいコードになる（黙って、条件の混ざった学習になる）。読めないとき（入れ替わっている最中など）は "" ＝ 変わった扱い。
+    """
+    import hashlib
+
+    here = Path(__file__).resolve().parent
+    try:
+        return hashlib.sha256(b"".join(p.read_bytes() for p in [Path(__file__), *sorted((here / "drumeval").glob("*.py"))])).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
 def save_resume(path: Path, state: dict) -> str:
     """続きから始めるためのファイルを書く。書き終えてから置き換える（書いている途中で止まっても、前のエポックのものが残る）。
 
@@ -471,7 +486,13 @@ def train_egmd(args) -> int:
         torch.set_rng_state(resumed["rng"])  # 区間を配る順と、dropout。止めずに走らせたときと同じにする
         if device.startswith("cuda") and resumed["cuda_rng"]:
             torch.cuda.set_rng_state_all(resumed["cuda_rng"])
+    code = code_digest()
+    if resumed is not None and resumed.get("code") != code:
+        log("注意: 学習の道具のコードが、止まる前と変わっている（続きは、新しいコードで走る）")
     for epoch in range(first_epoch, args.epochs + 1):
+        if code != code_digest():
+            code = code_digest()
+            log(f"注意: 学習の途中で、道具のコードが変わった（git pull？）。エポック {epoch} から、新しいコードが混ざりうる")
         ds.set_epoch(epoch)
         model.train()
         losses = []
@@ -529,7 +550,7 @@ def train_egmd(args) -> int:
                          # 生音のキットで鳴らした区間（StemGMD の 1 打ずつの音、CC BY 4.0）。使ったキットの名前と、区間に占める割合
                          **({"sample_kits": sample_kit_names, "sample_kit_ratio": args.sample_kit_ratio} if sample_kit_names else {}),
                          "val_m0_1": best_m0, "val_scores": {str(k): v for k, v in scores.items()}, "seed": args.seed})
-        why = save_resume(resume_path, {"signature": signature, "epoch": epoch, "step": step, "best_m0": float(best_m0), "best_thr": best_thr,
+        why = save_resume(resume_path, {"signature": signature, "code": code, "epoch": epoch, "step": step, "best_m0": float(best_m0), "best_thr": best_thr,
                                         "elapsed": time.time() - t_start, "log": log_path.read_text(encoding="utf-8"),
                                         "model": model.state_dict(), "ema": ema.state_dict(),
                                         "opt": opt.state_dict(), "sched": sched.state_dict(), "rng": torch.get_rng_state(),
