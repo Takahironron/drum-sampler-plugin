@@ -11,13 +11,15 @@
 正解の打も、パート別の録音も、要らない（区分 A で走る）。区間は `run_eval.py` と同じ（`start.txt` → `--start` → ドラムが鳴り始める
 位置の自動検出、から、最大 `--max-seconds` 秒）。**プラグイン・解析の参照実装は、変えない**（`drumeval.analyzer.analyze` を、そのまま呼ぶ）。
 
-比べる 4 つの鳴らし方（どれも、MIDI の情報 ＝ 時刻・種類・強さだけで、キットを鳴らす）:
+比べる鳴らし方（どれも、MIDI の情報 ＝ 時刻・種類・強さだけで、キットを鳴らす）:
 
 - **切り出し**: 区間だけを解析する。`run_eval.py --parts nmfd` の「MIDI だけで鳴らす」と同じ音。
 - **全体**: 曲の全体を解析して、その区間を取り出す。**プラグインで鳴る音**と同じ条件。
 - **区間のキット**: 全体の解析（打、強さ、パートの音）のまま、キットの音だけを、その区間の打から選ぶ。「全体」との差は、キットの音が
   曲のどこから来たか、だけ ＝ これで良くなるなら、理由は、違う区間の音が当たること。
 - **全体・多い音**: 全体の解析のまま、キットの音を、種類ごとに `--more-kit`（既定 72）個まで増やす。
+- **全体・音色**、**多い音・音色**: キットは「全体」「全体・多い音」のまま、打の強さを、±`--tone`（既定 2）dB の中で動かして、その打の
+  音色に近い音に当てる（`drumeval/timbre.py`。評価の道具だけの試しで、プラグインには無い）。
 
 出す数:
 
@@ -55,6 +57,7 @@ from drumeval.extract import (  # noqa: E402
 from drumeval.labels import COARSE_CLASSES, M0_CLASSES  # noqa: E402
 from drumeval.metrics import HIT_BANDS_HIT_FLOOR, HIT_BANDS_HIT_OFF_DB, HIT_WINDOW_GUARD_SEC, HIT_WINDOW_MIN_SEC, HIT_WINDOWS  # noqa: E402
 from drumeval.stems import resolve_start  # noqa: E402
+from drumeval.timbre import match_timbre  # noqa: E402
 from run_eval import _match_rms, list_songs, resolve_model_path  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -63,9 +66,10 @@ HIGH_HZ = 4000.0  # 「4 kHz から上」
 BLOCK_SEC = 15.0  # 「どこを聞くか」の、1 つの長さ
 BLOCK_MIN_HITS = 4  # 15 秒の中の打が、これより少なければ、中央値を出さない
 MIN_HITS = 5  # 区間の中の打が、これより少なければ、値を出さない（`metrics.HIT_BANDS_MIN_HITS` と同じ）
-ARMS = (("cut", "切り出し"), ("whole", "全体"), ("near", "区間のキット"), ("more", "全体・多い音"))
+ARMS = (("cut", "切り出し"), ("whole", "全体"), ("near", "区間のキット"), ("more", "全体・多い音"), ("tone", "全体・音色"), ("more_tone", "多い音・音色"))
 VIEWS = (("all", "全部の帯域"), ("high", "4 kHz から上"))
-RENDER_TAGS = {"cut": "wcut", "whole": "whole", "near": "wnear", "more": "wmore"}  # `--render` の書き出しの名前（rerender_midi_<ここ>.wav）
+# `--render` の書き出しの名前（rerender_midi_<ここ>.wav）
+RENDER_TAGS = {"cut": "wcut", "whole": "whole", "near": "wnear", "more": "wmore", "tone": "wtone", "more_tone": "wmoretone"}
 CLASS_NAMES = {"kick": "キック", "snare": "スネア", "hihat": "ハイハット"}
 RING_SEC = max(MAX_LEN_SEC.values()) + 0.1  # 区間の手前で鳴り始めた音が、区間に残りうる長さ（いちばん長いキットの音 ＋ 余り）
 
@@ -193,8 +197,8 @@ class Arm:
 
 
 def window_arms(x_full: np.ndarray, sr: int, whole: Analysis, start: float, seconds: float, model: str | None = None,
-                hits: list[Hit] | None = None, more_kit: int = 72) -> tuple[np.ndarray, dict[str, Arm]]:
-    """区間（`start` 秒から `seconds` 秒）の、元の音と、4 つの鳴らし方。`whole` は、`analyze(x_full, …, kit_size=0)`。
+                hits: list[Hit] | None = None, more_kit: int = 72, tone_db: float = 2.0) -> tuple[np.ndarray, dict[str, Arm]]:
+    """区間（`start` 秒から `seconds` 秒）の、元の音と、鳴らし方（`ARMS`）。`whole` は、`analyze(x_full, …, kit_size=0)`。
 
     切り出しの解析の採譜は `model`、無ければ、渡された打点 `hits`（ファイルの頭からの時刻）の、区間の中のもの。
     """
@@ -215,10 +219,16 @@ def window_arms(x_full: np.ndarray, sr: int, whole: Analysis, start: float, seco
     kits = {"whole": kit_whole, "near": kit_near}
     if more_kit > 0:
         kits["more"] = kit_from(cands, whole, more_kit)
-    in_window = [Hit(h.time - t0, h.cls, h.velocity) for h in whole.hits if t0 <= h.time < t1]
+    played = {name: whole.hits for name in kits}
+    if tone_db > 0.0:  # キットは、そのまま。打の強さを、少しだけ動かして、音色の合う音に当てる
+        full = {c: (v, sr) for c, v in whole.parts.items() if c in COARSE_CLASSES}
+        for name, tone in (("whole", "tone"), ("more", "more_tone")):
+            if name in kits:
+                kits[tone], played[tone] = kits[name], match_timbre(whole.hits, whole.levels_db, kits[name], full, tone_db)
     parts = {c: v[i0:i1] for c, v in whole.parts.items() if c in COARSE_CLASSES}
     for name, kit in kits.items():
-        arms[name] = Arm(in_window, kit, render_window(whole.hits, kit, i0, i1), parts)
+        in_window = [Hit(h.time - t0, h.cls, h.velocity) for h in played[name] if t0 <= h.time < t1]
+        arms[name] = Arm(in_window, kit, render_window(played[name], kit, i0, i1), parts)
     for name, arm in arms.items():
         shift = 0.0 if name == "cut" else t0
         arm.sources = {c: kit_choice([h for h in arm.hits if h.cls == c], arm.kit, c) - shift for c in arm.kit.parts}
@@ -250,7 +260,7 @@ def window_numbers(x: np.ndarray, sr: int, arms: dict[str, Arm]) -> dict[str, di
     """区間の中の、鳴らし方ごとの数（この道具の頭の 1 と 2）。"""
     seconds = x.size / sr
     x_energy = view_energy(x, sr)
-    part_energy: dict[int, dict[str, np.ndarray]] = {}  # 同じパートの音（全体の解析の 3 つ）は、1 度だけ測る
+    part_energy: dict[int, dict[str, np.ndarray]] = {}  # 同じパートの音（全体の解析の鳴らし方で共通）は、1 度だけ測る
 
     def energy_of(part: np.ndarray) -> dict[str, np.ndarray]:
         if id(part) not in part_energy:
@@ -315,12 +325,12 @@ def song_blocks(x_full: np.ndarray, sr: int, whole: Analysis, block_sec: float =
 
 
 def measure_song(song_id: str, song_dir: Path, wav: Path, model: str | None, max_seconds: float = 60.0, start_sec: float | None = None,
-                 hits: list[Hit] | None = None, more_kit: int = 72, render: bool = False) -> dict:
+                 hits: list[Hit] | None = None, more_kit: int = 72, tone_db: float = 2.0, render: bool = False) -> dict:
     """1 曲を測る。`hits`（ファイルの頭からの時刻）を渡すと、採譜の代わりに使う（テスト用。`model` が無いとき）。"""
     x_full, sr = load_mono(str(wav), None)
     start = resolve_start(song_dir, x_full, sr, start_sec, load=lambda path, target_sr: load_mono(str(path), target_sr)[0])
     whole = analyze(x_full, sr, model, hits=hits, kit_size=0)
-    x, arms = window_arms(x_full, sr, whole, start, max_seconds, model, hits, more_kit)
+    x, arms = window_arms(x_full, sr, whole, start, max_seconds, model, hits, more_kit, tone_db)
     row = {"song": song_id, "seconds": x_full.size / sr, "start": int(start * sr) / sr, "window": x.size / sr,
            "arms": window_numbers(x, sr, arms), "blocks": song_blocks(x_full, sr, whole)}
     if render:
@@ -366,7 +376,8 @@ def report(rows: list[dict], header: list[str]) -> str:
     lines = [f"# 曲の全体の解析と、切り出しだけの解析の比べ（{date.today().isoformat()}）", "", *header, ""]
     lines += ["- どれも、MIDI の情報（時刻・種類・強さ）だけで、キットを鳴らした音。**切り出し** ＝ 区間だけを解析（`run_eval.py` と同じ）、**全体** ＝ 曲の全体を"
               "解析（**プラグインと同じ条件**）、**区間のキット** ＝ 全体の解析のまま、キットの音だけを、区間の中の打から選ぶ、**全体・多い音** ＝ "
-              "全体の解析のまま、キットの音を増やす。",
+              "全体の解析のまま、キットの音を増やす。**全体・音色**、**多い音・音色** ＝ キットは、そのまま、打の強さを、少しだけ動かして、その打の音色に"
+              "近い音に当てる（試し。プラグインには無い）。",
               "- 差は、どれも、打ごとの差の中央値（dB）。負 ＝ 再現の方が小さい。どの数字も、聞いて確かめたものではない。", ""]
 
     lines += ["## 1. 区間での距離と、区間の外の音が当たる打", "",
@@ -448,14 +459,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seconds", type=float, default=60.0, help="比べる区間の長さ（秒。run_eval.py と同じ既定）")
     ap.add_argument("--start", type=float, default=None, help="比べる区間の頭（秒。start.txt のある曲は、start.txt が優先。無ければ、run_eval.py と同じ自動検出）")
     ap.add_argument("--more-kit", type=int, default=72, help="「全体・多い音」の、種類ごとの音の数（0 で、この鳴らし方を省く）")
+    ap.add_argument("--tone", type=float, default=2.0, metavar="dB",
+                    help="「全体・音色」「多い音・音色」で、打の強さを動かす幅（既定 2。0 で、この 2 つを省く）")
     ap.add_argument("--render", action="store_true",
                     help="聞き比べ用の WAV と打点を、曲のフォルダに書く（original_cut.wav、rerender_midi_<" + "・".join(RENDER_TAGS.values())
                          + ">.wav。listen_diff.py --a whole --b wnear --blind で並べて聞ける）。元のステムの音が入る ＝ data/ の外に置かない")
     ap.add_argument("--out", default=None, help="Markdown の出力先。省略時は標準出力")
     ap.add_argument("--json", default=None, help="全部の数（窓と見方の全部、15 秒ごとの値の全部）を、JSON でも書く先")
     args = ap.parse_args(argv)
-    if args.max_seconds <= 0 or args.more_kit < 0:
-        ap.error("--max-seconds は 0 より大きい数、--more-kit は 0 以上の数")
+    if args.max_seconds <= 0 or args.more_kit < 0 or not 0.0 <= args.tone <= 6.0:
+        ap.error("--max-seconds は 0 より大きい数、--more-kit は 0 以上の数、--tone は 0〜6（dB）")
 
     stems_dir = Path(args.stems_dir)
     if not stems_dir.is_dir():
@@ -483,14 +496,15 @@ def main(argv: list[str] | None = None) -> int:
         in_own_folder = song_dir != stems_dir  # 音声が直接並んだ形では、書き出す音の名前が、曲どうしでぶつかる
         if args.render and not in_own_folder:
             print(f"{song_id}: 曲のフォルダが無いので、聞き比べ用の音は書かない", file=sys.stderr)
-        rows.append(measure_song(song_id, song_dir, wav, model, args.max_seconds, args.start, more_kit=args.more_kit, render=args.render and in_own_folder))
+        rows.append(measure_song(song_id, song_dir, wav, model, args.max_seconds, args.start, more_kit=args.more_kit, tone_db=args.tone,
+                                 render=args.render and in_own_folder))
 
     header = [f"- モデル: `{Path(args.model).stem}`", f"- ステム: `{stems_dir}` の {len(rows)} 曲",
               f"- キットの音は、種類ごとに {KIT_SIZE} 個まで（「全体・多い音」は {args.more_kit} 個まで）" if args.more_kit else f"- キットの音は、種類ごとに {KIT_SIZE} 個まで"]
     md = report(rows, header)
     if args.json:
         Path(args.json).parent.mkdir(parents=True, exist_ok=True)
-        Path(args.json).write_text(json.dumps({"model": Path(args.model).stem, "stems_dir": str(stems_dir), "kit_size": KIT_SIZE, "more_kit": args.more_kit,
+        Path(args.json).write_text(json.dumps({"model": Path(args.model).stem, "stems_dir": str(stems_dir), "kit_size": KIT_SIZE, "more_kit": args.more_kit, "tone_db": args.tone,
                                                "block_sec": BLOCK_SEC, "songs": rows}, ensure_ascii=False, indent=1), encoding="utf-8")
         print(f"書き出し: {args.json}", file=sys.stderr)
     if args.out:

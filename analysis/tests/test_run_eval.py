@@ -610,6 +610,58 @@ def test_level_trim_option(tmp_path):
     assert not any(k.startswith("hit_bands") for k in summary["means"])  # 数が多いので、平均の表には入れない
 
 
+def test_match_timbre_option(tmp_path):
+    """`--match-timbre`: 打の強さだけを、少し動かして、音色の合うキットの音に当てる。後の半分だけスネアが響く曲で、距離が下がる。時刻・種類・
+    キット・「代表 48 音」の値は、付けない回と同じ。範囲の外の値、パート分けをしない回、`--kit-styles` と一緒のときは、始める前に止まる。"""
+    import json
+
+    import soundfile as sf
+
+    from drumeval import Hit
+
+    script = Path(__file__).resolve().parents[1] / "run_eval.py"
+    for extra in (["--parts", "nmfd-oracle", "--match-timbre", "9"], ["--match-timbre", "2"],
+                  ["--parts", "nmfd-oracle", "--match-timbre", "2", "--kit-styles", "hihat"]):
+        r = subprocess.run([sys.executable, str(script), str(tmp_path), *extra], capture_output=True, text=True)
+        assert r.returncode == 2 and "--match-timbre" in r.stderr, extra
+
+    sr, beat = 22050, 0.5
+    rng = np.random.default_rng(0)
+    truth = sorted([Hit(0.1 + k * beat, "kick" if k % 4 == 0 else "snare", int(rng.integers(60, 128))) for k in range(80)], key=lambda h: h.time)
+    end = max(h.time for h in truth) + 1.0
+    x = render(truth, sr=sr, duration=end)
+    m = int(0.45 * sr)
+    ring = np.random.default_rng(1).standard_normal(m) * np.exp(-np.arange(m) / (0.25 * sr))
+    for h in truth:
+        if h.cls == "snare" and h.time >= end / 2:
+            i = int(h.time * sr)
+            x[i : i + m] += 0.08 * h.velocity / 127 * ring[: x.size - i]
+    song = tmp_path / "stems" / "s01"
+    song.mkdir(parents=True)
+    sf.write(song / "drums.wav", x.astype(np.float32), sr)
+    save_hits_csv(truth, song / "hits.csv")
+    cells, summary, lines = {}, {}, {}
+    for db in ("0", "2"):
+        out, js = tmp_path / f"t{db}.md", tmp_path / f"t{db}.json"
+        r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--parts", "nmfd-oracle", "--start", "0", "--match-timbre", db,
+                            "--out", str(out), "--json", str(js)], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        lines[db] = out.read_text(encoding="utf-8").splitlines()
+        cells[db] = dict(zip([h.strip() for h in lines[db][2].split("|")[1:-1]], [v.strip() for v in lines[db][4].split("|")[1:-1]]))
+        summary[db] = json.loads(js.read_text(encoding="utf-8"))
+    assert cells["0"]["パートの出どころ"] == "nmfd-oracle" and cells["2"]["パートの出どころ"] == "nmfd-oracle、音色の合う音 ±2 dB"
+    assert float(cells["2"]["STFT（MIDI だけで鳴らす）"]) < float(cells["0"]["STFT（MIDI だけで鳴らす）"])
+    for same in ("STFT（MIDI だけ、代表 48 音）", "音の数（MIDI 用のキット）", "推定の打（種類別）"):
+        assert cells["2"][same] == cells["0"][same], same
+    head = "音色で、強さを動かした打（--match-timbre。種類ごとの 動かした打/打）"
+    assert cells["0"][head] in ("", "—", "-") and cells["2"][head].split()[-1].startswith("sn")
+    tot = summary["2"]["pooled_timbre"]
+    assert summary["0"]["pooled_timbre"] == {} and tot["snare"]["hits"] == 60 and 10 <= tot["snare"]["moved"] <= 60
+    assert 0.0 < tot["snare"]["sum_db"] / tot["snare"]["moved"] <= 2.3
+    assert sum(line.startswith("- **音色の合う音に当てる試し") for line in lines["2"]) == 1
+    assert not any("--match-timbre" in line and line.startswith("- ") for line in lines["0"])
+
+
 def test_open_hihat_outcomes_in_table_summary_and_json(tmp_path):
     """正解のオープンのハイハットの位置に、採譜が出したもの（`metrics.open_hihat_outcomes`）: 表の欄、まとめの行、JSON。オープンの
     ハイハットの無い曲には、出ない。採譜の打（モデルの出力そのまま）と、MIDI にする打の、両方で数える。"""

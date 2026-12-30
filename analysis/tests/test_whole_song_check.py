@@ -56,7 +56,7 @@ def test_whole_arm_is_the_plugin_and_cut_arm_is_the_excerpt(changing_song, whole
     assert product.kit.n_samples("snare") == 24 < whole.kit.n_samples("snare")
     xw, arms = W.window_arms(x, SR, whole, 28.0, 10.0, hits=hits)
     a, b = int(28.0 * SR), int(28.0 * SR) + int(10.0 * SR)
-    assert np.array_equal(xw, x[a:b]) and set(arms) == {"cut", "whole", "near", "more"}
+    assert np.array_equal(xw, x[a:b]) and set(arms) == {"cut", "whole", "near", "more", "tone", "more_tone"}
     assert np.max(np.abs(arms["whole"].mix(xw.size) - preview(product)[a:b])) < 1e-12
     cut = analyze(x[a:b], SR, hits=[Hit(h.time - 28.0, h.cls, None) for h in hits if 28.0 <= h.time < 38.0])
     assert np.max(np.abs(arms["cut"].mix(xw.size) - preview(cut))) < 1e-12
@@ -77,6 +77,14 @@ def test_a_sound_from_another_section_shows_in_the_whole_arm_only(changing_song,
     assert abs(num["whole"]["own"]["snare"]["頭"]["all"]["med"]) < 2.0  # 頭は、尾ほど変わらない
     assert num["whole"]["stft"] > num["near"]["stft"] and num["whole"]["stft"] > num["cut"]["stft"]
     assert abs(num["whole"]["part"]["snare"]["尾"]["all"]["med"]) < 1.0 and "part" not in num["near"]  # パート分けの側では、減っていない
+    # 打の強さを、2 dB まで動かして、音色の合う音に当てる（キットは、全体のまま）: 響く音が当たって、尾の不足が減る。動かすのは、強さだけ
+    assert arms["tone"].kit is arms["whole"].kit and arms["more_tone"].kit is arms["more"].kit
+    assert [(h.time, h.cls) for h in arms["tone"].hits] == [(h.time, h.cls) for h in arms["whole"].hits]
+    lo, hi = arms["whole"].kit.level_range["snare"]
+    moved = [abs(a.velocity - b.velocity) * (hi - lo) / 126 for a, b in zip(arms["tone"].hits, arms["whole"].hits) if a.cls == "snare"]
+    assert max(moved) <= 2.0 + (hi - lo) / 126 and sum(m > 0 for m in moved) >= 0.4 * n
+    assert tail["tone"]["med"] > tail["whole"]["med"] + 3.0 and tail["tone"]["low"] < tail["whole"]["low"]
+    assert num["tone"]["stft"] < num["whole"]["stft"] and num["more_tone"]["stft"] < num["more"]["stft"]
     # 響きの変わらない所の中だけなら、全体のキットでも、差は出ない
     xq, quiet = W.window_arms(x, SR, analyze(x[: int(CHANGE * SR)], SR, hits=[h for h in hits if h.time < CHANGE], kit_size=0), 5.0, 20.0, hits=hits)
     assert abs(W.window_numbers(xq, SR, quiet)["whole"]["own"]["snare"]["尾"]["all"]["med"]) < 1.0
@@ -152,18 +160,18 @@ def test_command_line_matches_run_eval_and_writes_files_for_listening(tmp_path, 
     stems = tmp_path / "stems"
     song = _write_song(stems / "s01", x[int(18.0 * SR) :], [Hit(h.time - 18.0, h.cls, h.velocity) for h in hits if h.time >= 18.0])
     out, js = tmp_path / "out" / "whole.md", tmp_path / "out" / "whole.json"
-    args = [str(stems), "--model", str(MODEL), "--start", "10", "--max-seconds", "12", "--more-kit", "0", "--render", "--out", str(out), "--json", str(js)]
+    args = [str(stems), "--model", str(MODEL), "--start", "10", "--max-seconds", "12", "--more-kit", "0", "--tone", "1.5", "--render", "--out", str(out), "--json", str(js)]
     assert W.main(args) == 0
     d = json.loads(js.read_text(encoding="utf-8"))
     row = d["songs"][0]
-    assert d["kit_size"] == 24 and row["song"] == "s01" and row["start"] == 10.0 and abs(row["window"] - 12.0) < 0.01 and set(row["arms"]) == {"cut", "whole", "near"}
+    assert d["kit_size"] == 24 and d["tone_db"] == 1.5 and row["song"] == "s01" and row["start"] == 10.0 and abs(row["window"] - 12.0) < 0.01 and set(row["arms"]) == {"cut", "whole", "near", "tone"}
     product = evaluate_song(song, None, 12.0, model=str(MODEL), parts_mode="nmfd", start_sec=10.0)
     assert abs(product["stft_midi"] - row["arms"]["cut"]["stft"]) < 1e-9
     md = out.read_text(encoding="utf-8")
-    assert "## 1. 区間での距離" in md and "### スネア" in md and "## 3. どこを聞くか" in md and "切り出し／全体／区間のキット" in md and "多い音 |" not in md
+    assert "## 1. 区間での距離" in md and "### スネア" in md and "## 3. どこを聞くか" in md and "切り出し／全体／区間のキット／全体・音色" in md and "多い音 |" not in md and "多い音・音色 |" not in md
     assert find_stem(song) == song / "drums.wav"
     names = {p.name for p in song.iterdir()}
-    assert {"original_cut.wav", "rerender_midi_wcut.wav", "rerender_midi_whole.wav", "rerender_midi_wnear.wav", "hits_model_whole.mid"} <= names
+    assert {"original_cut.wav", "rerender_midi_wcut.wav", "rerender_midi_whole.wav", "rerender_midi_wnear.wav", "rerender_midi_wtone.wav", "hits_model_whole.mid", "hits_model_wtone.mid"} <= names
     assert not any("wmore" in n for n in names)
     midi = load_hits(song / "hits_model_whole.mid")
     assert len([h for h in midi if h.cls.startswith("snare")]) == row["arms"]["whole"]["outside"]["snare"][1]
@@ -177,6 +185,9 @@ def test_command_line_matches_run_eval_and_writes_files_for_listening(tmp_path, 
     assert W.main([str(stems), "--model", str(tmp_path / "無い.onnx")]) == 1
     err = capsys.readouterr().err
     assert "フォルダが無い" in err and "--only の曲が無い: s99" in err and "モデルが無い" in err
+    with pytest.raises(SystemExit):
+        W.main([str(stems), "--model", str(MODEL), "--tone", "9"])
+    assert "--tone" in capsys.readouterr().err
 
 
 def test_report_marks_missing_values_and_averages():

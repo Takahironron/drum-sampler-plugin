@@ -100,7 +100,9 @@ def test_analyze_stem_cli_with_given_hits(tmp_path):
     assert r.returncode == 0, r.stderr
     m = re.search(r"MIDI だけで鳴らした音と元の距離（多重解像度 STFT）: ([0-9.]+)。", r.stdout)
     assert m and float(m.group(1)) < 0.4, r.stdout
-    assert {p.name for p in out.iterdir()} >= {"kit.json", "hits.mid", "analysis.json", "preview_midi.wav", "original_cut.wav"}
+    assert {p.name for p in out.iterdir()} >= {"kit.json", "hits.mid", "analysis.json", "source.json", "preview_midi.wav", "original_cut.wav"}
+    # 元のステムの場所（プラグインの「kit.json を読む」が、「元のステム」も一緒に読むための、絶対の場所）
+    assert Path(json.loads((out / "source.json").read_text(encoding="utf-8"))["stem"]) == (tmp_path / "drums.wav").resolve()
     hits = load_hits(out / "hits.mid")
     assert len(hits) == len(truth)
     assert abs(hits[0].time - (truth[0].time + 1.5)) < 0.003  # MIDI の時刻は元のファイルの先頭から
@@ -109,6 +111,51 @@ def test_analyze_stem_cli_with_given_hits(tmp_path):
     assert sr == SR and y.size == ref.size == x.size
     assert np.corrcoef(ref, y)[0, 1] > 0.9  # 聞き比べ用の 2 本は、同じ長さ・同じ位置・同じ音量（WAV は 16 bit なので、距離は標準出力の値で見る）
     assert abs(np.sqrt(np.mean(y**2)) / np.sqrt(np.mean(ref**2)) - 1.0) < 0.02
+
+
+def _two_tone_stem() -> tuple[np.ndarray, list[Hit]]:
+    """大きさは近いのに、余韻の長さが交互に違うスネア 16 打（強さだけで音を選ぶと、余韻の違う音が当たる打が出る）。"""
+    x = np.zeros(int(9.0 * SR))
+    hits = []
+    for k in range(16):
+        n = int(0.45 * SR)
+        t = np.arange(n) / SR
+        ring = 0.35 * np.exp(-t / 0.25) if k % 2 else 0.0
+        a = np.random.default_rng(k).standard_normal(n) * (np.exp(-t / 0.03) + ring)
+        a[:20] *= np.arange(20) / 20
+        at = int((0.2 + 0.5 * k) * SR)
+        x[at : at + n] += 0.5 * 10 ** (-0.2 * ((k * 7) % 16) / 20) * a / np.max(np.abs(a))
+        hits.append(Hit(at / SR, "snare", None))
+    return x + 1e-6 * np.random.default_rng(99).standard_normal(x.size), hits
+
+
+def test_analyze_stem_cli_match_timbre_moves_only_the_velocities(tmp_path):
+    """試しの選択肢 `--match-timbre`: キットの音と、打の時刻・種類は、付けない回と同じ。強さだけが、書いた幅の中で動く。"""
+    import soundfile as sf
+
+    x, truth = _two_tone_stem()
+    sf.write(tmp_path / "drums.wav", x.astype(np.float32), SR)
+    save_hits_csv(truth, tmp_path / "hits.csv")
+    base = [sys.executable, str(SCRIPT), str(tmp_path / "drums.wav")]
+    given = ["--hits", str(tmp_path / "hits.csv")]
+    for name, extra in (("now", []), ("tone", ["--match-timbre", "2"])):
+        r = subprocess.run([*base, str(tmp_path / name), *given, *extra], capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        assert ("強さを動かした打" in r.stdout) == (name == "tone")
+    now, tone = tmp_path / "now", tmp_path / "tone"
+    files = sorted(p.relative_to(now) for p in now.rglob("*.wav"))
+    assert files and files == sorted(p.relative_to(tone) for p in tone.rglob("*.wav"))
+    assert all((now / f).read_bytes() == (tone / f).read_bytes() for f in [*files, Path("kit.json")])
+    a, b = load_hits(now / "hits.mid"), load_hits(tone / "hits.mid")
+    assert [(h.time, h.cls) for h in a] == [(h.time, h.cls) for h in b]
+    lo, hi = json.loads((now / "kit.json").read_text(encoding="utf-8"))["level_range_db"]["snare"]
+    moved = [abs(level_for_velocity(h.velocity, (lo, hi)) - level_for_velocity(g.velocity, (lo, hi))) for h, g in zip(a, b) if h.velocity != g.velocity]
+    assert moved and max(moved) <= 2.0 + 1.5 * (hi - lo) / 126  # 幅は、打の本当の大きさから数える ＝ 強さの刻みの分だけ、余る
+    meta = json.loads((tone / "analysis.json").read_text(encoding="utf-8"))
+    assert meta["match_timbre_db"] == 2.0 and meta["match_timbre_moved_hits"] == len(moved)
+    assert "match_timbre_db" not in json.loads((now / "analysis.json").read_text(encoding="utf-8"))
+    r = subprocess.run([*base, str(tmp_path / "bad"), *given, "--match-timbre", "9"], capture_output=True, text=True)
+    assert r.returncode != 0 and not (tmp_path / "bad").exists()
 
 
 def test_analyze_stem_cli_with_the_transcription_model(tmp_path):
