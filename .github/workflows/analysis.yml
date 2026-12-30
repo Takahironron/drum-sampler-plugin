@@ -22,12 +22,15 @@ jobs:
       - run: pip install --index-url https://download.pytorch.org/whl/cpu torch && pip install -r analysis/requirements-ml.txt
       - run: cd analysis && python -m pytest -q tests
 
-  # 道具を走らせるのは、Windows の PC。`PYTHONUTF8` は付けない ＝ 既定の文字コードが UTF-8 でない形（日本語の Windows も、UTF-8 ではない）で走らせて、
-  # 文字コードを書き忘れた読み書きや、パスの区切り、ワーカーの始め方（spawn）の違いで止まる所を、ここで見つける
+  # 道具を走らせるのは、Windows の PC。パスの区切り、ワーカーの始め方（spawn）、git の呼び方などの違いで止まる所を、ここで見つける。
+  # 計算機が英語の Windows なので、`PYTHONUTF8` が無いと、道具の日本語の出力が `\uXXXX` の形になって、出力を比べるテストが落ちる（2026-12-31 に、
+  # 付けずに走らせて、311 のうち 15 がこれで落ちた。ほかは通った）。文字コードを書き忘れた読み書きは、`tests/test_console.py` が見つける
   pytest-windows:
     name: Windows（採点スクリプトのテスト）
     runs-on: windows-2022
     timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

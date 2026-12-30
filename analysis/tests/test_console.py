@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import ast
 import io
 import os
 import subprocess
@@ -51,3 +52,30 @@ def test_keep_printing_leaves_other_streams_alone(monkeypatch):
     print("—、日本語")
     sys.stdout.flush()
     assert sys.stdout.encoding == "cp932" and buffer.getvalue() == "\\u2014、日本語\n".encode("cp932")
+
+
+def _text_io_without_encoding(source: str) -> list[int]:
+    """文字コードを書かずに、文字のファイルを読み書きしている行（`open`、`read_text`、`write_text`）。"""
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call) or any(k.arg in ("encoding", None) for k in node.keywords):  # None は、**kwargs
+            continue
+        name = node.func.id if isinstance(node.func, ast.Name) else node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        if name == "open" and isinstance(node.func, ast.Name):  # 組み込みの open だけ（zipfile などの open は、文字コードを取らない）
+            mode = next((k.value for k in node.keywords if k.arg == "mode"), node.args[1] if len(node.args) > 1 else ast.Constant("r"))
+            if isinstance(mode, ast.Constant) and "b" in str(mode.value):
+                continue
+        elif not (name == "read_text" and not node.args or name == "write_text" and len(node.args) < 2):
+            continue
+        lines.append(node.lineno)
+    return lines
+
+
+def test_tools_say_the_encoding_of_the_files_they_read_and_write():
+    # 書き忘れると、Linux と Mac では動いて、日本語の Windows（既定が cp932）でだけ、止まるか、字が化ける
+    sample = "open('a')\nopen('a', 'rb')\nopen('a', encoding='utf-8')\np.read_text()\np.write_text('x')\np.write_text('x', encoding='utf-8')\nz.open('a')\nopen('a', mode='w')\n"
+    assert _text_io_without_encoding(sample) == [1, 4, 5, 8]
+    tools = [*ANALYSIS.glob("*.py"), *(ANALYSIS / "drumeval").glob("*.py"), *(ANALYSIS.parent / "scripts").glob("*.py")]
+    assert len(tools) > 30
+    missing = {p.name: lines for p in tools if (lines := _text_io_without_encoding(p.read_text(encoding="utf-8")))}
+    assert not missing, missing
