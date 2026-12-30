@@ -241,6 +241,51 @@ def open_hihat_outcomes(reference: Iterable[Hit], estimated: Iterable[Hit], tole
     return out
 
 
+# 打の細かい種類の組（「打の細かい種類と、当たるキットの音の細かい種類が、同じ打」で比べるもの。正解の細かい種類の名前は `labels.FINE_TO_COARSE`）
+KIT_TYPE_GROUPS: dict[str, str] = {
+    "hihat_open": "開", "hihat_closed": "閉", "hihat_pedal": "閉",
+    "tom_high": "高", "tom_mid": "中", "tom_low": "低", "tom_floor": "フロア",
+    "ride": "ライド", "ride_bell": "ライド", "crash": "クラッシュ", "china": "クラッシュ", "splash": "クラッシュ",
+    "snare": "打面", "snare_rim": "打面", "snare_sidestick": "リム",
+}
+
+
+def same_type_hits(reference: Iterable[Hit], hits: Iterable[Hit], sources: Iterable[float | None], cls: str,
+                   tolerance: float = SAME_POSITION_SEC) -> dict[str, tuple[int, int]]:
+    """`cls` の打のうち、**当たるキットの音が、その打と同じ細かい種類のもの**の数。組（`KIT_TYPE_GROUPS`）→ (同じ組の音が当たった打, 比べた打)。
+
+    プラグインは、キットの音を、打の強さだけで選ぶ（`render_midi`）。1 つの種類（ハイハット、タム、シンバル）の中に、開いた音と閉じた音、
+    高いタムと低いタムが混ざっているので、強さが近ければ、開いたハイハットの打で、閉じた音が鳴る（持ち越し 13、14）。それを、正解の
+    細かい種類で数える（正解に、細かい種類がある標本だけ。疑似正解 ＝ 区分 A には、出ない）。
+
+    - `sources` は、`hits` と同じ順の、当たるキットの音を切り出した時刻（秒。音の無い打は None）。
+    - 打の種類も、音の種類も、`tolerance` 秒以内の、正解の打の組で決める。打の側に、正解の打が無い（余分な打）か、2 つの組が
+      重なっている打は、数えない。音の側に、正解の打が無い（余分な打の音）か、2 つの組が重なっている音は、「違う」に数える。
+    - 正解のその種類の打が、1 つの組だけの曲は、何も数えない（空を返す。どの音を選んでも、合う）。
+    """
+    hits, sources = list(hits), list(sources)
+    if len(hits) != len(sources):
+        raise ValueError(f"打の数と、音の時刻の数が違う: {len(hits)} と {len(sources)}")
+    ref = sorted((h.time, KIT_TYPE_GROUPS[h.cls]) for h in reference if to_coarse(h.cls) == cls and h.cls in KIT_TYPE_GROUPS)
+    if len({g for _, g in ref}) < 2:
+        return {}
+    times = np.array([t for t, _ in ref], dtype=np.float64)
+
+    def group_at(t: float) -> str | None:
+        a, b = np.searchsorted(times, [t - tolerance, t + tolerance], side="left")
+        found = {ref[k][1] for k in range(a, b)}
+        return next(iter(found)) if len(found) == 1 else None
+
+    out: dict[str, list[int]] = {}
+    for h, src in zip(hits, sources):
+        if to_coarse(h.cls) != cls or src is None or (want := group_at(h.time)) is None:
+            continue
+        n = out.setdefault(want, [0, 0])
+        n[0] += group_at(src) == want
+        n[1] += 1
+    return {g: (n[0], n[1]) for g, n in out.items()}
+
+
 def m0_transcription_score(
     reference: Iterable[Hit],
     estimated: Iterable[Hit],

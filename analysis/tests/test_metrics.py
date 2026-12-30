@@ -566,6 +566,34 @@ def test_open_hihat_outcomes_can_count_only_hits_played_in_a_row():
     assert open_hihat_outcomes(coarse, [], after_open_sec=1.0) == {"hits": 1, "hihat": 0, "both": 0, "cymbal": 0, "none": 1}
 
 
+def test_same_type_hits_compares_the_hit_with_the_kit_sound_it_gets():
+    """打と同じ細かい種類の音が当たる打: 打の種類も、音の種類も、その時刻の正解の打で決める。余分な打と、2 つの組が重なる打は、数えない。
+    音の側が、余分な打の音なら、「違う」。"""
+    from drumeval.metrics import same_type_hits
+
+    ref = [Hit(1.0, "hihat_open", 90), Hit(2.0, "hihat_closed", 90), Hit(3.0, "hihat_pedal", 60), Hit(4.0, "hihat_open", 90),
+           Hit(5.0, "hihat_closed", 80), Hit(5.01, "hihat_open", 80),  # 2 つの組が重なる
+           Hit(2.0, "snare", 90), Hit(3.0, "snare_sidestick", 90), Hit(4.0, "tom_low", 90), Hit(7.0, "tom_low", 90)]
+    hits = [Hit(1.02, "hihat", 80), Hit(2.0, "hihat", 80), Hit(3.0, "hihat", 80), Hit(4.0, "hihat", 80), Hit(5.0, "hihat", 80), Hit(6.0, "hihat", 80),
+            Hit(2.0, "snare", 80), Hit(3.0, "snare", 80), Hit(4.0, "tom", 80), Hit(7.0, "tom", 80)]
+    sources = [4.0,  # 開いた打に、開いた音
+               1.0,  # 閉じた打に、開いた音
+               2.02,  # ペダルの打に、閉じた音: 同じ組
+               6.0,  # 開いた打に、余分な打の音: 違う
+               1.0, 2.0,  # 組が重なる打と、余分な打: 数えない
+               2.0, 2.0, 4.0, 4.0]
+    assert same_type_hits(ref, hits, sources, "hihat") == {"開": (1, 2), "閉": (1, 2)}
+    assert same_type_hits(iter(ref), iter(hits), iter(sources), "hihat") == {"開": (1, 2), "閉": (1, 2)}  # 1 回しか読めない入力でも、同じ
+    assert same_type_hits(ref, hits, sources, "snare") == {"打面": (1, 1), "リム": (0, 1)}
+    assert same_type_hits(ref, hits, sources, "tom") == {}  # 正解の組が 1 つだけ: どの音でも合うので、数えない
+    assert same_type_hits(ref, hits, sources, "kick") == {}
+    assert same_type_hits(ref, hits, [None] * len(hits), "hihat") == {}  # 音の無い打
+    coarse = [Hit(h.time, "hihat", h.velocity) for h in ref if h.cls.startswith("hihat")]
+    assert same_type_hits(coarse, hits, sources, "hihat") == {}  # 細かい種類の無い正解（疑似正解 ＝ 区分 A）
+    with pytest.raises(ValueError, match="数が違う"):
+        same_type_hits(ref, hits, sources[:-1], "hihat")
+
+
 def test_open_hihat_outcomes_needs_fine_labels():
     """細かい種類の無い正解（疑似正解 ＝ 粗い 5 種類だけ）と、オープンのハイハットの無い曲では、数える打が無い。"""
     from drumeval.metrics import open_hihat_outcomes

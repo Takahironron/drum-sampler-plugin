@@ -291,6 +291,15 @@ def test_run_eval_kit_styles_plays_open_hats_with_open_sounds(tmp_path):
     # この曲では、2 つ鳴る打は「閉」の側（打に無い音は、閉じた打の後に入れた）、短く鳴る打は「開」の側。2 つの数は、違う（取り違えると、落ちる）
     assert by[2] >= 8 and by[0] == 0 and by[3] >= 1 and by[5] == 0 and sum(by[:3]) != sum(by[3:]), row1[cell]
     assert f"そのうち、2 つ鳴る打は 開 {by[0]}／半 {by[1]}／閉 {by[2]}、短く鳴る打は 開 {by[3]}／半 {by[4]}／閉 {by[5]}（正解が要らない数" in md1
+    # 打と同じ細かい種類の音が当たる打: 分けない回は、開いた打の多くに、閉じた音が当たる。分けた回は、ほとんどの打で合う
+    kind = "打と同じ細かい種類の音が当たる打／比べた打（MIDI だけ。正解に、細かい種類がある標本だけ）"
+    same_kind = []
+    for row, md in ((row0, md0), (row1, md1)):
+        got = {g: (int(a), int(b)) for g, a, b in re.findall(r"(開|閉)(\d+)/(\d+)", row[kind])}
+        assert set(got) == {"開", "閉"} and row[kind].startswith("hi ") and got["開"][1] == n_open and got["閉"][1] == n_hat - n_open, row[kind]
+        assert f"、開 {got['開'][0]}/{got['開'][1]}" in md or f"。開 {got['開'][0]}/{got['開'][1]}" in md
+        same_kind.append(got["開"][0] + got["閉"][0])
+    assert same_kind[1] >= n_hat - 4 and same_kind[1] >= same_kind[0] + 5, same_kind
     changed = {"STFT（MIDI だけで鳴らす）", cell}
     same = ("推定", "推定の打（種類別）", "音の数（MIDI 用のキット）", "F（MIDI にした打点。合わせ直しと除外の後）", "STFT（C: チョーク全部）",
             "STFT（MIDI だけ、代表 48 音）", "強さの外れた打")
