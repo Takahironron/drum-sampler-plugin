@@ -358,3 +358,188 @@ def band_balance_db(ref: np.ndarray, est: np.ndarray, sr: int, match_rms: bool =
         est = est * (np.sqrt(np.mean(ref**2)) + 1e-12) / (np.sqrt(np.mean(est**2)) + 1e-12)
     pr, pe = band_powers(ref, sr, bands), band_powers(est, sr, bands)
     return {name: float(10.0 * np.log10((pe[name] + 1e-20) / (pr[name] + 1e-20))) for name, _, _ in bands}
+
+
+# ---------------------------------------------------------------------------
+# 打の位置での、帯域ごとの差（種類ごとの「こもる」「痩せる」「伸びない」を数字にする。打点と音だけで数える ＝ 正解が要らない）
+# ---------------------------------------------------------------------------
+
+# (名前, 打点からの始まり 秒, 終わり 秒)。「頭」は音の立ち上がり、「胴」はその後、「尾」は余韻
+HIT_WINDOWS: tuple[tuple[str, float, float], ...] = (("頭", -0.005, 0.025), ("胴", 0.025, 0.150), ("尾", 0.150, 0.400))
+HIT_WINDOW_GUARD_SEC = 0.005  # 窓は、次の同じ種類の打点の、この秒数だけ手前で切る（次の打の立ち上がりを入れない）
+HIT_WINDOW_MIN_SEC = 0.010  # 切った後に、これより短い窓は数えない
+HIT_BANDS_MIN_HITS = 5  # 数えた窓が、これより少ない窓には、値を出さない
+HIT_BANDS_OFF_DB = 3.0  # まとめの行で「足りない曲」と数える差（dB）
+HIT_BANDS_HIT_OFF_DB = 6.0  # 打ごとに見て、「足りない打」と数える差（dB）
+HIT_BANDS_HIT_FLOOR = 1e-3  # 打ごとの差の、下の床（その帯域の、打ごとのエネルギーの中央値に対する比。−30 dB）
+HIT_BANDS_BAND_FLOOR = 1e-3  # 窓の中の全部の帯域のエネルギー（聞こえ方の重みつき）に対して、これより小さい帯域（−30 dB）は、音が無いとみなす
+# `--json` の名前に使う、窓と帯域の英字の名前（`hit_bands_kick_head_mid` の形）
+HIT_WINDOW_KEYS = {"頭": "head", "胴": "body", "尾": "tail"}
+BAND_KEYS = {"低": "low", "中低": "lowmid", "中": "mid", "高": "high", "超高": "air"}
+
+
+def split_bands(x: np.ndarray, sr: int, bands: Sequence[tuple[str, float, float | None]] = BANDS, order: int = 4) -> dict[str, np.ndarray]:
+    """帯域ごとの波形（バターワースのフィルタを前後に掛ける ＝ 時刻がずれない）。下限がナイキスト周波数より上の帯域は、入れない。
+
+    `band_powers` は、全区間の平均スペクトルを足す。こちらは、時刻を残したまま分けるので、打の位置の窓の中だけを足せる
+    （`hit_band_balance_db`）。帯域の境目では、隣の帯域と重なる（同じフィルタを、比べる 2 つの音の両方に掛けて、差だけを読む）。
+    """
+    from scipy.signal import butter, sosfiltfilt
+
+    x = np.asarray(x, dtype=np.float64).ravel()
+    nyquist = sr / 2.0
+    out: dict[str, np.ndarray] = {}
+    for name, lo, hi in bands:
+        if lo >= nyquist * 0.999:
+            continue
+        top = hi is None or hi >= nyquist * 0.999  # 上限がナイキスト周波数より上なら、上は切らない
+        if lo <= 0.0 and top:
+            out[name] = x.copy()
+            continue
+        if x.size < 64:  # フィルタを前後に掛けるには短すぎる（評価の区間では、起きない）
+            out[name] = np.zeros_like(x)
+            continue
+        if lo <= 0.0:
+            sos = butter(order, hi, "lowpass", fs=sr, output="sos")
+        elif top:
+            sos = butter(order, lo, "highpass", fs=sr, output="sos")
+        else:
+            sos = butter(order, (lo, hi), "bandpass", fs=sr, output="sos")
+        out[name] = sosfiltfilt(sos, x)
+    return out
+
+
+def a_weight_db(freq_hz: float) -> float:
+    """A 特性の重み（dB。1 kHz で 0）。帯域ごとの、聞こえ方に近い重みに使う。"""
+    f2 = float(freq_hz) ** 2
+    ra = (12194.0**2 * f2**2) / ((f2 + 20.6**2) * np.sqrt((f2 + 107.7**2) * (f2 + 737.9**2)) * (f2 + 12194.0**2))
+    return float(20.0 * np.log10(ra) + 2.0)
+
+
+def band_loudness_weights(bands: Sequence[tuple[str, float, float | None]] = BANDS) -> dict[str, float]:
+    """帯域の名前 → エネルギーに掛ける、聞こえ方の重み（A 特性。帯域の真ん中 ＝ 下限と上限の幾何平均での値。下限が 40 Hz より
+    下なら 40 Hz から、上限が無ければ 20 kHz まで、として）。低い帯域は、エネルギーが大きくても、聞こえ方は小さい（200 Hz 未満は
+    約 −21 dB）。キックの立ち上がりの高い音は、エネルギーでは、低い音の −40 dB ほどしか無いが、聞こえる ＝ エネルギーの比だけで、
+    「音が無い」と決めない。"""
+    out: dict[str, float] = {}
+    for name, lo, hi in bands:
+        centre = float(np.sqrt(max(lo, 40.0) * (hi if hi is not None else 20000.0)))
+        out[name] = 10.0 ** (a_weight_db(centre) / 10.0)
+    return out
+
+
+def _hit_window_energies(signals: Sequence[dict[str, np.ndarray]], names: Sequence[str], sr: int, ts: Sequence[float],
+                         w_start: float, w_end: float, n: int) -> list[np.ndarray]:
+    """打点 `ts`（昇順）の窓（打点からの秒 `w_start`〜`w_end`。次の打点の `HIT_WINDOW_GUARD_SEC` 手前で切り、切った後に
+    `HIT_WINDOW_MIN_SEC` より短い窓は、数えない）ごとの、帯域ごとのエネルギーを、`signals`（`split_bands` で分けた音）の音ごとに返す
+    （どれも、数えた窓 × 帯域 の配列。数える窓は、どの音でも同じ）。"""
+    min_len = int(round(HIT_WINDOW_MIN_SEC * sr))
+    rows: list[list[list[float]]] = [[] for _ in signals]
+    for i, t in enumerate(ts):
+        end = t + w_end
+        if i + 1 < len(ts):
+            end = min(end, ts[i + 1] - HIT_WINDOW_GUARD_SEC)
+        a = max(int(round((t + w_start) * sr)), 0)
+        b = min(int(round(end * sr)), n)
+        if b - a < min_len:
+            continue
+        for out, sig in zip(rows, signals):
+            out.append([float(np.sum(sig[name][a:b] ** 2)) for name in names])
+    return [np.asarray(r, dtype=np.float64).reshape(-1, len(names)) for r in rows]
+
+
+def hit_band_balance_db(ref_bands: dict[str, np.ndarray], est_bands: dict[str, np.ndarray], sr: int, times: Iterable[float],
+                        windows: Sequence[tuple[str, float, float]] = HIT_WINDOWS, min_hits: int = HIT_BANDS_MIN_HITS,
+                        bands: Sequence[tuple[str, float, float | None]] = BANDS) -> dict[str, dict]:
+    """1 つの種類の打点 `times` の窓の中だけで、`est` の帯域ごとのエネルギーから、`ref` のものを引いた差（dB）。
+
+    `ref_bands`・`est_bands` は、`split_bands` で分けた、元の音と、比べる音（再現）。窓は `windows`（打点からの秒）。次の同じ種類の
+    打点の `HIT_WINDOW_GUARD_SEC` 手前で切り、切った後に `HIT_WINDOW_MIN_SEC` より短い窓は、数えない。**音量は、そろえない**
+    （プラグインで鳴る大きさのまま比べる）。
+
+    返すのは、窓の名前 → `{"n": 数えた窓の数, "db": {帯域: 差}, "med": {帯域: 打ごとの差の中央値}, "low": {帯域: 足りない打の割合}}`。
+    数えた窓が `min_hits` より少ない窓は、入れない。`ref` にも `est` にも、ほとんど音の無い帯域（聞こえ方の重み ＝
+    `band_loudness_weights(bands)` を掛けて、窓の中の `ref` の全部の帯域のエネルギーの `HIT_BANDS_BAND_FLOOR` 倍より小さい）は、
+    どれにも、入れない（聞こえない音どうしの比を、差として出さない）。
+    - `db`: 窓ごとのエネルギーを、打をまたいで足してから、比を取った差（大きい打ほど、重く数える）。負なら、その種類の打の所で、
+      `est` のその帯域が足りない（頭の「中」「高」が負 ＝ 立ち上がりがこもる。尾が負 ＝ 余韻が伸びない）。**大きい打 2〜3 個で
+      決まることがある**（その帯域の音が、少しの窓に集まっている曲）。
+    - `med`: 打ごとの差（dB）の中央値 ＝ ふつうの打での差。`db` が大きく負でも、これが 0 に近ければ、多くの打では足りていて、
+      足りないのは、少しの（大きい）打。どの打でも足りない音は、`db` と `med` の両方が負になる。
+    - `low`: 打ごとに比べて、`est` が `HIT_BANDS_HIT_OFF_DB` を超えて小さい打の割合（0〜1）。足した値は、足りない打と余る打が
+      打ち消し合うので、打ごとの揺れ（ある打では鳴り、ある打では鳴らない）は、こちらに出る。
+    打ごとの差（`med` と `low`）は、その帯域に、ほとんど音の無い打で、小さい数どうしの比にならないように、両方に、床（その帯域の、
+    打ごとの `ref` のエネルギーの中央値の `HIT_BANDS_HIT_FLOOR` 倍 ＋ 打ごとの、全部の帯域のエネルギー（聞こえ方の重みつき）の
+    中央値の `HIT_BANDS_BAND_FLOOR` 倍を、その帯域の重みで割った値）を足してから比べる。
+
+    その打の所で一緒に鳴る、ほかの種類の音も、両方に入る（その種類だけの差ではない。その種類だけを見るには、`ref` に本当の
+    パート別の録音、`est` に、その種類だけを鳴らした音を渡す）。
+    """
+    ts = sorted(float(t) for t in times)
+    names = [name for name in ref_bands if name in est_bands]
+    if not ts or not names:
+        return {}
+    n = min(min(ref_bands[name].size for name in names), min(est_bands[name].size for name in names))
+    loudness = band_loudness_weights(bands)
+    weight = np.array([loudness.get(name, 1.0) for name in names])
+    out: dict[str, dict] = {}
+    for w_name, w_start, w_end in windows:
+        r, e = _hit_window_energies((ref_bands, est_bands), names, sr, ts, w_start, w_end, n)
+        if r.shape[0] < max(min_hits, 1):
+            continue
+        total = (r * weight).sum(axis=1)  # 打ごとの、全部の帯域のエネルギー（聞こえ方の重みつき）
+        heard = weight * np.maximum(r.sum(axis=0), e.sum(axis=0)) >= HIT_BANDS_BAND_FLOOR * total.sum()
+        pooled = 10.0 * np.log10((e.sum(axis=0) + 1e-20) / (r.sum(axis=0) + 1e-20))
+        floor = HIT_BANDS_HIT_FLOOR * np.median(r, axis=0) + HIT_BANDS_BAND_FLOOR * float(np.median(total)) / weight + 1e-20
+        per_hit = 10.0 * np.log10((e + floor) / (r + floor))
+        low = np.mean(per_hit < -HIT_BANDS_HIT_OFF_DB, axis=0)
+        med = np.median(per_hit, axis=0)
+        out[w_name] = {"n": int(r.shape[0]), "db": {name: float(v) for name, v, ok in zip(names, pooled, heard) if ok},
+                       "med": {name: float(v) for name, v, ok in zip(names, med, heard) if ok},
+                       "low": {name: float(v) for name, v, ok in zip(names, low, heard) if ok}}
+    return out
+
+
+MONO_SAME_RATIO = 1e-8  # 左右の差のエネルギーが、全体の、これ以下なら、左右は同じ音（モノラルを 2 チャンネルで書いたファイル）とみなす
+
+
+def stereo_is_wide(left: np.ndarray, right: np.ndarray) -> bool:
+    """左右が、違う音か（差のエネルギーが、全体の `MONO_SAME_RATIO` を超える）。無音と、左右が同じ音は、False。"""
+    n = min(left.size, right.size)
+    total = float(np.sum(left[:n] ** 2) + np.sum(right[:n] ** 2))
+    return total > 0.0 and float(np.sum((left[:n] - right[:n]) ** 2)) > MONO_SAME_RATIO * total
+
+
+def hit_band_mono_loss_db(left_bands: dict[str, np.ndarray], right_bands: dict[str, np.ndarray], sr: int, times: Iterable[float],
+                          windows: Sequence[tuple[str, float, float]] = HIT_WINDOWS, min_hits: int = HIT_BANDS_MIN_HITS,
+                          bands: Sequence[tuple[str, float, float | None]] = BANDS) -> dict[str, dict]:
+    """ステレオの音を、モノラル（左右の平均）にすると、1 つの種類の打点 `times` の窓の中で、帯域ごとのエネルギーが、どれだけ
+    減るか（dB。0 以下）。
+
+    `left_bands`・`right_bands` は、左と右を、`split_bands` で分けたもの。差は `10 log10(Σ E[(左+右)/2] / Σ (E[左]+E[右])/2)`
+    （窓ごとのエネルギーを、打をまたいで足してから、比べる）。左右が同じ音（中央の音）なら 0、左右で関係の無い音（広がり、残響）
+    は −3 dB、左右で逆の向きの音は、消える。プラグインの「元のステム」は、ファイルのチャンネルのまま鳴り、「再現」は、モノラルの
+    解析から作ったモノラルの音が、中央で鳴る ＝ **解析が完全でも、この分だけ、再現のその帯域が小さい**。窓と数え方は、
+    `hit_band_balance_db`（モノラルどうしの差）と同じなので、足せば、「再現 − ステレオの元」になる。
+
+    返すのは、窓の名前 → `{"n": 数えた窓の数, "db": {帯域: 差}}`（数えた窓が `min_hits` より少ない窓は、入れない。左右の平均の
+    エネルギーが、ほとんど無い帯域 ＝ `hit_band_balance_db` と同じ決め方、は、入れない）。
+    """
+    ts = sorted(float(t) for t in times)
+    names = [name for name in left_bands if name in right_bands]
+    if not ts or not names:
+        return {}
+    n = min(min(left_bands[name].size for name in names), min(right_bands[name].size for name in names))
+    mono = {name: 0.5 * (left_bands[name][:n] + right_bands[name][:n]) for name in names}  # フィルターは線形なので、分けてから足してよい
+    loudness = band_loudness_weights(bands)
+    weight = np.array([loudness.get(name, 1.0) for name in names])
+    out: dict[str, dict] = {}
+    for w_name, w_start, w_end in windows:
+        e_left, e_right, e_mono = _hit_window_energies((left_bands, right_bands, mono), names, sr, ts, w_start, w_end, n)
+        if e_mono.shape[0] < max(min_hits, 1):
+            continue
+        ref = 0.5 * (e_left + e_right)
+        heard = weight * ref.sum(axis=0) >= HIT_BANDS_BAND_FLOOR * float((ref * weight).sum())
+        loss = 10.0 * np.log10((e_mono.sum(axis=0) + 1e-20) / (ref.sum(axis=0) + 1e-20))
+        out[w_name] = {"n": int(e_mono.shape[0]), "db": {name: float(v) for name, v, ok in zip(names, loss, heard) if ok}}
+    return out

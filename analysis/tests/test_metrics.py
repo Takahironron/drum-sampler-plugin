@@ -130,6 +130,185 @@ def test_band_balance_shows_missing_highs():
     assert all(abs(v + 6.02) < 0.1 for v in absolute.values())
 
 
+def _clicks(sr: int, times: list[float], freq: float, seconds: float, decay: float = 0.03) -> np.ndarray:
+    """打点ごとに、減衰する正弦波を置いた音（打の位置の窓の検査用）。"""
+    y = np.zeros(int(seconds * sr))
+    t = np.arange(int(0.3 * sr)) / sr
+    burst = np.sin(2 * np.pi * freq * t) * np.exp(-t / decay)
+    for t0 in times:
+        a = int(round(t0 * sr))
+        m = min(burst.size, y.size - a)
+        y[a : a + m] += burst[:m]
+    return y
+
+
+def test_split_bands_puts_a_tone_in_its_band_and_keeps_its_timing():
+    """帯域に分けた波形: 音は、その帯域にだけ出て、時刻はずれない。ナイキスト周波数より上の帯域は、作らない。"""
+    from drumeval.metrics import split_bands
+
+    sr = 44100
+    x = _clicks(sr, [0.5], 2000.0, 1.0)
+    bands = split_bands(x, sr)
+    assert list(bands) == ["低", "中低", "中", "高", "超高"]
+    energy = {name: float(np.sum(b**2)) for name, b in bands.items()}
+    assert energy["中"] > 0.9 * float(np.sum(x**2))
+    assert max(energy["低"], energy["超高"]) < 1e-3 * energy["中"]
+    start = int(0.5 * sr)
+    assert float(np.sum(bands["中"][: start - 220] ** 2)) < 1e-3 * energy["中"]  # 打点の 5 ms より前に、音が出ない
+    assert list(split_bands(x[::4], sr // 4)) == ["低", "中低", "中", "高"]  # 11 kHz の音に、10 kHz から上の帯域は無い
+    assert all(b.shape == (10,) for b in split_bands(np.ones(10), sr).values())  # ごく短い音でも、止まらない
+
+
+def test_hit_band_balance_reads_only_the_hit_windows():
+    """打の位置での帯域の差: 打の所だけを比べる。打の間の音の違いは、数えない。音量は、そろえない。"""
+    from drumeval.metrics import hit_band_balance_db, split_bands
+
+    sr = 44100
+    times = [0.5 + 0.5 * i for i in range(8)]
+    low = _clicks(sr, times, 80.0, 5.0, decay=0.08)
+    click = _clicks(sr, times, 3000.0, 5.0, decay=0.004)  # 立ち上がりの、短い高い音
+    ref = low + 0.5 * click
+    between = _clicks(sr, [t + 0.42 for t in times], 3000.0, 5.0, decay=0.004)  # 打の間（尾の窓より後）の音
+    rb = split_bands(ref, sr)
+    same = hit_band_balance_db(rb, split_bands(ref + between, sr), sr, times)
+    assert set(same) == {"頭", "胴", "尾"} and all(v["n"] == 8 for v in same.values())
+    assert all(abs(d) < 0.3 for v in same.values() for d in v["db"].values())  # 打の間の音は、どの窓にも入らない
+    dull = hit_band_balance_db(rb, split_bands(low + 0.125 * click, sr), sr, times)  # 立ち上がりの高い音だけ、4 分の 1 に
+    assert dull["頭"]["db"]["中"] == pytest.approx(-12.04, abs=0.3)
+    assert abs(dull["頭"]["db"]["低"]) < 0.1 and abs(dull["胴"]["db"]["低"]) < 0.1
+    quiet = hit_band_balance_db(rb, split_bands(0.5 * ref, sr), sr, times)
+    assert quiet["頭"]["db"]["低"] == pytest.approx(-6.02, abs=0.05)  # 音量だけの違いも、そのまま差に出る
+
+
+def test_hit_band_balance_counts_hits_that_lack_a_band_even_when_the_sum_is_even():
+    """足りない打の割合: ある打では鳴り、ある打では鳴らない音は、足した値では打ち消し合っても、打ごとの数に出る。"""
+    from drumeval.metrics import hit_band_balance_db, split_bands
+
+    sr = 44100
+    times = [0.5 + 0.5 * i for i in range(8)]
+    low = _clicks(sr, times, 80.0, 5.0, decay=0.08)
+    click = _clicks(sr, times, 3000.0, 5.0, decay=0.004)
+    ref = low + 0.5 * click
+    # 偶数番目の打には、立ち上がりの高い音が無く、奇数番目の打には、その分だけ多い（エネルギーの和は、元と同じ）
+    uneven = low + 0.5 * np.sqrt(2.0) * _clicks(sr, times[1::2], 3000.0, 5.0, decay=0.004)
+    got = hit_band_balance_db(split_bands(ref, sr), split_bands(uneven, sr), sr, times)
+    assert abs(got["頭"]["db"]["中"]) < 0.3  # 足した値は、ほぼ同じ
+    assert got["頭"]["low"]["中"] == pytest.approx(0.5)  # 半分の打で、足りない
+    assert got["頭"]["low"]["低"] == 0.0
+    # ほとんど音の無い帯域（ここでは、10 kHz から上 ＝ フィルタの漏れだけ）は、値を出さない（聞こえない音どうしの比を、差にしない）
+    assert "超高" not in got["頭"]["db"] and "超高" not in got["頭"]["low"]
+    same = hit_band_balance_db(split_bands(ref, sr), split_bands(ref, sr), sr, times)
+    assert all(v == 0.0 for w in same.values() for v in w["low"].values())
+    # 元には無い帯域に、再現が音を足したときは、出す（大きい正の差）
+    hiss = _clicks(sr, times, 14000.0, 5.0, decay=0.004)
+    added = hit_band_balance_db(split_bands(ref, sr), split_bands(ref + 0.5 * hiss, sr), sr, times)
+    assert added["頭"]["db"]["超高"] > 20.0
+
+
+def test_hit_band_balance_median_tells_one_loud_hit_from_every_hit():
+    """打ごとの差の中央値: 足した差は、大きい打 1 つで決まることがある。中央値は、ふつうの打での差。"""
+    from drumeval.metrics import hit_band_balance_db, split_bands
+
+    sr = 44100
+    times = [0.5 + 0.5 * i for i in range(9)]
+    low = _clicks(sr, times, 80.0, 5.5, decay=0.08)
+    click = _clicks(sr, times, 3000.0, 5.5, decay=0.004)
+    loud = _clicks(sr, times[4:5], 3000.0, 5.5, decay=0.004)  # 5 つ目の打だけ、立ち上がりの高い音が 10 倍
+    ref = low + 0.3 * click + 2.7 * loud
+    # (1) 大きい打 1 つだけ、その音が抜けた再現: 足した差は大きく負、打ごとの差の中央値は 0、足りない打は 9 つのうち 1 つ
+    one = hit_band_balance_db(split_bands(ref, sr), split_bands(low + 0.3 * click - 0.3 * loud, sr), sr, times)["頭"]
+    assert one["db"]["中"] < -8.0 and abs(one["med"]["中"]) < 0.1 and one["low"]["中"] == pytest.approx(1 / 9)
+    # (2) どの打でも、その音が半分の再現: 両方が −6 dB
+    every = hit_band_balance_db(split_bands(ref, sr), split_bands(low + 0.15 * click + 1.35 * loud, sr), sr, times)["頭"]
+    assert every["db"]["中"] == pytest.approx(-6.0, abs=0.3) and every["med"]["中"] == pytest.approx(-6.0, abs=0.3)
+    assert abs(every["med"]["低"]) < 0.1 and set(every["med"]) == set(every["db"]) == set(every["low"])
+
+
+def test_band_loudness_weights_follow_the_a_curve():
+    """聞こえ方の重み: 1 kHz で 0 dB、低い帯域は小さく、1〜4 kHz がいちばん大きい。"""
+    from drumeval.metrics import a_weight_db, band_loudness_weights
+
+    assert a_weight_db(1000.0) == pytest.approx(0.0, abs=0.05)
+    assert a_weight_db(100.0) == pytest.approx(-19.1, abs=0.2) and a_weight_db(10000.0) == pytest.approx(-2.5, abs=0.2)
+    w = {name: 10.0 * np.log10(v) for name, v in band_loudness_weights().items()}
+    assert list(w) == ["低", "中低", "中", "高", "超高"]
+    assert w["低"] == pytest.approx(-21.0, abs=1.0) and w["中"] == pytest.approx(1.2, abs=0.2)
+    assert w["低"] < w["中低"] < w["中"] and w["超高"] < w["高"] < w["中"]
+
+
+def test_hit_band_balance_keeps_a_quiet_click_on_a_loud_low_note():
+    """低い音が、エネルギーで 40 dB 大きくても、立ち上がりの高い音は、聞こえる帯域として数える（キックのアタック）。"""
+    from drumeval.metrics import hit_band_balance_db, split_bands
+
+    sr = 44100
+    times = [0.5 + 0.5 * i for i in range(8)]
+    low = _clicks(sr, times, 70.0, 5.0, decay=0.08)
+    click = 0.05 * _clicks(sr, times, 6000.0, 5.0, decay=0.002)  # エネルギーは、低い音の 1 万分の 1 より小さい
+    ref = low + click
+    rb = split_bands(ref, sr)
+    assert 10 * np.log10(np.sum(rb["高"] ** 2) / np.sum(rb["低"] ** 2)) < -40.0
+    got = hit_band_balance_db(rb, split_bands(low, sr), sr, times)  # 再現には、高い音が無い
+    assert got["頭"]["db"]["高"] < -10.0 and got["頭"]["low"]["高"] == 1.0
+    assert abs(got["頭"]["db"]["低"]) < 0.1 and got["頭"]["low"]["低"] == 0.0
+
+
+def test_hit_band_mono_loss_counts_what_the_mono_sum_cancels():
+    """「再現がモノラルである分」: 中央の音は 0 dB、左右で関係の無い音は −3 dB、左右で逆の向きの音は、消える。"""
+    from drumeval.metrics import hit_band_mono_loss_db, split_bands, stereo_is_wide
+
+    sr = 44100
+    times = [0.5 + 0.5 * i for i in range(8)]
+    n = int(5.0 * sr)
+    t = np.arange(int(0.3 * sr)) / sr
+
+    def bursts(wave: np.ndarray) -> np.ndarray:
+        y = np.zeros(n)
+        for t0 in times:
+            a = int(round(t0 * sr))
+            y[a : a + wave.size] += wave
+        return y
+
+    centre = _clicks(sr, times, 70.0, 5.0, decay=0.08)  # 低: 中央（左右で同じ）
+    opposite = 0.3 * _clicks(sr, times, 500.0, 5.0, decay=0.05)  # 中低: 左右で逆の向き
+    env = np.exp(-t / 0.05)
+    wide_l = 0.3 * bursts(np.sin(2 * np.pi * 2000.0 * t) * env)  # 中: 左右で 90 度ずれた波 ＝ 関係の無い音
+    wide_r = 0.3 * bursts(np.cos(2 * np.pi * 2000.0 * t) * env * (t > 0))
+    left, right = centre + opposite + wide_l, centre - opposite + wide_r
+    assert stereo_is_wide(left, right) and not stereo_is_wide(centre, centre) and not stereo_is_wide(np.zeros(8), np.zeros(8))
+    got = hit_band_mono_loss_db(split_bands(left, sr), split_bands(right, sr), sr, times)
+    assert set(got) == {"頭", "胴", "尾"} and got["胴"]["n"] == 8
+    assert abs(got["胴"]["db"]["低"]) < 0.05
+    assert got["胴"]["db"]["中低"] < -20.0  # 逆の向きの音は、モノラルで消える
+    assert got["胴"]["db"]["中"] == pytest.approx(-3.0, abs=0.3)
+    assert "高" not in got["胴"]["db"] and "low" not in got["胴"]  # 音の無い帯域は、出さない。打ごとの割合は、無い
+    # どの値も、0 以下（モノラルにして、増えることは無い）
+    assert all(v <= 1e-9 for w in got.values() for v in w["db"].values())
+    # 左右が同じなら、どの帯域も 0。打が足りなければ、出さない
+    same = hit_band_mono_loss_db(split_bands(left, sr), split_bands(left, sr), sr, times)
+    assert all(abs(v) < 1e-9 for w in same.values() for v in w["db"].values())
+    assert hit_band_mono_loss_db(split_bands(left, sr), split_bands(right, sr), sr, times[:4]) == {}
+
+
+def test_hit_band_balance_cuts_windows_at_the_next_hit_and_needs_enough_hits():
+    """窓は、次の同じ種類の打点の手前で切る。短くなりすぎた窓は数えず、数えた窓が少ない窓には、値を出さない。"""
+    from drumeval.metrics import HIT_BANDS_MIN_HITS, hit_band_balance_db, split_bands
+
+    sr = 44100
+    times = [0.5 + 0.1 * i for i in range(10)]  # 100 ms おき: 胴の窓は切られ、尾の窓が取れるのは、最後の打だけ
+    x = _clicks(sr, times, 200.0, 3.0) + _clicks(sr, times, 3000.0, 3.0)
+    xb = split_bands(x, sr)
+    got = hit_band_balance_db(xb, xb, sr, times)
+    assert got["頭"]["n"] == 10 and got["胴"]["n"] == 10
+    assert "尾" not in got  # 尾の窓は 1 つだけ ＝ 5 打に足りない
+    assert hit_band_balance_db(xb, xb, sr, times[: HIT_BANDS_MIN_HITS - 1]) == {}
+    assert hit_band_balance_db(xb, xb, sr, []) == {}
+    # 次の打の 3 ms 手前に置いた音は、次の打の頭の窓にだけ入り、前の打の胴の窓には入らない
+    extra = 10.0 * _clicks(sr, [t + 0.097 for t in times[:-1]], 3000.0, 3.0, decay=0.0005)
+    with_extra = hit_band_balance_db(xb, split_bands(x + extra, sr), sr, times)
+    assert with_extra["頭"]["db"]["中"] > 3.0
+    assert abs(with_extra["胴"]["db"]["中"]) < 0.3
+
+
 def test_part_distance_ignores_silence_between_hits_and_overall_level():
     """パート 1 つの距離: 音量だけの違いと、打の間の聞こえない所の違いは数えない。打の位置がずれると大きくなる。"""
     from drumeval import part_stft_distance

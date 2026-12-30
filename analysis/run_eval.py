@@ -44,6 +44,12 @@ from drumeval.extract import (  # noqa: E402
 )
 from drumeval.labels import COARSE_CLASSES, M0_CLASSES, save_hits_midi as write_hits_midi, to_coarse  # noqa: E402
 from drumeval.metrics import (  # noqa: E402
+    BAND_KEYS,
+    BANDS,
+    HIT_BANDS_HIT_OFF_DB,
+    HIT_BANDS_OFF_DB,
+    HIT_WINDOW_KEYS,
+    HIT_WINDOWS,
     LEVEL_OFF_DB,
     ONSET_TOLERANCE_SEC,
     OPEN_HIHAT_RUN_SEC,
@@ -52,10 +58,14 @@ from drumeval.metrics import (  # noqa: E402
     SAME_POSITION_SHARE,
     TIME_OFF_SEC,
     TIME_SHIFT_SEC,
+    hit_band_balance_db,
+    hit_band_mono_loss_db,
     hit_level_errors,
     hit_time_errors,
     hits_at_same_position,
     open_hihat_outcomes,
+    split_bands,
+    stereo_is_wide,
 )
 from drumeval.second_pass import SECOND_PASS_THRESHOLD, added_with_other_class, second_pass_hits  # noqa: E402
 from drumeval.styles import (  # noqa: E402
@@ -221,6 +231,22 @@ def pooled_counts_text(rows: list[dict], key: str = "match_counts") -> str:
         r = hit / n_ref if n_ref else 0.0
         parts.append(f"{c} {hit}／{n_est - hit}／{n_ref - hit}（{p:.2f}／{r:.2f}）")
     return "、".join(parts)
+
+
+def load_stereo_window(wav: Path, start: float, n: int, sr: int) -> tuple[np.ndarray, np.ndarray] | None:
+    """ステムが 2 チャンネルで、左右が違う音なら、評価の区間（`start` 秒から `n` サンプル。モノラルにした音 `x` と同じ区間）の、
+    左と右。それ以外（モノラル、3 チャンネル以上、左右が同じ音）は None。「再現がモノラルである分」
+    （`metrics.hit_band_mono_loss_db`）に使う。"""
+    import soundfile as sf
+
+    info = sf.info(str(wav))
+    if info.channels != 2 or info.samplerate != sr:
+        return None
+    y, _ = sf.read(str(wav), dtype="float64", always_2d=True, start=int(start * sr), frames=n)
+    if y.shape[0] < n:
+        y = np.pad(y, ((0, n - y.shape[0]), (0, 0)))
+    left, right = np.ascontiguousarray(y[:, 0]), np.ascontiguousarray(y[:, 1])
+    return (left, right) if stereo_is_wide(left, right) else None
 
 
 def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song_id: str | None = None, wav: Path | None = None,
@@ -506,8 +532,28 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                 sel_styles = styles_m if sel_idx is None else [styles_m[i] for i in sel_idx]
                 return render_midi_styled(sel_hits, sel_styles, kit_s, duration=x.size / sr)
 
-            ym = _match_rms(midi_render(), x)
+            y_midi = midi_render()
+            ym = _match_rms(y_midi, x)
             row["stft_midi"] = multi_resolution_stft_distance(x, ym)["total"]
+            # 打の位置での帯域の差（再現 − 元。音と打点だけで数える ＝ 正解が要らない）: その種類の打の所（頭・胴・尾の窓）だけで、MIDI だけで
+            # 鳴らした音（音量は、そろえない ＝ プラグインで鳴る大きさ）と、元のステムを、帯域ごとに比べる。全区間の帯域の差
+            # （「帯域の差 dB: MIDI だけで鳴らす − 元」）では、キックの所だけのこもり、スネアの余韻だけの不足は、ほかの音に埋もれる
+            x_bands, y_bands = split_bands(x, sr), split_bands(y_midi, sr)
+            hit_bands = {c: hit_band_balance_db(x_bands, y_bands, sr, [h.time for h in hits_midi if to_coarse(h.cls) == c])
+                         for c in M0_CLASSES if c in kit_m.parts}
+            hit_bands = {c: v for c, v in hit_bands.items() if v}
+            if hit_bands:
+                row["hit_bands_values"] = hit_bands
+                # 「再現」がモノラルである分: プラグインの「元のステム」は、ファイルのチャンネルのまま鳴り、「再現」は、モノラルの音が
+                # 中央で鳴る。元のステムを、モノラルにすると、同じ窓の中で、帯域ごとに、どれだけ減るか（解析と関係なく決まる分）
+                pair = load_stereo_window(wav, start, x.size, sr)
+                if pair is not None:
+                    l_bands, r_bands = split_bands(pair[0], sr), split_bands(pair[1], sr)
+                    mono = {c: hit_band_mono_loss_db(l_bands, r_bands, sr, [h.time for h in hits_midi if to_coarse(h.cls) == c])
+                            for c in hit_bands}
+                    mono = {c: v for c, v in mono.items() if v}
+                    if mono:
+                        row["hit_bands_mono_values"] = mono
             # 短く鳴る打: 余韻の途中で切れたキットの音が当たり、次の同じ種類の打までの間隔が、その音より長い打（正解が要らない数え方）
             if kit_s is not None:
                 short, double_s = styled_short_and_double(hits_midi, styles_m, kit_s, x.size / sr)
@@ -913,6 +959,154 @@ def level_tail_line(rows: list[dict]) -> str | None:
             "（付けた回でも、この行は、切る前と比べた数を出す）。")
 
 
+def _hit_bands_cell(v: dict | None) -> str:
+    """打の位置での帯域の差の、1 つの窓の欄:
+    「-0.0／-0.5／-0.8／-1.2／—（打ごとの中央 -0.0／-0.1／-0.3／-0.9／—。足りない打 0／6／15／21／—%。43 打）」。値の無い帯域は「—」。"""
+    if not v:
+        return ""
+    names = [name for name, _, _ in BANDS]
+    db = "／".join(f"{v['db'][name]:+.1f}" if name in v["db"] else "—" for name in names)
+    med = "／".join(f"{v['med'][name]:+.1f}" if name in v["med"] else "—" for name in names)
+    low = "／".join(f"{100.0 * v['low'][name]:.0f}" if name in v["low"] else "—" for name in names)
+    return f"{db}（打ごとの中央 {med}。足りない打 {low}%。{v['n']} 打）"
+
+
+def _mono_cell(v: dict | None) -> str:
+    """「再現がモノラルである分」の、1 つの窓の欄: 「-0.0／-0.3／-1.2／-2.5／-3.0」。値の無い帯域は「—」。"""
+    if not v:
+        return ""
+    return "／".join(f"{v['db'][name]:+.1f}" if name in v["db"] else "—" for name, _, _ in BANDS)
+
+
+def pooled_hit_bands(rows: list[dict]) -> dict:
+    """打の位置での帯域の差（`metrics.hit_band_balance_db`）を、`--json` の形に: `songs`（曲 → 種類 → 窓 → `n`・`db`・`med`・`low`）と、
+    `median`（種類 → 窓 → 帯域 → 曲をまたいだ、差 ＝ `db` の中央値）、`below`（同じ形で、差が −`HIT_BANDS_OFF_DB` より下の曲の数）、
+    `above`（同じ形で、差が +`HIT_BANDS_OFF_DB` より上の曲の数）、`counts`（同じ形で、値のある曲の数）。打ごとの差の中央値（`med`）
+    についても、同じ 3 つ: `hit_median`・`hit_below`・`hit_above`。窓と帯域の名前は、英字（`HIT_WINDOW_KEYS`・`BAND_KEYS`）。
+    値のある曲が無ければ、空。ステレオのステムの曲があれば、「再現がモノラルである分」（`metrics.hit_band_mono_loss_db`）も:
+    `mono_songs`（曲 → 種類 → 窓 → `n`・`db`）と `mono_median`（種類 → 窓 → 帯域 → 中央値）。"""
+    songs: dict[str, dict] = {}
+    for r in rows:
+        hv = r.get("hit_bands_values")
+        if hv:
+            songs[str(r["id"])] = {c: {HIT_WINDOW_KEYS[w]: {"n": v["n"], **{key: {BAND_KEYS[b]: d for b, d in v[key].items()}
+                                                                         for key in ("db", "med", "low")}}
+                                       for w, v in by_w.items()} for c, by_w in hv.items()}
+    if not songs:
+        return {}
+    out: dict[str, dict] = {"songs": songs}
+    for key, names in (("db", ("median", "below", "above")), ("med", ("hit_median", "hit_below", "hit_above"))):
+        median, below, above = ({} for _ in range(3))
+        for c in M0_CLASSES:
+            for w in HIT_WINDOW_KEYS.values():
+                for b in BAND_KEYS.values():
+                    vals = [v[c][w][key][b] for v in songs.values() if b in v.get(c, {}).get(w, {}).get(key, {})]
+                    if vals:
+                        median.setdefault(c, {}).setdefault(w, {})[b] = float(np.median(vals))
+                        below.setdefault(c, {}).setdefault(w, {})[b] = int(sum(1 for d in vals if d < -HIT_BANDS_OFF_DB))
+                        above.setdefault(c, {}).setdefault(w, {})[b] = int(sum(1 for d in vals if d > HIT_BANDS_OFF_DB))
+        out.update(zip(names, (median, below, above)))
+    out["counts"] = {c: {w: {b: sum(1 for v in songs.values() if b in v.get(c, {}).get(w, {}).get("db", {})) for b in by_b}
+                         for w, by_b in by_w.items()} for c, by_w in out["median"].items()}
+    mono_songs: dict[str, dict] = {}
+    for r in rows:
+        mv = r.get("hit_bands_mono_values")
+        if mv:
+            mono_songs[str(r["id"])] = {c: {HIT_WINDOW_KEYS[w]: {"n": v["n"], "db": {BAND_KEYS[b]: d for b, d in v["db"].items()}}
+                                            for w, v in by_w.items()} for c, by_w in mv.items()}
+    if mono_songs:
+        mono_median: dict[str, dict] = {}
+        for c in M0_CLASSES:
+            for w in HIT_WINDOW_KEYS.values():
+                for b in BAND_KEYS.values():
+                    vals = [v[c][w]["db"][b] for v in mono_songs.values() if b in v.get(c, {}).get(w, {}).get("db", {})]
+                    if vals:
+                        mono_median.setdefault(c, {}).setdefault(w, {})[b] = float(np.median(vals))
+        out["mono_songs"] = mono_songs
+        out["mono_median"] = mono_median
+    return out
+
+
+def hit_bands_lines(rows: list[dict]) -> list[str]:
+    """まとめの行「打の位置での、帯域の差」（種類ごとに 1 行。正解が要らない）。値のある曲が無ければ、空。"""
+    pooled = pooled_hit_bands(rows)
+    if not pooled:
+        return []
+    band_of = {v: k for k, v in BAND_KEYS.items()}
+    win_of = {v: k for k, v in HIT_WINDOW_KEYS.items()}
+    lines = []
+    for c, by_w in pooled["median"].items():
+        n_songs = sum(1 for v in pooled["songs"].values() if c in v)
+        def joined(table: dict) -> str:
+            return "、".join(f"{win_of[w]} " + "／".join(f"{by_b[b]:+.1f}" if b in by_b else "—" for b in BAND_KEYS.values())
+                            for w, by_b in table.items())
+
+        off: list[str] = []
+        over: list[str] = []
+        for sid, v in pooled["songs"].items():
+            # 足した差か、打ごとの差の中央値の、どちらかが外れた（窓 × 帯域）を、両方の値つきで出す
+            values = [(f"{win_of[w]}の{band_of[b]} {d:+.1f}［打ごとの中央 {wv['med'][b]:+.1f}］", d, wv["med"][b])
+                      for w, wv in v.get(c, {}).items() for b, d in wv["db"].items()]
+            for found, items in ((off, [t for t, d, m in values if min(d, m) < -HIT_BANDS_OFF_DB]),
+                                 (over, [t for t, d, m in values if max(d, m) > HIT_BANDS_OFF_DB])):
+                if items:
+                    found.append(f"{sid}（{'、'.join(items)}）")
+        lines.append(f"- 打の位置での、帯域の差（**{c}** の打の所。MIDI だけで鳴らす − 元、dB。{n_songs} 曲の中央値。"
+                     f"低／中低／中／高／超高）: " + joined(by_w) + "。打ごとの差の中央値では: " + joined(pooled["hit_median"].get(c, {}))
+                     + f"。−{HIT_BANDS_OFF_DB:g} dB より下の曲: " + ("、".join(off) if off else "無い")
+                     + f"。+{HIT_BANDS_OFF_DB:g} dB より上の曲: " + ("、".join(over) if over else "無い") + "。")
+    if pooled.get("mono_median"):
+        txt = []
+        for c, by_w in pooled["mono_median"].items():
+            txt.append(f"**{c}** " + "、".join(f"{win_of[w]} " + "／".join(f"{by_b[b]:+.1f}" if b in by_b else "—" for b in BAND_KEYS.values())
+                                              for w, by_b in by_w.items()))
+        lines.append(f"- 打の位置での、帯域の差のうち、「再現」がモノラルである分（元のステムを、モノラルにした音 − ステレオのまま、dB。"
+                     f"ステレオのステムの {len(pooled['mono_songs'])} 曲の中央値。低／中低／中／高／超高）: " + "。".join(txt)
+                     + "。プラグインの「元のステム」は、ステレオのまま鳴り、「再現」は、モノラルの音が中央で鳴る ＝ 解析が完全でも、この分だけ、"
+                     "再現のその帯域が小さい（中央の音は 0、左右で関係の無い音 ＝ 広がり・残響は −3 dB）。上の行の差に、足して読む。")
+    lines.append("- 「打の位置での、帯域の差」は、MIDI にする打の位置の窓（打点からの時間で、"
+                 + "、".join(f"{w} ＝ {1000 * a:g}〜{1000 * b:g} ms" for w, a, b in HIT_WINDOWS)
+                 + "。次の同じ種類の打の手前で切る）の中だけで、MIDI だけで鳴らした音と、元のステムを、帯域ごとに比べた差（音量は、そろえない ＝ "
+                 "プラグインで鳴る大きさ。音と打点だけで数える ＝ 正解が要らない）。負なら、その種類の打の所で、再現のその帯域が足りない"
+                 "（キックの頭・胴の「中低」「中」「高」が負 ＝ キックがこもる。スネアの尾が負 ＝ スネアが伸びない）。正なら、余る"
+                 "（キットの音の中に入った、ほかの音 ＝ にじみや、別の打、が、その音の当たる打の全部で鳴る、など）。その打の所で一緒に鳴る、"
+                 "ほかの種類の音も、両方に入る。差は、窓の中のエネルギーを、打をまたいで足してから比べた値で、**大きい打 2〜3 個で決まることが"
+                 "ある** ＝ ［打ごとの中央］（打ごとの差の中央値 ＝ ふつうの打での差）も見る: 両方が負なら、どの打でも足りない。足した差だけが"
+                 "負で、打ごとの中央が 0 に近ければ、足りないのは、少しの（大きい）打。曲ごとの値と、打ごとに見て足りない打の割合は、下の表。")
+    return lines
+
+
+def hit_bands_table(rows: list[dict]) -> list[str]:
+    """打の位置での帯域の差の、曲 × 種類の表（まとめの行の後に置く）。値のある曲が無ければ、空。"""
+    hv = [(str(r["id"]), r["hit_bands_values"], r.get("hit_bands_mono_values") or {}) for r in rows if r.get("hit_bands_values")]
+    if not hv:
+        return []
+    wins = [w for w, _, _ in HIT_WINDOWS]
+    lines = ["", "## 打の位置での、帯域の差（MIDI だけで鳴らす − 元、dB。MIDI にする打の位置。正解が要らない）", "",
+             "| 曲ID | 種類 | " + " | ".join(f"{w}（打点の {1000 * a:g}〜{1000 * b:g} ms）" for w, a, b in HIT_WINDOWS) + " |",
+             "|---|---|" + "---|" * len(wins)]
+    for sid, by_c, mono_by_c in hv:
+        for c, by_w in by_c.items():
+            lines.append(f"| {sid} | {c} | " + " | ".join(_hit_bands_cell(by_w.get(w)) for w in wins) + " |")
+            if c in mono_by_c:
+                lines.append(f"| {sid} | {c}（モノラルの分） | " + " | ".join(_mono_cell(mono_by_c[c].get(w)) for w in wins) + " |")
+    lines += ["",
+              "- 欄は「低／中低／中／高／超高 の差（打ごとの差の中央値。その帯域が、打ごとに見て "
+              f"{HIT_BANDS_HIT_OFF_DB:g} dB を超えて足りない打の割合 %。数えた打）」。差は、窓の中のエネルギーを、打をまたいで足してから比べた値"
+              "（大きい打ほど、重く数える ＝ 大きい打 2〜3 個で決まることがある）。打ごとの差の中央値は、ふつうの打での差（足した差だけが"
+              "負で、こちらが 0 に近ければ、足りないのは、少しの打）。足した値は、足りない打と余る打が打ち消し合うので、打ごとの揺れ"
+              "（ある打では鳴り、ある打では鳴らない音）は、足りない打の割合に出る。「—」は、元にも再現にも、ほとんど音の無い帯域"
+              "（聞こえ方の重み ＝ A 特性を掛けて、窓の中の全部の帯域のエネルギーの −30 dB より下）。数えた打が 5 打に足りない窓は、空。",
+              "- クラウドの標本（v6。きれいな StemGMD の 20 曲と、それを分け直した 20 曲）での目安は、`analysis/README.md` の"
+              "「打の位置での、帯域の差」。"]
+    if any(mono_by_c for _, _, mono_by_c in hv):
+        lines.append("- 「（モノラルの分）」の行は、ステムが 2 チャンネルで、左右が違う音の曲にだけ出る: 元のステムを、モノラル（左右の平均）に"
+                     "すると、同じ窓の中で、その帯域のエネルギーが、どれだけ減るか（dB。0 以下。中央の音は 0、左右で関係の無い音 ＝ 広がり・"
+                     "残響は −3 dB、左右で逆の向きの音は、消える）。プラグインの「元のステム」は、ステレオのまま鳴り、「再現」は、モノラルの音が"
+                     "中央で鳴る ＝ 解析が完全でも、この分だけ、再現が小さい。すぐ上の行の差に足すと、「再現 − ステレオの元」。")
+    return lines
+
+
 def to_markdown(rows: list[dict], title: str) -> str:
     cols = ("id", "start", "seconds", "est_source", "truth", "parts_mode", "f_kick", "f_snare", "f_hihat", "m0_1", "est_counts", "ref_counts", "pseudo_levels",
             "dropped", "second_pass", "f_midi", "confidence",
@@ -1061,6 +1255,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
         line = rise_gap_line(rows)
         if line:
             lines.append(line)
+        lines += hit_bands_lines(rows)
         pdv = [r["part_dist_values"] for r in rows if r.get("part_dist_values")]
         if pdv:
             txt = []
@@ -1119,6 +1314,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
         lines.append(f"- 自己再現（各打をその打自身の区間で鳴らし直す）の距離の平均: {np.mean(ds):.3f}。パート別の再現との差が、層とラウンドロビンで失う分。自己再現そのものの距離は、疑似正解の誤りと区間の切り方の分。")
     lines.append("- 「パートの和 vs 元」は、パート別ステムを足し合わせた音と元のドラムの STFT 距離。分離ツールの出力がどれだけ元を保っているかの目安で、再現の距離の下限に近い。")
     lines.append("- 疑似正解は各曲のフォルダに hits_pseudo.csv と hits_pseudo.mid（GM ドラムマップ、120 BPM の絶対時刻）で書く。DAW で元の音と並べて確かめられる。")
+    lines += hit_bands_table(rows)
     return "\n".join(lines) + "\n"
 
 
@@ -1144,6 +1340,13 @@ def summary(rows: list[dict]) -> dict:
       打ち消し合う ＝ 曲の数は `pooled_time_off` で見る）。
     - `rise_gap_ms_<種類>`: 立ち上がりの位置の、2 つの決め方の差（first-rise − valley、ms。`refine_onsets` の `stats["rise_gap_ms"]`。
       正解が要らない）。曲をまたいだ数は `pooled_rise_gap`（ひな形のある曲 `songs`、差が 3 ms を超える曲 `over3`、差の中央値 `median_ms`）。
+    - `hit_bands`: 打の位置での、帯域の差（MIDI だけで鳴らす − 元。`metrics.hit_band_balance_db`。MIDI にする打の位置。正解が要らない。
+      `--parts nmfd` のときだけ）。`songs`（曲 → 種類 → 窓 `head`・`body`・`tail` → `n`（数えた打）、`db`（帯域 `low`・`lowmid`・`mid`・
+      `high`・`air` → 差 ＝ 窓のエネルギーを、打をまたいで足してから比べた値）、`med`（帯域 → 打ごとの差の中央値）、`low`（帯域 →
+      打ごとに見て、6 dB を超えて足りない打の割合））、`median`（種類 → 窓 → 帯域 → 差の、曲をまたいだ中央値）、`below`・`above`
+      （差が −3 dB より下・+3 dB より上の曲の数）、`hit_median`・`hit_below`・`hit_above`（同じ 3 つを、打ごとの差の中央値で）、
+      `counts`（値のある曲の数）。ステムが 2 チャンネルで、左右が違う音の曲があれば、「再現がモノラルである分」
+      （`metrics.hit_band_mono_loss_db`）の `mono_songs`・`mono_median` も。これは `means` には入れない（数が多い）。
     - `level_tail_<種類>`: 次の打の頭で、大きさが決まる打の割合（`extract.level_tail_hits`。正解が要らない）。足した数は `pooled_level_tail`
       （`tail`・`hits`）。
     - `midi_tom_at_kick`: タムの打のうち、キックと同じ位置の打の割合（`metrics.hits_at_same_position`。タムの打のある曲だけ）。足した数は
@@ -1218,6 +1421,7 @@ def summary(rows: list[dict]) -> dict:
             "pooled_level_tail": pooled_level_tail(rows),
             "pooled_time_off": pooled_time_off(rows),
             "pooled_rise_gap": pooled_rise_gap(rows),
+            "hit_bands": pooled_hit_bands(rows),
             "pooled_tom_at_kick": {"at_kick": pooled_tom_at_kick[0], "hits": pooled_tom_at_kick[1]},
             "pooled_kit_styles": pooled_kit_styles(rows),
             "pooled_open_hihat": pooled_open_hihat(rows),

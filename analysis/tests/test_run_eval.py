@@ -415,6 +415,109 @@ def test_rise_gap_line_counts_songs_without_truth():
     assert not any(k.startswith("rise_gap") for k in s["per_song"]["a04"])
 
 
+def test_hit_bands_lines_and_table_name_songs_that_lack_a_band():
+    """「打の位置での、帯域の差」: まとめの行は、種類ごとの中央値と、−3 dB より下の曲・+3 dB より上の曲（足した差か、打ごとの差の
+    中央値の、どちらかが外れた所を、両方の値つきで）。表は、曲 × 種類。値の無い帯域は「—」。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import run_eval
+
+    assert run_eval.hit_bands_lines([]) == [] and run_eval.hit_bands_table([{"id": "a00"}]) == [] and run_eval.pooled_hit_bands([]) == {}
+
+    def win(n, db, low=None, med=None):
+        names = ["低", "中低", "中", "高", "超高"]
+        return {"n": n, "db": dict(zip(names, db)), "med": dict(zip(names, med or db)), "low": dict(zip(names, low or [0.0] * len(db)))}
+
+    # a04 のキックの頭: 「中低」は、足した差も、打ごとの差の中央値も負（どの打でも足りない）。「中」は、足した差だけが負（少しの
+    # 大きい打で足りない）。a09 の「中」は、足した差は 0 で、打ごとの差の中央値だけが負（大きい打だけ、足りている）
+    rows = [{"id": "a01", "hit_bands_values": {"kick": {"頭": win(40, [0.0, -0.5, -1.0, -2.0, -1.0], [0.0, 0.05, 0.1, 0.2, 0.25]),
+                                                        "胴": win(40, [0.2, -0.2, -0.4, -1.0])},
+                                               "snare": {"頭": win(30, [0.0, 0.0, -0.2, -0.6, -2.0])}}},
+            {"id": "a04", "hit_bands_values": {"kick": {"頭": win(50, [-0.2, -4.5, -6.0, -3.5, -1.0], med=[-0.1, -4.0, -0.3, -3.5, -1.0]),
+                                                        "胴": win(50, [0.0, -5.0, -2.0, -1.0])}}},
+            {"id": "a09", "hit_bands_values": {"kick": {"頭": win(20, [0.2, 0.5, 0.0, -1.0, -3.0], med=[0.2, 0.5, -3.4, -1.0, -3.0])}}},
+            {"id": "a10", "hit_bands_values": {"snare": {"頭": win(25, [3.0, 4.2, 0.0, 0.0, -2.0]), "尾": win(25, [6.5, 0.0, 0.0, 0.0, 0.0])}}},
+            {"id": "a00"}]
+    pooled = run_eval.pooled_hit_bands(rows)
+    assert pooled["median"]["kick"]["head"] == {"low": 0.0, "lowmid": -0.5, "mid": -1.0, "high": -2.0, "air": -1.0}
+    assert pooled["below"]["kick"]["head"] == {"low": 0, "lowmid": 1, "mid": 1, "high": 1, "air": 0}  # −3.0 ちょうどは、数えない
+    assert pooled["above"]["kick"]["head"] == {"low": 0, "lowmid": 0, "mid": 0, "high": 0, "air": 0}
+    assert pooled["above"]["snare"]["head"] == {"low": 0, "lowmid": 1, "mid": 0, "high": 0, "air": 0}  # +3.0 ちょうどは、数えない
+    assert pooled["above"]["snare"]["tail"]["low"] == 1 and pooled["below"]["snare"]["tail"]["low"] == 0
+    assert pooled["counts"]["kick"]["body"] == {"low": 2, "lowmid": 2, "mid": 2, "high": 2} and "tail" not in pooled["median"]["kick"]
+    assert pooled["counts"]["snare"]["head"]["air"] == 2 and "hihat" not in pooled["median"]
+    # 打ごとの差の中央値についても、同じ 3 つ
+    assert pooled["hit_median"]["kick"]["head"] == {"low": 0.0, "lowmid": -0.5, "mid": -1.0, "high": -2.0, "air": -1.0}
+    assert pooled["hit_below"]["kick"]["head"] == {"low": 0, "lowmid": 1, "mid": 1, "high": 1, "air": 0}  # 中は、a09（a04 は −0.3）
+    assert pooled["hit_above"]["snare"]["head"]["lowmid"] == 1 and pooled["songs"]["a04"]["kick"]["head"]["med"]["mid"] == -0.3
+    lines = run_eval.hit_bands_lines(rows)
+    assert len(lines) == 3  # キック、スネア、読み方
+    assert "**kick** の打の所" in lines[0] and "3 曲の中央値" in lines[0]
+    assert "頭 +0.0／-0.5／-1.0／-2.0／-1.0、胴 +0.1／-2.6／-1.2／-1.0／—。打ごとの差の中央値では: 頭 +0.0／-0.5／-1.0／-2.0／-1.0、胴 " in lines[0]
+    assert ("−3 dB より下の曲: a04（頭の中低 -4.5［打ごとの中央 -4.0］、頭の中 -6.0［打ごとの中央 -0.3］、頭の高 -3.5［打ごとの中央 -3.5］、"
+            "胴の中低 -5.0［打ごとの中央 -5.0］）、a09（頭の中 +0.0［打ごとの中央 -3.4］）。+3 dB より上の曲: 無い。") in lines[0]
+    assert "**snare** の打の所" in lines[1] and "2 曲の中央値" in lines[1]
+    assert "−3 dB より下の曲: 無い。+3 dB より上の曲: a10（頭の中低 +4.2［打ごとの中央 +4.2］、尾の低 +6.5［打ごとの中央 +6.5］）。" in lines[1]
+    assert "大きい打 2〜3 個で決まることがある" in lines[2]
+    table = run_eval.hit_bands_table(rows)
+    body = [line for line in table if line.startswith("| a")]
+    assert [line.split("|")[1:3] for line in body] == [[" a01 ", " kick "], [" a01 ", " snare "], [" a04 ", " kick "], [" a09 ", " kick "],
+                                                       [" a10 ", " snare "]]
+    assert ("| a01 | kick | +0.0／-0.5／-1.0／-2.0／-1.0（打ごとの中央 +0.0／-0.5／-1.0／-2.0／-1.0。足りない打 0／5／10／20／25%。40 打） | "
+            "+0.2／-0.2／-0.4／-1.0／—（打ごとの中央 +0.2／-0.2／-0.4／-1.0／—。足りない打 0／0／0／0／—%。40 打） |  |") in body
+    s = run_eval.summary(rows)
+    assert s["hit_bands"] == pooled and "a00" not in s["hit_bands"]["songs"]
+
+
+def test_hit_bands_mono_rows_appear_only_for_a_wide_stereo_stem(tmp_path):
+    """ステレオのステム（左右が違う音）では、「打の位置での、帯域の差」に、「再現がモノラルである分」の行が出る。左右が同じ
+    2 チャンネルのステムには、出ない（モノラルのステムに出ないことは、`test_level_trim_option` の表の行で見ている）。"""
+    import json
+
+    import pytest
+    import soundfile as sf
+    from scipy.signal import butter, sosfilt
+
+    from drumeval import Hit
+
+    sr, beat = 22050, 0.5
+    truth = sorted([Hit(0.1 + k * beat, "kick" if k % 2 == 0 else "snare", 100) for k in range(16)]
+                   + [Hit(0.1 + (k + 0.5) * beat, "hihat_closed", 80) for k in range(16)], key=lambda h: h.time)
+    x = render(truth, sr=sr, duration=max(h.time for h in truth) + 1.0)
+    # 左右で逆の向きの、4 kHz より上の雑音（モノラルにすると、消える ＝ 解析に渡る音は、モノラルのステムと同じ）
+    side = 0.05 * sosfilt(butter(4, 4000.0, btype="highpass", fs=sr, output="sos"), np.random.default_rng(0).standard_normal(x.size))
+    stems = {"s01": np.stack([x + side, x - side], axis=1), "s02": np.stack([x, x], axis=1)}
+    for name, y in stems.items():
+        song = tmp_path / "stems" / name
+        song.mkdir(parents=True)
+        sf.write(song / "drums.wav", y.astype(np.float32), sr)
+        save_hits_csv(truth, song / "hits.csv")
+    script = Path(__file__).resolve().parents[1] / "run_eval.py"
+    out, js = tmp_path / "mono.md", tmp_path / "mono.json"
+    r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--parts", "nmfd-oracle", "--start", "0",
+                        "--out", str(out), "--json", str(js)], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    md = out.read_text(encoding="utf-8")
+    lines = md.splitlines()
+    table = [line for line in lines[lines.index(next(line for line in lines if line.startswith("## 打の位置での、帯域の差"))):] if line.startswith("| s0")]
+    assert [line.split("|")[1:3] for line in table] == [
+        [" s01 ", " kick "], [" s01 ", " kick（モノラルの分） "], [" s01 ", " snare "], [" s01 ", " snare（モノラルの分） "],
+        [" s01 ", " hihat "], [" s01 ", " hihat（モノラルの分） "],
+        [" s02 ", " kick "], [" s02 ", " snare "], [" s02 ", " hihat "]]
+    assert sum("「再現」がモノラルである分" in line and "ステレオのステムの 1 曲の中央値" in line for line in lines) == 1
+    assert sum(line.startswith("- 「（モノラルの分）」の行は") for line in lines) == 1
+    hb = json.loads(js.read_text(encoding="utf-8"))["hit_bands"]
+    assert set(hb["mono_songs"]) == {"s01"} and set(hb["mono_songs"]["s01"]) == {"kick", "snare", "hihat"}
+    head = hb["mono_songs"]["s01"]["kick"]["head"]
+    assert head["n"] == hb["songs"]["s01"]["kick"]["head"]["n"] == 8
+    assert abs(head["db"]["low"]) < 0.05 and abs(head["db"]["lowmid"]) < 0.05  # 低い帯域は、左右で同じ
+    assert head["db"]["high"] < -1.0  # 4 kHz より上は、左右で逆の向きの音の分だけ、モノラルで減る
+    assert all(v <= 1e-9 for c in hb["mono_songs"]["s01"].values() for w in c.values() for v in w["db"].values())
+    assert hb["mono_median"]["kick"]["head"] == head["db"]
+    # 解析に渡る音は同じなので、モノラルどうしの差（再現 − 元）は、2 曲とも、ほぼ同じ
+    for b, v in hb["songs"]["s01"]["kick"]["head"]["db"].items():
+        assert hb["songs"]["s02"]["kick"]["head"]["db"][b] == pytest.approx(v, abs=0.2)
+
+
 def test_onset_rule_option(tmp_path):
     """`--onset-rule`: 知らない書き方は、始める前に止まる。first-rise の回は、表の「パートの出どころ」に、決め方が出る。"""
     import soundfile as sf
@@ -492,6 +595,19 @@ def test_level_trim_option(tmp_path):
     assert set(summary["pooled_level_tail"]) == {"kick", "snare", "hihat"}
     assert all(v["hits"] > 0 and 0 <= v["tail"] <= v["hits"] for v in summary["pooled_level_tail"].values())
     assert {"level_tail_kick", "level_tail_snare", "level_tail_hihat"} <= set(summary["per_song"]["s01"])
+    # 正解の要らない数「打の位置での、帯域の差」（`metrics.hit_band_balance_db`）: 曲 × 種類の表、種類ごとのまとめの行、JSON に出る
+    start = lines.index("## 打の位置での、帯域の差（MIDI だけで鳴らす − 元、dB。MIDI にする打の位置。正解が要らない）")
+    table = [[v.strip() for v in line.split("|")[1:-1]] for line in lines[start + 4 : start + 7]]
+    assert [row[:2] for row in table] == [["s01", "kick"], ["s01", "snare"], ["s01", "hihat"]]
+    assert all("打）" in row[2] and "%。" in row[2] for row in table)  # 頭の窓は、どの種類にも出る
+    assert sum(line.startswith("- 打の位置での、帯域の差（**") for line in lines) == 3
+    hb = summary["hit_bands"]
+    assert set(hb["songs"]["s01"]) == {"kick", "snare", "hihat"}
+    head = hb["songs"]["s01"]["kick"]["head"]
+    assert head["n"] == 8 and set(head["db"]) <= {"low", "lowmid", "mid", "high", "air"} and "low" in head["db"]
+    assert all(0.0 <= v <= 1.0 for v in head["low"].values())
+    assert abs(hb["median"]["kick"]["head"]["low"] - head["db"]["low"]) < 1e-9 and hb["counts"]["kick"]["head"]["low"] == 1
+    assert not any(k.startswith("hit_bands") for k in summary["means"])  # 数が多いので、平均の表には入れない
 
 
 def test_open_hihat_outcomes_in_table_summary_and_json(tmp_path):
