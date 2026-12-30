@@ -32,6 +32,11 @@
    パート分けの結果の差。負 ＝ 曲の全体で分けると、その種類の音が、ほかのパートに、より多く行っている（パート分けは、種類ごとに
    1 つのひな形を、曲の全体に当てる ＝ 途中で音の変わる曲では、ひな形が、間の音になる）。
 3. 曲の全体を、15 秒ごとに分けたときの、足りない所（(b) と同じ差の、15 秒の中の中央値が、いちばん小さい所）＝ **どこを聞くか**。
+   3 と 4 は、**大きい打だけ**で数える（その曲の、その種類の大きい打 ＝ 95 パーセンタイル、から 12 dB 以内）: 小さい打には、採譜の
+   余分な打が多く、そこでのパートの音は、ほかの楽器のにじみなので、差が、聞こえない所で、大きく出る。
+4. 曲の全体を、30 秒ごとに分けて、同じ打を、「全体」のキットと「区間のキット」の両方で鳴らして、打ごとに比べる: 「全体」の方が 3 dB を超えて
+   小さい打が、大きい打より、ずっと多い区間 ＝ **違う区間の音が当たって、足りなくなっている所**。1 と 2 は、曲の中の 60 秒だけを見るので、
+   サビなどが、その外にある曲では、見落とす。
 
 時間とメモリ: 曲の全体を Python で解析する（7 分半のステムで、クラウドの 4 コアで 70 秒ほど、メモリは 6 GB ほど）。
 """
@@ -65,6 +70,15 @@ KIT_SIZE = 24  # プラグインと同じ（`drumeval.analyzer.analyze` の既�
 HIGH_HZ = 4000.0  # 「4 kHz から上」
 BLOCK_SEC = 15.0  # 「どこを聞くか」の、1 つの長さ
 BLOCK_MIN_HITS = 4  # 15 秒の中の打が、これより少なければ、中央値を出さない
+LOUD_DB = 12.0  # 3 と 4 の表で数える「大きい打」: その種類の大きい打（95 パーセンタイル）から、これだけ小さい打まで（`styles.HAT_WEAK_DB` と同じ幅）
+SECTION_SEC = 30.0  # 「違う区間の音が当たっている所」の、1 つの長さ（60 秒だと、サビと、その前後が、1 つの区間に混ざって、差が薄まる）
+SECTION_VIEWS = (("尾", "all", "尾"), ("頭", "high", "頭の 4 kHz から上"))
+PAIR_DB = 3.0  # 4 の表で数える打: 「全体」のキットで鳴らすと、「区間のキット」より、これだけ小さい（大きい）打
+PAIR_FLOOR_DB = 20.0  # どちらのキットの音も、パートの音より、これより小さければ、同じ（鳴らない）とみなす
+PAIR_MIN_HITS = 8  # 区間の中の打が、これより少なければ、値を出さない（少ないと、キットの音 1 つの違いで、割合が大きく動く）
+# 4 の表の印: 小さい打の割合 − 大きい打の割合が、これ以上（クラウドで、スネアの一部にだけ残響を足した長いステムでは、残響のある区間 22 のうち 10、無い区間 16 の
+# うち 0。音の加工の変わらない、3 分半〜4 分の曲 8 曲では、61 区間のうち 8（うち 5 つは、1 曲）。0.15 にすると、11、0、11）
+SUSPECT_SHARE = 0.20
 MIN_HITS = 5  # 区間の中の打が、これより少なければ、値を出さない（`metrics.HIT_BANDS_MIN_HITS` と同じ）
 ARMS = (("cut", "切り出し"), ("whole", "全体"), ("near", "区間のキット"), ("more", "全体・多い音"), ("tone", "全体・音色"), ("more_tone", "多い音・音色"))
 VIEWS = (("all", "全部の帯域"), ("high", "4 kHz から上"))
@@ -291,23 +305,48 @@ def window_numbers(x: np.ndarray, sr: int, arms: dict[str, Arm]) -> dict[str, di
     return out
 
 
-def song_blocks(x_full: np.ndarray, sr: int, whole: Analysis, block_sec: float = BLOCK_SEC) -> dict[str, list[dict]]:
-    """曲の全体を `block_sec` 秒ごとに分けたときの、種類ごとの、打ごとの差の中央値（この道具の頭の 3）。
+def loud_times(a: Analysis, cls: str) -> np.ndarray:
+    """その種類の打のうち、大きい打（その曲の大きい打 ＝ 95 パーセンタイル、から `LOUD_DB` 以内）の時刻。"""
+    own = [(h.time, level) for h, level in zip(a.hits, a.levels_db) if h.cls == cls and level is not None]
+    if not own:
+        return np.zeros(0)
+    times, levels = np.array(own).T
+    return times[levels >= np.percentile(levels, 95) - LOUD_DB]
 
-    「その種類だけを鳴らした音 − そのパートの音」（own）と、「再現の全部 − 元のステム」（ab）の両方。キットは、プラグインと同じ（全体から 24 個）。
-    """
+
+@dataclass
+class SongEnergy:
+    """曲の全体の、`view_energy`（累積和）: 元のステムと、プラグインと同じキット（全体から 24 個）で鳴らした音。"""
+
+    stem: dict[str, np.ndarray]
+    mix: dict[str, np.ndarray]  # 再現の全部
+    own: dict[str, dict[str, np.ndarray]]  # 種類ごとの、その種類だけを鳴らした音
+    parts: dict[str, dict[str, np.ndarray]]  # 種類ごとの、パートの音
+
+
+def song_energy(x_full: np.ndarray, sr: int, whole: Analysis) -> SongEnergy:
     kit = kit_from(kit_candidates(whole), whole, KIT_SIZE)
     n = x_full.size
-    own_energy, mix = {}, np.zeros(n)
+    own, mix = {}, np.zeros(n)
     for cls, y in _render_classes(whole.hits, kit, n).items():
         mix += y
         if cls in M0_CLASSES and cls in whole.parts:
-            own_energy[cls] = view_energy(y, sr)
-    x_energy, y_energy = view_energy(x_full, sr), view_energy(mix, sr)
+            own[cls] = view_energy(y, sr)
+    return SongEnergy(view_energy(x_full, sr), view_energy(mix, sr), own, {cls: view_energy(whole.parts[cls][:n], sr) for cls in own})
+
+
+def song_blocks(x_full: np.ndarray, sr: int, whole: Analysis, block_sec: float = BLOCK_SEC, energy: SongEnergy | None = None) -> dict[str, list[dict]]:
+    """曲の全体を `block_sec` 秒ごとに分けたときの、種類ごとの、打ごとの差の中央値（この道具の頭の 3）。
+
+    「その種類だけを鳴らした音 − そのパートの音」（own）と、「再現の全部 − 元のステム」（ab）の両方。キットは、プラグインと同じ（全体から 24 個）。
+    数えるのは、大きい打だけ（`loud_times`）。
+    """
+    energy = energy or song_energy(x_full, sr, whole)
+    x_energy, y_energy = energy.stem, energy.mix
     out: dict[str, list[dict]] = {}
-    for cls, own in own_energy.items():
-        times = np.array([h.time for h in whole.hits if h.cls == cls])
-        part = view_energy(whole.parts[cls][:n], sr)
+    for cls, own in energy.own.items():
+        times = loud_times(whole, cls)
+        part = energy.parts[cls]
         blocks: dict[int, dict] = {}
         for w_name, w_start, w_end in HIT_WINDOWS:
             for view, _ in VIEWS:
@@ -324,6 +363,68 @@ def song_blocks(x_full: np.ndarray, sr: int, whole: Analysis, block_sec: float =
     return out
 
 
+def song_sections(x_full: np.ndarray, sr: int, whole: Analysis, section_sec: float = SECTION_SEC, energy: SongEnergy | None = None) -> dict[str, list[dict]]:
+    """曲の全体を `section_sec` 秒ごとに分けたときの、「全体」と「区間のキット」の差（この道具の頭の 4）。
+
+    どちらも、打とパートの音は同じ（全体の解析）で、キットの音を、曲の全体から選ぶか、その区間の中から選ぶか、だけが違う ＝ 「全体」だけが足りなければ、
+    違う区間の音が当たっている。終わりの区間が、半分より短くなるときは、手前の区間に足す（区間が 1 つだけの短い曲では、差は 0）。
+    数えるのは、大きい打（`loud_times`）だけ。窓は、次の打（小さい打も）の手前で切る（鳴っている音が、そこで止まるので）。`whole`・`near` は、「その種類だけを
+    鳴らした音 − そのパートの音」のまとめ（`summarize_diffs`）、`pair` は、同じ打どうしの差（全体 − 区間のキット）で、小さい打・大きい打の割合（`pair_shares`）。"""
+    energy = energy or song_energy(x_full, sr, whole)
+    n, cands = x_full.size, kit_candidates(whole)
+    kit_whole = kit_from(cands, whole, KIT_SIZE)
+    count = max(int(n / sr / section_sec + 0.5), 1)
+    starts = np.arange(count) * section_sec
+    near = {cls: np.zeros(n) for cls in energy.own}  # 区間ごとに、その区間のキットで鳴らした音を、つないだもの
+    for k in range(count):
+        t0, t1 = starts[k], (starts[k + 1] if k + 1 < count else n / sr)
+        i0, i1 = int(t0 * sr), (int(t1 * sr) if k + 1 < count else n)
+        kit_near = kit_from([s for s in cands if t0 <= s.time < t1], whole, KIT_SIZE)
+        for cls, layers in kit_whole.parts.items():  # 区間の中に候補の無い種類は、全体のキットのまま
+            kit_near.parts.setdefault(cls, layers)
+        for cls, y in render_window(whole.hits, kit_near, i0, i1).items():
+            if cls in near:
+                near[cls][i0:i1] = y
+    out: dict[str, list[dict]] = {}
+    for cls, y in near.items():
+        times, loud = np.array([h.time for h in whole.hits if h.cls == cls]), loud_times(whole, cls)
+        section_of = lambda t: np.searchsorted(starts, t, side="right") - 1
+        played = {"whole": energy.own[cls], "near": view_energy(y, sr)}
+        found = [{"start": float(starts[k]), "end": float(starts[k + 1]) if k + 1 < count else n / sr, "n": int(np.sum(section_of(loud) == k)), "whole": {}, "near": {}, "pair": {}}
+                 for k in range(count)]
+        for w_name, w_start, w_end in HIT_WINDOWS:
+            for view, _ in VIEWS:
+                diffs = {}
+                for arm, est in played.items():  # 窓は、どちらも同じ（打は同じ）＝ 差は、同じ打どうしで並ぶ
+                    d, t = hit_diffs(energy.parts[cls][view], est[view], sr, times, w_start, w_end)
+                    use = np.isin(t, loud)
+                    diffs[arm], at = d[use], section_of(t[use])
+                for k, section in enumerate(found):
+                    for arm, d in diffs.items():
+                        if cell := summarize_diffs(d[at == k]):
+                            section[arm].setdefault(w_name, {})[view] = cell
+                    if cell := pair_shares(diffs["whole"][at == k], diffs["near"][at == k]):
+                        section["pair"].setdefault(w_name, {})[view] = cell
+        out[cls] = found
+    return out
+
+
+def pair_shares(whole: np.ndarray, near: np.ndarray) -> dict | None:
+    """同じ打を、2 つのキットで鳴らしたときの差（`hit_diffs` の値どうし）: 「全体」の方が `PAIR_DB` を超えて小さい打の割合（less）と、大きい打の割合（more）。
+
+    音の変わらない曲でも、キットの音が入れ替われば、小さい打も大きい打も出る（同じくらいずつ）＝ 見るのは、`less` そのものではなく、`less − more`。"""
+    if whole.size < PAIR_MIN_HITS:
+        return None
+    d = np.maximum(whole, -PAIR_FLOOR_DB) - np.maximum(near, -PAIR_FLOOR_DB)
+    return {"n": int(d.size), "less": float(np.mean(d < -PAIR_DB)), "more": float(np.mean(d > PAIR_DB))}
+
+
+def lacking(section: dict, window: str, view: str) -> float | None:
+    """「全体」のキットの方が小さい打の割合 − 大きい打の割合（4 の表の値）。値の無い所は None。"""
+    pair = section["pair"].get(window, {}).get(view)
+    return pair["less"] - pair["more"] if pair else None
+
+
 def measure_song(song_id: str, song_dir: Path, wav: Path, model: str | None, max_seconds: float = 60.0, start_sec: float | None = None,
                  hits: list[Hit] | None = None, more_kit: int = 72, tone_db: float = 2.0, render: bool = False) -> dict:
     """1 曲を測る。`hits`（ファイルの頭からの時刻）を渡すと、採譜の代わりに使う（テスト用。`model` が無いとき）。"""
@@ -331,8 +432,9 @@ def measure_song(song_id: str, song_dir: Path, wav: Path, model: str | None, max
     start = resolve_start(song_dir, x_full, sr, start_sec, load=lambda path, target_sr: load_mono(str(path), target_sr)[0])
     whole = analyze(x_full, sr, model, hits=hits, kit_size=0)
     x, arms = window_arms(x_full, sr, whole, start, max_seconds, model, hits, more_kit, tone_db)
+    energy = song_energy(x_full, sr, whole)
     row = {"song": song_id, "seconds": x_full.size / sr, "start": int(start * sr) / sr, "window": x.size / sr,
-           "arms": window_numbers(x, sr, arms), "blocks": song_blocks(x_full, sr, whole)}
+           "arms": window_numbers(x, sr, arms), "blocks": song_blocks(x_full, sr, whole, energy=energy), "sections": song_sections(x_full, sr, whole, energy=energy)}
     if render:
         write_renders(song_dir, x, sr, arms)
     return row
@@ -369,6 +471,19 @@ def _median(values: list[float | None]) -> float | None:
     return float(np.median(v)) if v else None
 
 
+def _pooled_low(rows: list[dict], arm: str, key: str, cls: str, window: str, view: str) -> float | None:
+    """`HIT_BANDS_HIT_OFF_DB` を超えて足りない打の割合（全部の曲の打をまとめて数える）。値の無い曲は、数えない。"""
+    found = [s for r in rows if (s := r["arms"].get(arm, {}).get(key, {}).get(cls, {}).get(window, {}).get(view))]
+    return sum(s["low"] * s["n"] for s in found) / sum(s["n"] for s in found) if found else None
+
+
+def _cells(rows: list[dict], names: list[tuple[str, str]], key: str, cls: str, window: str, view: str) -> str:
+    """表 2 の 1 つの欄: 鳴らし方ごとの中央値（曲が 2 つ以上なら、曲の中央値）と、かっこの中に、足りない打の割合（%）。"""
+    med = "／".join(_db(_median([_cell(r, a, key, cls, window, view) for r in rows])) for a, _ in names)
+    low = [_pooled_low(rows, a, key, cls, window, view) for a, _ in names]
+    return med if all(v is None for v in low) else med + "（" + "／".join("—" if v is None else f"{100 * v:.0f}" for v in low) + "）"
+
+
 def report(rows: list[dict], header: list[str]) -> str:
     """結果の Markdown。"""
     names = [(a, n) for a, n in ARMS if any(a in r["arms"] for r in rows)]
@@ -402,7 +517,7 @@ def report(rows: list[dict], header: list[str]) -> str:
     lines += ["## 2. 打の位置での差（区間の中）", "",
               f"値は「{label}」の順。「その種類だけ」 ＝ その種類だけを鳴らした音 − そのパートの音（キットの音の違いが、はっきり出る）。「再現の全部」 ＝ 再現の全部 − "
               "元のステム（プラグインの「元のステム／再現」と同じ比べ）。**尾（打の 150〜400 ms 後）が負 ＝ 伸びない。頭（−5〜25 ms）の 4 kHz から上が負 ＝ こもる・"
-              "キレが無い。**", ""]
+              f"キレが無い。** かっこの中は、{HIT_BANDS_HIT_OFF_DB:g} dB を超えて足りない打の割合（%。同じ順。曲をまとめた行は、全部の打で数える）。", ""]
     columns = (("尾", "all", "own"), ("尾", "all", "ab"), ("頭", "high", "own"), ("頭", "high", "ab"))
     for cls in M0_CLASSES:
         if not any(cls in r["arms"]["whole"]["own"] for r in rows):
@@ -412,10 +527,9 @@ def report(rows: list[dict], header: list[str]) -> str:
         for r in rows:
             n = r["arms"]["whole"]["outside"].get(cls)
             lines.append(f"| {r['song']} | {n[1] if n else 0} | "
-                         + " | ".join("／".join(_db(_cell(r, a, key, cls, w, v)) for a, _ in names) for w, v, key in columns) + " |")
+                         + " | ".join(_cells([r], names, key, cls, w, v) for w, v, key in columns) + " |")
         if len(rows) > 1:
-            lines.append("| 曲の中央値 | | " + " | ".join("／".join(_db(_median([_cell(r, a, key, cls, w, v) for r in rows])) for a, _ in names)
-                                                      for w, v, key in columns) + " |")
+            lines.append("| 曲の中央値 | | " + " | ".join(_cells(rows, names, key, cls, w, v) for w, v, key in columns) + " |")
         lines.append("")
 
     part_columns = (("頭", "high", "頭の 4 kHz から上"), ("尾", "all", "尾"))
@@ -431,7 +545,7 @@ def report(rows: list[dict], header: list[str]) -> str:
 
     lines += [f"## 3. どこを聞くか（曲の全体、{BLOCK_SEC:g} 秒ごと）", "",
               f"「全体」（プラグインと同じ条件）で、曲の頭から {BLOCK_SEC:g} 秒ごとに見た、その種類だけの差の中央値の、いちばん小さい所と、いちばん大きい所（時刻は、ファイルの"
-              f"頭から。{BLOCK_SEC:g} 秒の中の打が {BLOCK_MIN_HITS} より少ない所は、数えない。かっこの中は、同じ所の「再現の全部」の差）。**小さい所 ＝ 伸びない・こもる音が"
+              f"頭から。大きい打だけで数える。{BLOCK_SEC:g} 秒の中の打が {BLOCK_MIN_HITS} より少ない所は、数えない。かっこの中は、同じ所の「再現の全部」の差）。**小さい所 ＝ 伸びない・こもる音が"
               "当たっている所、大きい所 ＝ 伸びすぎる・明るすぎる音が当たっている所。** 小さい所と大きい所の開きが大きい曲は、曲の途中で、その種類の音が変わっている"
               "疑い。", "",
               "| 曲 | 種類 | 尾のいちばん小さい所 | 尾のいちばん大きい所 | 頭の 4 kHz から上の、いちばん小さい所 | いちばん大きい所 |", "|---|---|---|---|---|---|"]
@@ -448,6 +562,35 @@ def report(rows: list[dict], header: list[str]) -> str:
                         cells.append("—")
             if any(c != "—" for c in cells):
                 lines.append(f"| {r['song']} | {CLASS_NAMES[cls]} | " + " | ".join(cells) + " |")
+    lines.append("")
+
+    lines += [f"## 4. 違う区間の音が当たって、足りなくなっている所（曲の全体、{SECTION_SEC:g} 秒ごと）", "",
+              f"曲の頭から {SECTION_SEC:g} 秒ごとに、同じ打を、「全体」のキットと「区間のキット」（打とパートの音は同じで、キットの音を、曲の全体から選ぶか、その区間から選ぶか、"
+              f"だけの違い）で鳴らして、打ごとに比べた。値は、「全体」の方が {PAIR_DB:g} dB を超えて小さい打 − 大きい打（%。大きい打 ＝ その種類の大きい打から {LOUD_DB:g} dB 以内、だけで数える。"
+              f"かっこの中は、数えた打の数）。**小さい打の方が、ずっと多ければ、違う区間の音が当たって、足りなくなっている。** 「印の付いた区間の数／全部」と、印の付いた区間（差が {100 * SUSPECT_SHARE:g} 点以上）の"
+              "時刻。印が無ければ、差のいちばん大きい所。1 と 2 の表は、曲の中の 1 か所だけなので、響きの変わる所が、その外にある曲は、ここで見て、その時刻を聞く。印は、「足りない」ことの印で、"
+              "音の変わる曲でも、足りなくならない区間には、付かない（読み方は、`analysis/README.md`）。", "",
+              "| 曲 | 種類 | " + " | ".join(label for _, _, label in SECTION_VIEWS) + " |", "|---|---|" + "---|" * len(SECTION_VIEWS)]
+    shown = False
+    for r in rows:
+        for cls in M0_CLASSES:
+            sections = r.get("sections", {}).get(cls, [])
+            if len(sections) < 2:  # 1 つだけなら、全体と区間は同じ
+                continue
+            shown, cells = True, []
+            for w, v, _ in SECTION_VIEWS:
+                found = [(gap, sec) for sec in sections if (gap := lacking(sec, w, v)) is not None]
+
+                def text(sec: dict) -> str:
+                    pair = sec["pair"][w][v]
+                    return f"{clock(sec['start'])}〜 {100 * pair['less']:.0f}−{100 * pair['more']:.0f}（{pair['n']}）"
+
+                marked = [text(sec) for gap, sec in found if gap >= SUSPECT_SHARE]
+                worst = f"（差のいちばん大きい所: {text(max(found, key=lambda t: t[0])[1])}）" if found and not marked else ""
+                cells.append(f"{len(marked)}／{len(found)}" + (f": **{'、'.join(marked)}**" if marked else worst))
+            lines.append(f"| {r['song']} | {CLASS_NAMES[cls]} | " + " | ".join(cells) + " |")
+    if not shown:
+        lines.append(f"| （{1.5 * SECTION_SEC:g} 秒より長い曲が無い） |" + " |" * (1 + len(SECTION_VIEWS)))
     return "\n".join(lines) + "\n"
 
 

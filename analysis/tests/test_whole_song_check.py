@@ -2,7 +2,9 @@
 
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -98,6 +100,40 @@ def test_blocks_point_at_the_section_that_lacks_ring(changing_song, whole):
     assert blocks[2]["ab"]["尾"]["all"] < -4.0
 
 
+def test_sections_find_where_a_sound_from_another_section_plays(changing_song, whole):
+    """曲の全体を区切って、「全体」と「区間のキット」を比べる: 響きの変わる区間にだけ、印が付く。区間のキットの音は、区間の中の打から選ぶ。"""
+    x, hits = changing_song
+    sections = W.song_sections(x, SR, whole, section_sec=10.0)["snare"]
+    assert [(s["start"], s["end"]) for s in sections] == [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0), (30.0, 40.0)]
+    assert sum(s["n"] for s in sections) == sum(h.cls == "snare" for h in hits)
+    gaps = [W.lacking(s, "尾", "all") for s in sections]
+    assert gaps[3] >= 0.4 and max(gaps[:3]) <= 0.0  # 乾いた区間は、足りなくならない
+    assert abs(sections[3]["near"]["尾"]["all"]["med"]) < 1.0 and sections[3]["whole"]["尾"]["all"]["med"] < -3.0  # 区間の中の音なら、足りる
+    assert W.lacking(sections[0], "無い窓", "all") is None
+    # 「全体」の値は、15 秒ごとの表と同じ音から（1 区間が曲の全部なら、どちらのキットも同じ ＝ 差は 0）
+    one = W.song_sections(x, SR, whole, section_sec=30.0)["snare"]  # 40 秒 ＝ 30 秒 ＋ 半分より短い残り ＝ 1 つの区間
+    assert len(one) == 1 and one[0]["end"] == pytest.approx(END) and one[0]["pair"]["尾"]["all"] == {"n": 78, "less": 0.0, "more": 0.0}
+
+
+def test_pair_shares_compare_the_same_hits():
+    """同じ打どうしの差で数える: 3 dB ちょうどは数えない、どちらも、ほとんど鳴らなければ同じ、打が少なければ値を出さない。"""
+    near = np.zeros(10)
+    whole = np.array([-3.1, -3.0, -9.0, 3.1, 3.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert W.pair_shares(whole, near) == {"n": 10, "less": 0.2, "more": 0.1}
+    assert W.pair_shares(np.full(8, -60.0), np.full(8, -21.0)) == {"n": 8, "less": 0.0, "more": 0.0}
+    assert W.pair_shares(whole[:7], near[:7]) is None
+
+
+def test_only_the_loud_hits_count_in_the_song_tables(changing_song, whole):
+    """3 と 4 の表は、大きい打（95 パーセンタイルから 12 dB 以内）だけで数える。小さい打（採譜の余分な打が多い）と、大きさの無い打は、入れない。"""
+    levels = [-20.0, -31.9, -32.1, None, -20.0, -5.0]
+    a = SimpleNamespace(hits=[Hit(float(i), "snare" if i < 5 else "kick") for i in range(6)], levels_db=levels)
+    assert list(W.loud_times(a, "snare")) == [0.0, 1.0, 4.0] and list(W.loud_times(a, "kick")) == [5.0] and W.loud_times(a, "hihat").size == 0
+    quiet = replace(whole, levels_db=[None if v is None else v - 20.0 * (h.cls == "snare" and h.time < 30.0 and i % 2 == 0) for i, (h, v) in enumerate(zip(whole.hits, whole.levels_db))])
+    all_n, loud_n = (sum(s["n"] for s in W.song_sections(changing_song[0], SR, w, section_sec=10.0)["snare"]) for w in (whole, quiet))
+    assert all_n == sum(h.cls == "snare" for h in whole.hits) and loud_n == W.loud_times(quiet, "snare").size < all_n
+
+
 def test_kit_choice_is_the_sound_that_render_midi_plays():
     """当たる音の選び方が、鳴らす側（`render_midi`）と同じ。長さの違う音を並べて、鳴った長さで見分ける。"""
     lengths = [100, 200, 300, 400]
@@ -168,7 +204,8 @@ def test_command_line_matches_run_eval_and_writes_files_for_listening(tmp_path, 
     product = evaluate_song(song, None, 12.0, model=str(MODEL), parts_mode="nmfd", start_sec=10.0)
     assert abs(product["stft_midi"] - row["arms"]["cut"]["stft"]) < 1e-9
     md = out.read_text(encoding="utf-8")
-    assert "## 1. 区間での距離" in md and "### スネア" in md and "## 3. どこを聞くか" in md and "切り出し／全体／区間のキット／全体・音色" in md and "多い音 |" not in md and "多い音・音色 |" not in md
+    assert {"kick", "snare"} <= set(row["sections"]) and all(len(v) == 1 for v in row["sections"].values()) and "（45 秒より長い曲が無い）" in md
+    assert "## 1. 区間での距離" in md and "### スネア" in md and "## 3. どこを聞くか" in md and "## 4. 違う区間の音が当たって" in md and "切り出し／全体／区間のキット／全体・音色" in md and "多い音 |" not in md and "多い音・音色 |" not in md
     assert find_stem(song) == song / "drums.wav"
     names = {p.name for p in song.iterdir()}
     assert {"original_cut.wav", "rerender_midi_wcut.wav", "rerender_midi_whole.wav", "rerender_midi_wnear.wav", "rerender_midi_wtone.wav", "hits_model_whole.mid", "hits_model_wtone.mid"} <= names
@@ -192,21 +229,30 @@ def test_command_line_matches_run_eval_and_writes_files_for_listening(tmp_path, 
 
 def test_report_marks_missing_values_and_averages():
     """数の無い種類（打が少ない）は「—」、曲が 2 つ以上なら、平均・中央値の行と、悪くなった曲の数。"""
-    def win(v: float) -> dict:
-        return {"n": 10, "med": v, "low": 0.0}
+    def win(v: float, low: float = 0.0) -> dict:
+        return {"n": 10, "med": v, "low": low}
+
+    def pair(less: float, more: float) -> dict:
+        return {"n": 10, "less": less, "more": more}
 
     def row(song: str, cut: float, whole: float, tail: float) -> dict:
-        cells = {"snare": {"尾": {"all": win(tail)}, "頭": {"high": win(-1.0)}}}
+        cells = {"snare": {"尾": {"all": win(tail, -tail / 10)}, "頭": {"high": win(-1.0)}}}
         arm = {"ab": cells, "own": cells, "kit": {"snare": 24}}
         part = {"kick": {"頭": {"high": win(tail / 2 - 0.5)}}}
         return {"song": song, "seconds": 200.0, "start": 65.0, "window": 60.0,
                 "arms": {"cut": {"stft": cut, "outside": {"snare": [0, 10]}, **arm}, "whole": {"stft": whole, "outside": {"snare": [4, 10]}, "part": part, **arm}},
-                "blocks": {"snare": [{"start": 60.0, "n": 9, "own": {"尾": {"all": tail}}, "ab": {"尾": {"all": tail / 2}}}], "kick": []}}
+                "blocks": {"snare": [{"start": 60.0, "n": 9, "own": {"尾": {"all": tail}}, "ab": {"尾": {"all": tail / 2}}}], "kick": []},
+                "sections": {"snare": [{"start": 60.0 * k, "end": 60.0 * (k + 1), "n": 9, "pair": {"尾": {"all": pair(*v)}, "頭": {"high": pair(0.1, 0.1 * k)}}}
+                                       for k, v in enumerate([(0.3, 0.3), (0.6, 0.1), (0.4, 0.4 - W.SUSPECT_SHARE)])]
+                             + [{"start": 180.0, "end": 200.0, "n": 2, "pair": {}}]}}
 
     md = W.report([row("a", 1.0, 1.25, -4.0), row("b", 1.5, 1.25, -2.0)], ["- モデル: `v`"])
     assert "| a | 3:20 | 1:05〜2:05 | 1.000 | 1.250 | +0.250 | —、4／10、— |" in md
     assert "| 平均 | | | 1.250 | 1.250 | +0.000（悪い 1／2 曲） | —、40%、— |" in md
-    assert "| a | 10 | −4.0／−4.0 | −4.0／−4.0 | −1.0／−1.0 | −1.0／−1.0 |" in md
-    assert "| 曲の中央値 | | −3.0／−3.0 | −3.0／−3.0 | −1.0／−1.0 | −1.0／−1.0 |" in md
+    assert "| a | 10 | −4.0／−4.0（40／40） | −4.0／−4.0（40／40） | −1.0／−1.0（0／0） | −1.0／−1.0（0／0） |" in md
+    assert "| 曲の中央値 | | −3.0／−3.0（30／30） | −3.0／−3.0（30／30） | −1.0／−1.0（0／0） | −1.0／−1.0（0／0） |" in md  # 割合は、打をまとめて数える
     assert "| a | −2.5 | — | — | — | — | — |" in md and "| 曲の中央値 | −2.0 | — | — | — | — | — |" in md  # パートの音の差
     assert "| a | スネア | 1:00〜 −4.0（−2.0） | 1:00〜 −4.0（−2.0） | — | — |" in md and "### キック" not in md
+    # 値の無い区間は、数えない。印が無ければ、差のいちばん大きい所
+    share = f"{100 * (0.4 - W.SUSPECT_SHARE):.0f}"
+    assert f"| a | スネア | 2／3: **1:00〜 60−10（10）、2:00〜 40−{share}（10）** | 0／3（差のいちばん大きい所: 0:00〜 10−0（10）） |" in md and "より長い曲が無い" not in md
