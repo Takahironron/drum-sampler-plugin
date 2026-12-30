@@ -702,7 +702,9 @@ def test_open_hihat_outcomes_in_table_summary_and_json(tmp_path):
     est += [Hit(at(0, 1.5), "hihat_closed", 80), Hit(at(1, 1.5), "hihat_closed", 80), Hit(at(1, 1.5) + 0.01, "crash", 80), Hit(at(2, 1.5), "crash", 80)]
     est += [Hit(at(5, 1.5), "hihat_closed", 80), Hit(at(5, 2.5), "crash", 80)]
     make("o01", truth, est)
-    make("o02", groove(8, ()), groove(8, ()) + [Hit(at(0, 1.5), "crash", 80)])  # オープンのハイハットが無い: クローズの位置のシンバルは、数えない
+    # オープンのハイハットが無い: クローズの位置のシンバルは、数えない。小節 2・4・6 の頭がクラッシュで、採譜は、シンバル／ハイハットだけ／何も無い
+    make("o02", groove(8, ()) + [Hit(at(bar, 0), "crash", 100) for bar in (2, 4, 6)],
+         groove(8, ()) + [Hit(at(0, 1.5), "crash", 80), Hit(at(2, 0), "crash", 80), Hit(at(4, 0), "hihat_closed", 80)])
     out, summary_path = tmp_path / "r.md", tmp_path / "r.json"
     script = Path(__file__).resolve().parents[1] / "run_eval.py"
     r = subprocess.run([sys.executable, str(script), str(tmp_path / "stems"), "--est-dir", str(tmp_path / "est"), "--parts", "nmfd", "--start", "0",
@@ -712,24 +714,53 @@ def test_open_hihat_outcomes_in_table_summary_and_json(tmp_path):
     heads = [h.strip() for h in lines[2].split("|")[1:-1]]
     col_est = "正解のオープンのハイハットの位置に出た打（ハイハットだけ/両方/シンバルだけ/無い。採譜の打）"
     col_midi = "正解のオープンのハイハットの位置に出た打（同じ順。MIDI にする打）"
-    cells = {}
+    cells, crash_cells = {}, {}
     for ln in lines[4:6]:
         row = dict(zip(heads, [v.strip() for v in ln.split("|")[1:-1]]))
         cells[row["曲ID"]] = (row[col_est], row[col_midi])
+        crash_cells[row["曲ID"]] = (row["正解のクラッシュ系の位置に出た打（シンバル/ハイハットだけ/どちらも無い。採譜の打）"],
+                                   row["正解のクラッシュ系の位置に出た打（同じ順。MIDI にする打）"])
     assert cells["o01"][0] == "2/1/2/1" and cells["o02"] == ("", "")
+    assert crash_cells["o01"] == ("", "") and crash_cells["o02"][0] == "1/1/1"
+    crash_midi = [int(v) for v in crash_cells["o02"][1].split("/")]
+    assert len(crash_midi) == 3 and sum(crash_midi) == 3
     midi = [int(v) for v in cells["o01"][1].split("/")]
     assert len(midi) == 4 and sum(midi) == 6  # MIDI にする打は、合わせ直しと、音の無い打の除外の後（数は、同じ 6 打を分ける）
     line = next(ln for ln in lines if ln.startswith("- 正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの"))
     assert ("採譜の打 ＝ ハイハットだけ 2、ハイハットとシンバルの両方 1、シンバルだけ 2、どちらも無い 1（6 打。シンバルが出た打 3／6 ＝ 50.0%）、"
             "うち、続けて叩かれる打 ＝ ハイハットだけ 0、両方 0、シンバルだけ 1、どちらも無い 0（1 打）。MIDI にする打 ＝ ハイハットだけ ") in line
     assert "。MIDI にする打 ＝ ハイハットだけ " in line
+    line = next(ln for ln in lines if ln.startswith("- 正解のクラッシュ系の打（crash・splash・china）の位置（50 ms 以内）に、採譜が出したもの"))
+    assert "採譜の打 ＝ シンバル 1、ハイハットだけ 1、どちらも無い 1（3 打。シンバルが出た打 33.3%）。MIDI にする打 ＝ シンバル " in line
     s = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert s["pooled_crash"] == {"hits": 3, "cymbal": 1, "hihat": 1, "none": 1}
+    assert s["pooled_midi_crash"] == dict(zip(("hits", "cymbal", "hihat", "none"), [3, *crash_midi]))
+    assert s["per_song"]["o02"]["crash_cymbal"] == 1 / 3 and "crash_cymbal" not in s["per_song"]["o01"] and s["counts"]["crash_cymbal"] == 1
     assert s["pooled_open_hihat"] == {"hits": 6, "hihat": 2, "both": 1, "cymbal": 2, "none": 1}
     assert s["pooled_midi_open_hihat"] == dict(zip(("hits", "hihat", "both", "cymbal", "none"), [6, *midi]))
     assert s["pooled_open_hihat_run"] == {"hits": 1, "hihat": 0, "both": 0, "cymbal": 1, "none": 0} and s["pooled_midi_open_hihat_run"]["hits"] == 1
     assert s["per_song"]["o01"]["open_hihat_cymbal"] == 0.5 and "open_hihat_cymbal" not in s["per_song"]["o02"]
     assert s["per_song"]["o01"]["open_hihat_run_hihat"] == 0.0 and "open_hihat_run_hihat" not in s["per_song"]["o02"]
     assert s["per_song"]["o01"]["midi_open_hihat_cymbal"] == (midi[1] + midi[2]) / 6 and s["counts"]["open_hihat_cymbal"] == 1
+
+
+def test_crash_line_is_left_out_without_crashes():
+    """まとめの行「正解のクラッシュ系の位置」: 数える打のある曲が無ければ、出さない。MIDI にする打の数が無い回は、採譜の打だけ。"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import run_eval
+
+    def values(cymbal: int, hihat: int, none: int) -> dict:
+        return {"hits": cymbal + hihat + none, "cymbal": cymbal, "hihat": hihat, "none": none}
+
+    assert run_eval.crash_line([]) is None and run_eval.crash_line([{"id": "a00"}]) is None and run_eval.pooled_crash([{"id": "a00"}]) == {}
+    rows = [{"id": "a01", "crash_values": values(5, 1, 2)}, {"id": "a02", "crash_values": values(3, 0, 1)}, {"id": "a03"}]
+    line = run_eval.crash_line(rows)
+    assert "採譜の打 ＝ シンバル 8、ハイハットだけ 1、どちらも無い 3（12 打。シンバルが出た打 66.7%）" in line and "MIDI にする打 ＝" not in line
+    rows[0]["midi_crash_values"] = values(4, 2, 2)
+    assert "。MIDI にする打 ＝ シンバル 4、ハイハットだけ 2、どちらも無い 2（8 打。シンバルが出た打 50.0%）" in run_eval.crash_line(rows)
+    s = run_eval.summary(rows)
+    assert s["pooled_crash"] == values(8, 1, 3) and s["pooled_midi_crash"] == values(4, 2, 2)
+    assert s["per_song"]["a01"]["crash_cymbal"] == 5 / 8 and s["per_song"]["a01"]["midi_crash_cymbal"] == 0.5 and "crash_cymbal" not in s["per_song"]["a03"]
 
 
 def test_open_hihat_line_is_left_out_without_open_hihats():

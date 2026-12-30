@@ -190,6 +190,16 @@ def hits_at_same_position(hits: Iterable[Hit], cls: str = "tom", other: str = "k
     return int(np.sum(np.minimum(np.abs(a - before), np.abs(a - after)) <= tolerance)), int(a.size)
 
 
+def _near(times: np.ndarray, others: Iterable[float], tolerance: float) -> np.ndarray:
+    """`times` のそれぞれに、`others` のどれかが、`tolerance` 秒以内にあるか。"""
+    b = np.array(sorted(others), dtype=np.float64)
+    if b.size == 0:
+        return np.zeros(times.size, dtype=bool)
+    i = np.searchsorted(b, times)
+    before, after = b[np.clip(i - 1, 0, b.size - 1)], b[np.clip(i, 0, b.size - 1)]
+    return np.minimum(np.abs(times - before), np.abs(times - after)) <= tolerance
+
+
 OPEN_HIHAT_CLASS = "hihat_open"  # 正解の細かい種類の名前（`labels.FINE_TO_COARSE`）
 OPEN_HIHAT_RUN_SEC = 1.0  # 「続けて叩かれるオープンのハイハット」: 1 つ前のハイハットの打もオープンで、この秒数以内
 
@@ -224,21 +234,40 @@ def open_hihat_outcomes(reference: Iterable[Hit], estimated: Iterable[Hit], tole
     if open_t.size == 0:
         return out
 
-    def near(times: np.ndarray, others: list[float]) -> np.ndarray:
-        """`times` のそれぞれに、`others` のどれかが、tolerance 以内にあるか。"""
-        b = np.array(sorted(others), dtype=np.float64)
-        if b.size == 0:
-            return np.zeros(times.size, dtype=bool)
-        i = np.searchsorted(b, times)
-        before, after = b[np.clip(i - 1, 0, b.size - 1)], b[np.clip(i, 0, b.size - 1)]
-        return np.minimum(np.abs(times - before), np.abs(times - after)) <= tolerance
-
-    open_t = open_t[~near(open_t, [h.time for h in reference if to_coarse(h.cls) == "cymbal"])]
-    hh = near(open_t, [h.time for h in estimated if to_coarse(h.cls) == "hihat"])
-    cy = near(open_t, [h.time for h in estimated if to_coarse(h.cls) == "cymbal"])
+    open_t = open_t[~_near(open_t, [h.time for h in reference if to_coarse(h.cls) == "cymbal"], tolerance)]
+    hh = _near(open_t, [h.time for h in estimated if to_coarse(h.cls) == "hihat"], tolerance)
+    cy = _near(open_t, [h.time for h in estimated if to_coarse(h.cls) == "cymbal"], tolerance)
     out.update(hits=int(open_t.size), hihat=int(np.sum(hh & ~cy)), both=int(np.sum(hh & cy)), cymbal=int(np.sum(~hh & cy)),
                none=int(np.sum(~hh & ~cy)))
     return out
+
+
+CRASH_CLASSES = ("crash", "splash", "china")  # 「クラッシュ系」として数える、正解の細かい種類の名前（`labels.FINE_TO_COARSE`）
+
+
+def crash_outcomes(reference: Iterable[Hit], estimated: Iterable[Hit], tolerance: float = ONSET_TOLERANCE_SEC) -> dict[str, int]:
+    """正解のクラッシュ系の打（crash・splash・china）の位置（`tolerance` 秒以内）に、採譜が出したものの数。
+
+    戻り値: `{"hits": 数えた正解の打, "cymbal": シンバルが出た（ハイハットも一緒のものを含む）, "hihat": ハイハットだけが出た ＝ 取り違え,
+    "none": どちらでもない ＝ 取りこぼし}`（hits は、あとの 3 つの和）。
+
+    シンバルが取りこぼされると、その曲にシンバルの音が無い（か、少ない）キットになり、その位置では、ほかのパートの音だけが鳴る。
+    ハイハットとして出ると、書き出した MIDI では、ハイハットのノートになる（2026-12-30 の区分 A の聞き比べで、a07 と a10 について
+    知らされた 2 つの形）。採譜モデルどうしを比べる数（`docs/phase0/結果/2026-12-31_シンバルの取りこぼし_クラウドの標本での測定.md`）。
+
+    - 正解に、細かい種類がある標本にだけ、数が出る。疑似正解（区分 A）には、細かい種類が無い ＝ hits が 0。
+    - **正解のハイハット（ペダルを含む）も同じ位置にある打は、ハイハットだけが出ていても、「取り違え」に数えない**（そのハイハットは、
+      正しい。シンバルは取りこぼしている ＝ `none`）。StemGMD の標本のクラッシュは、13 打のうち 9 打が、ペダルと同時なので、分けて
+      数えないと、取り違えが、多く出すぎる。
+    - 推定の打は、粗い 5 種類にまとめて見る（シンバルの中の、クラッシュとライドは、分けない）。
+    """
+    reference, estimated = list(reference), list(estimated)
+    t = np.array(sorted(h.time for h in reference if h.cls in CRASH_CLASSES), dtype=np.float64)
+    cy = _near(t, [h.time for h in estimated if to_coarse(h.cls) == "cymbal"], tolerance)
+    hh = _near(t, [h.time for h in estimated if to_coarse(h.cls) == "hihat"], tolerance)
+    true_hh = _near(t, [h.time for h in reference if to_coarse(h.cls) == "hihat"], tolerance)
+    confused = ~cy & hh & ~true_hh
+    return {"hits": int(t.size), "cymbal": int(np.sum(cy)), "hihat": int(np.sum(confused)), "none": int(np.sum(~cy & ~confused))}
 
 
 # 打の細かい種類の組（「打の細かい種類と、当たるキットの音の細かい種類が、同じ打」で比べるもの。正解の細かい種類の名前は `labels.FINE_TO_COARSE`）

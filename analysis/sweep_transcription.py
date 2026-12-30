@@ -16,10 +16,12 @@
 出す表:
 1. 曲ごとの音量（最大値、p95 ＝ 約 10 ms ごとの RMS の上から 5% の値）と、M0-1（そのまま／音量をそろえたとき）。
 2. 入力の条件ごとの F（モデルのしきい値）。条件は、そのまま、一律に下げる（`gain:-12`）、最大値をそろえる（`peak:-15`）、
-   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。終わりの 2 つの列は、(a) 採譜の打のうち、キックと同じ位置のタムの数
-   （`metrics.hits_at_same_position`。正解が要らない。採譜が、1 つの音を、キックとタムの両方として出している疑い。2026-12-25）と、(b) 正解のオープンのハイハットの
+   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。終わりの 3 つの列は、(a) 採譜の打のうち、キックと同じ位置のタムの数
+   （`metrics.hits_at_same_position`。正解が要らない。採譜が、1 つの音を、キックとタムの両方として出している疑い。2026-12-25）、(b) 正解のオープンのハイハットの
    位置に、採譜が出したもの（`metrics.open_hihat_outcomes`。細かい種類のある正解の曲だけ。かっこの中は、そのうち、続けて叩かれる打 ＝ 1 つ前の
-   ハイハットの打もオープンで、1 秒以内。2026-12-25）。`squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
+   ハイハットの打もオープンで、1 秒以内。2026-12-25）、(c) 正解のクラッシュ系の位置に、採譜が出したもの（`metrics.crash_outcomes`。
+   細かい種類のある正解の曲だけ。シンバル／ハイハットだけ ＝ 取り違え／どちらも無い ＝ 取りこぼし。2026-12-31）。
+   `squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
    そろえる（録ったままのドラムを、曲から分けたステムの音に寄せる。正解つきの標本で、圧縮した音での崩れ方を見る。2026-12-23）。
 3. しきい値ごとの F（`--sweep-at` の条件ごと。既定は、そのまま・`peak:-15`・`p95:-30`）。
 
@@ -27,7 +29,7 @@
 （2026-12-20）。この道具は、条件を自分で並べて比べるので、json の値には従わない（json の値は、結果の頭に書く）。
 
 `--json` を付けると、表 2 の数（入力の条件ごとの、種類ごとの「正解／出した打／当たり」、M0-1、キックと同じ位置のタム、オープンの
-ハイハットの位置に出たもの）と、曲ごとの音量と長さ（`levels`。2 つのモデルが、同じ音を測ったかを、後から確かめるため）を、JSON にも
+ハイハットの位置に出たもの、クラッシュ系の位置に出たもの ＝ `crash`）と、曲ごとの音量と長さ（`levels`。2 つのモデルが、同じ音を測ったかを、後から確かめるため）を、JSON にも
 書く（モデルどうしを比べる `model_report.py` が読む。2026-12-27）。
 """
 
@@ -48,7 +50,7 @@ from drumeval.augment import squash  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
 from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
-from drumeval.metrics import OPEN_HIHAT_RUN_SEC, hits_at_same_position, open_hihat_outcomes  # noqa: E402
+from drumeval.metrics import OPEN_HIHAT_RUN_SEC, crash_outcomes, hits_at_same_position, open_hihat_outcomes  # noqa: E402
 from drumeval.stems import read_stem_songs  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -96,6 +98,8 @@ class Tally:
         # 正解のオープンのハイハットの位置に出たもの（`metrics.open_hihat_outcomes`。細かい種類のある正解だけ）
         self.open_hihat = {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}
         self.open_hihat_run = dict(self.open_hihat)  # そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、`OPEN_HIHAT_RUN_SEC` 以内）
+        # 正解のクラッシュ系（crash・splash・china）の位置に出たもの（`metrics.crash_outcomes`。細かい種類のある正解だけ）
+        self.crash = {"hits": 0, "cymbal": 0, "hihat": 0, "none": 0}
 
     def add(self, ref, est, labeled: tuple[str, ...]) -> None:
         est = list(est)
@@ -106,6 +110,8 @@ class Tally:
             self.open_hihat[k] += n
         for k, n in open_hihat_outcomes(ref, est, after_open_sec=OPEN_HIHAT_RUN_SEC).items():
             self.open_hihat_run[k] += n
+        for k, n in crash_outcomes(ref, est).items():
+            self.crash[k] += n
         st = transcription_scores(ref, est, self.classes)
         f, counts = {}, {}
         for c in self.classes:
@@ -154,7 +160,7 @@ class Tally:
                 "m0_pooled": self.m0_pooled(),
                 "m0_per_song_mean": float(np.nanmean(self.m0_per_song())) if self.per_song else float("nan"),
                 "tom_at_kick": {"at_kick": self.tom_at_kick[0], "hits": self.tom_at_kick[1]},
-                "open_hihat": dict(self.open_hihat), "open_hihat_run": dict(self.open_hihat_run)}
+                "open_hihat": dict(self.open_hihat), "open_hihat_run": dict(self.open_hihat_run), "crash": dict(self.crash)}
 
     def open_hihat_cell(self) -> str:
         """「ハイハットだけ／両方／シンバルだけ／無い」。続けて叩かれる打があれば、その分を、かっこの中に。数える打が無ければ「—」。"""
@@ -164,6 +170,10 @@ class Tally:
         if not self.open_hihat["hits"]:
             return "—"
         return text(self.open_hihat) + (f"（{text(self.open_hihat_run)}）" if self.open_hihat_run["hits"] else "")
+
+    def crash_cell(self) -> str:
+        """「シンバル／ハイハットだけ／どちらも無い」。数える打が無ければ「—」。"""
+        return f"{self.crash['cymbal']}／{self.crash['hihat']}／{self.crash['none']}" if self.crash["hits"] else "—"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -261,10 +271,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # 2. 入力の条件ごとの F
     lines += ["## 2. 入力の音量ごとの F（モデルのしきい値）", "",
-              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い。かっこの中は、続けて叩かれる打） |", "|---|" + "---|" * (len(classes) + 4)]
+              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い。かっこの中は、続けて叩かれる打） | クラッシュ系の位置（シンバル／ハイハットだけ／どちらも無い） |", "|---|" + "---|" * (len(classes) + 5)]
     for cond in conditions:
         t = at_model[cond]
-        lines.append(f"| {condition_name(cond)} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} | {np.nanmean(t.m0_per_song()):.3f} | {t.tom_at_kick_cell()} | {t.open_hihat_cell()} |")
+        lines.append(f"| {condition_name(cond)} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} | {np.nanmean(t.m0_per_song()):.3f} | {t.tom_at_kick_cell()} | {t.open_hihat_cell()} | {t.crash_cell()} |")
     lines += ["", "- 数えた正解の打: " + "、".join(f"{c} {at_model['gain:0'].pooled[c][0]}" for c in classes),
               "- 「キックと同じ位置のタム」は、採譜の打のうち、キックの打と同じ位置（30 ms 以内）にあるタムの数（全部の曲の合計。打点だけで数える ＝ 正解が要らない。"
               "疑似正解の曲でも、全部の打を数える）。本物の演奏では、少ない（E-GMD の正解で、タムが 5 打以上の演奏の 9 割が、タムの 36% 以下）。"
@@ -275,7 +285,11 @@ def main(argv: list[str] | None = None) -> int:
               "正解に、細かい種類のある曲だけ ＝ 疑似正解の曲は、入らない）。シンバルが出ると、書き出した MIDI では、その位置に、シンバルの"
               "ノートがある。v6 は、生音のキットで出す。かっこの中は、そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、"
               f"{OPEN_HIHAT_RUN_SEC:g} 秒以内 ＝ オープンで刻む所。v6 は、E-GMD の録音では、ほとんどを、ハイハットとして出す）"
-              "（`docs/phase0/結果/2026-12-25_パート分けの調べ_打の音の行き先と直せる範囲.md` の 10.4）", ""]
+              "（`docs/phase0/結果/2026-12-25_パート分けの調べ_打の音の行き先と直せる範囲.md` の 10.4）",
+              "- 「クラッシュ系の位置」は、正解のクラッシュ系の打（crash・splash・china）の位置（50 ms 以内）に、採譜が出したもの（全部の曲の合計。"
+              "シンバル／ハイハットだけ ＝ 取り違え／どちらも無い ＝ 取りこぼし。正解のハイハットも同じ位置にある打は、取り違えに数えない。正解に、細かい種類の"
+              "ある曲だけ）。2 つ目と 3 つ目は、音量としきい値の置き方でも動くので、cymbal の適合率（余分）と、合わせて読む"
+              "（`docs/phase0/結果/2026-12-31_シンバルの取りこぼし_クラウドの標本での測定.md`）", ""]
 
     # 3. しきい値ごとの F
     lines += ["## 3. しきい値ごとの F", ""]

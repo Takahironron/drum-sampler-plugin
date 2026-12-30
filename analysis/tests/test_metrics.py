@@ -594,6 +594,28 @@ def test_same_type_hits_compares_the_hit_with_the_kit_sound_it_gets():
         same_type_hits(ref, hits, sources[:-1], "hihat")
 
 
+def test_crash_outcomes_separates_missed_and_confused_hits():
+    """正解のクラッシュ系の位置に出たもの: シンバル／ハイハットだけ（取り違え）／どちらも無い（取りこぼし）。"""
+    from drumeval import Hit
+    from drumeval.metrics import crash_outcomes
+
+    ref = [Hit(1.0, "crash", 100), Hit(2.0, "splash", 90), Hit(3.0, "china", 95), Hit(4.0, "crash", 100), Hit(5.0, "crash", 100),
+           Hit(5.01, "hihat_pedal", 40), Hit(6.0, "crash", 100), Hit(6.0, "hihat_closed", 60), Hit(7.0, "ride", 70), Hit(8.0, "cymbal", 90)]
+    est = [Hit(1.03, "cymbal", 80),                                # シンバルが出た
+           Hit(2.0, "hihat", 80), Hit(1.98, "cymbal", 80),         # 両方が出た ＝ シンバルが出た打
+           Hit(3.02, "hihat", 80),                                 # ハイハットだけ ＝ 取り違え
+           Hit(4.0, "kick", 100), Hit(4.06, "cymbal", 80),         # 60 ms 離れたシンバルは、別の打 ＝ 取りこぼし
+           Hit(5.0, "hihat", 50),                                  # 正解のハイハット（ペダル）もある ＝ ハイハットは正しい。シンバルは、取りこぼし
+           Hit(6.01, "hihat", 60), Hit(6.01, "cymbal", 90)]        # 正解のハイハットがあっても、シンバルが出ていれば、シンバル
+    want = {"hits": 6, "cymbal": 3, "hihat": 1, "none": 2}
+    assert crash_outcomes(ref, est) == want  # ライドと、細かい種類の無いシンバルは、数えない
+    assert crash_outcomes(iter(ref), iter(est[::-1])) == want  # 1 回しか読めない入力でも、順が違っても、同じ
+    assert crash_outcomes(ref, est, tolerance=0.07)["cymbal"] == 4
+    assert crash_outcomes(ref, []) == {"hits": 6, "cymbal": 0, "hihat": 0, "none": 6}
+    zero = {"hits": 0, "cymbal": 0, "hihat": 0, "none": 0}
+    assert crash_outcomes([], est) == zero and crash_outcomes([Hit(1.0, "cymbal", 90), Hit(2.0, "ride_bell", 90)], est) == zero  # 疑似正解・ライドだけ
+
+
 def test_open_hihat_outcomes_needs_fine_labels():
     """細かい種類の無い正解（疑似正解 ＝ 粗い 5 種類だけ）と、オープンのハイハットの無い曲では、数える打が無い。"""
     from drumeval.metrics import open_hihat_outcomes

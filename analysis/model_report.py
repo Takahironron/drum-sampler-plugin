@@ -26,8 +26,9 @@
   音が少し違う）。曲、正解の打の数、曲ごとの音量と長さが、相手と違う標本は、表の頭に出る。
 - 標本のフォルダが無いときは、その標本を飛ばして、表の頭に書く（黙って減らさない）。1 つも無ければ、止まる。
 - `--no-run` は、何も走らせずに、作業フォルダにある結果から、表だけを作り直す。
-- `make_kit_render_set.py` の標本（タムとシンバルの多い 20 曲）は、入れていない: 選ばれる演奏の多くが、E-GMD の学習の分割で、v7 からは、
-  生音のキットで鳴らした音も、学習で見る ＝ 採譜モデルどうしの比べには、使わない（`analysis/README.md`）。
+- `make_kit_render_set.py` の既定の標本（タムとシンバルの多い 20 曲）は、入れていない: 選ばれる演奏の多くが、E-GMD の学習の分割で、v7 からは、
+  生音のキットで鳴らした音も、学習で見る ＝ 採譜モデルどうしの比べには、使わない（`analysis/README.md`）。クラッシュの多い標本
+  （`egmd_crash`）は、同じ道具で、test の演奏 × 学習に使わないキットで作ったもの ＝ 比べに使える。
 - **この表は、クラウドの標本での数。区分 A では、何も測らない。聞いて確かめることの代わりには、ならない**（採譜を変える直しは、
   距離の平均と曲の数だけで決めない ＝ `CLAUDE.md`）。Python と C++ の一致（`pipeline_parity.py real`）も、別に走らせる。
 """
@@ -79,6 +80,9 @@ SETS = (
     SampleSet("sep_stemgmd_extra", "sep/stemgmdx_master", "分け直した、StemGMD の別の曲", False, True),
     SampleSet("sep_egmd", "sep/egmd_master", "分け直した E-GMD", False),
     SampleSet("sep_openhat", "sep/egmd_openhat_master", "分け直した、オープンで刻む演奏", False),
+    # `make_kit_render_set.py --pick crash --split test --kit-names bluebird,brooklyn --each-kit --seconds 60`（E-GMD の test の演奏 × 学習に使わないキット）
+    SampleSet("crash", "egmd_crash", "クラッシュの多い演奏（生音のキット）", False),
+    SampleSet("sep_crash", "sep/egmd_crash_master", "分け直した、クラッシュの多い演奏", False),
 )
 
 
@@ -276,6 +280,11 @@ def _counts(n: dict) -> str:
     return f"{n['hit']}／{n['est'] - n['hit']}／{n['ref'] - n['hit']}"
 
 
+def _crash(n: dict) -> str:
+    """クラッシュ系の位置に出たもの: シンバル／ハイハットだけ／どちらも無い。"""
+    return f"{n['cymbal']}／{n['hihat']}／{n['none']}"
+
+
 def _open(oh: dict) -> str:
     return f"{oh['hihat']}／{oh['both']}／{oh['cymbal']}／{oh['none']}"
 
@@ -437,13 +446,35 @@ def render(this: dict, base: dict | None, missing: list[SampleSet], egmd_asked: 
             row(f"2 つ鳴る打 {c}（2 つ鳴る打／打）", lambda d, c=c: _get(d, "pooled_double", c), lambda n: f"{n['double']}／{n['hits']}")
         row("オープンのハイハットの位置（MIDI にする打。ハイハットだけ／両方／シンバルだけ／無い）",
             lambda d: (lambda oh: oh if oh and oh["hits"] else None)(_get(d, "pooled_midi_open_hihat")), _open)
+        row("クラッシュ系の位置（MIDI にする打。シンバル／ハイハットだけ／どちらも無い）", lambda d: _get(d, "pooled_midi_crash") or None, _crash)
         lines += ["", "- 見る所: タムの「余分」と、キックの「強さの外れた打」（v6 は、キックの位置に、元に無いタムを出して、キックが小さくなる）。"
                   "分け直したステムの、強さの外れた打は、スネアとハイハットで、比べた打の数も見る（当たりが増えると、弱い打が、比べる打に入って、"
                   "割合は上がりうる。`結果/2026-12-25_打の強さの正しさ.md` の 17）。",
                   "- **距離の平均だけで、決めない**（余分な打が減った分を大きく数え、抜けた打を小さく数える）。スネアとキックの当たりが減っていたら、"
                   "聞くまで決めない（`結果/2026-12-23_採譜v6_聞き比べの結果と決めたこと.md` の 5）。", ""]
 
-    lines += ["## 7. この表に無いもの", "",
+    # 7. クラッシュ系の位置に出たもの
+    lines += ["## 7. 採譜: 正解のクラッシュ系の打（crash・splash・china）の位置に出たもの（シンバル／ハイハットだけ／どちらも無い）", ""]
+    csets = [s for s in sets if (_get(_cond(this, s.key, "gain:0"), "crash", "hits") or 0)]
+    if not csets:
+        lines += ["- 数える打のある標本が無い（`data/egmd_crash` の作り方は、`make_kit_render_set.py` の頭の「クラッシュの多い標本」）。", ""]
+    else:
+        lines += ["| 標本 | 正解の打 | " + " | ".join(n for _, n in CONDITIONS) + " | 余分なシンバル（そのまま） |", "|---|---|" + "---|" * (len(CONDITIONS) + 1)]
+
+        def extra(n: dict) -> str:
+            return str(n["est"] - n["hit"])
+
+        for s in csets:
+            cells = [pair(_get(_cond(this, s.key, c), "crash"), _get(_cond(base, s.key, c), "crash"), _crash) for c, _ in CONDITIONS]
+            lines.append(f"| {s.name} | {_get(_cond(this, s.key, 'gain:0'), 'crash', 'hits')} | " + " | ".join(cells) + " | "
+                         + pair(_get(_cond(this, s.key, "gain:0"), "pooled", "cymbal"), _get(_cond(base, s.key, "gain:0"), "pooled", "cymbal"), extra) + " |")
+        lines += ["", "- 「どちらも無い」は取りこぼし（その位置では、ほかのパートの音だけが鳴る）、「ハイハットだけ」は取り違え（書き出した MIDI では、ハイハットの"
+                  "ノート。正解のハイハットも同じ位置にある打は、取り違えに数えない）。見る所は、分け直したステムの行: v6 は取りこぼしが多い。v7 の条件の小さい"
+                  "モデルは、取りこぼしが減って、取り違えが増えた。**シンバルのしきい値を下げるだけでも「どちらも無い」は減るので、余分なシンバルの数と、"
+                  "合わせて読む**（`結果/2026-12-31_シンバルの取りこぼし_クラウドの標本での測定.md`）。",
+                  "- 打が 10 個ほどしか無い標本の行は、参考。", ""]
+
+    lines += ["## 8. この表に無いもの", "",
               "- E-GMD の test の録音での数（`eval_egmd.py`。全部のデータは、Takahiro の PC）。",
               "- 区分 A（CD 曲のステム。Takahiro の PC）での結果と、聞き比べ。",
               "- Python と C++ の解析の全体の一致（`pipeline_parity.py real`。プラグインで使う前に）。", ""]

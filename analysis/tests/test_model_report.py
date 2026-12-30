@@ -42,13 +42,17 @@ def _fake_results(work: Path, model: Path, kick_extra: int, open_both: int, rms_
         return {"songs": songs, "pooled": pooled, "m0_pooled": model_report.m0_of(pooled),
                 "tom_at_kick": {"at_kick": 2 + extra, "hits": 3 + extra},
                 "open_hihat": {"hits": 10, "hihat": 9 - both, "both": both, "cymbal": 0, "none": 1},
-                "open_hihat_run": {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}}
+                "open_hihat_run": {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0},
+                "crash": {"hits": 13, "cymbal": 10 - extra, "hihat": extra, "none": 3}}
 
     sweep = {"model": model.stem, "n_songs": 2, "thresholds": {"kick": 0.8, "snare": 0.8, "hihat": 0.85}, "input_level": None,
              "levels": {sid: {"peak_db": -1.0, "p95_db": -12.0, "rms_db": rms_db, "seconds": 60.0} for sid in ("s01_bluebird_funk1", "s05_heavy_funk5")},
              "conditions": {"gain:0": cond(kick_extra, open_both), "peak:-15": cond(0, open_both), "squash:0": cond(2 * kick_extra, open_both)}}
     (work / "sweep_stemgmd.json").write_text(json.dumps(sweep), encoding="utf-8")
-    (work / "sweep_sep_stemgmd.json").write_text(json.dumps(sweep), encoding="utf-8")
+    old_tool = json.loads(json.dumps(sweep))
+    for c in old_tool["conditions"].values():
+        del c["crash"]  # クラッシュの欄の無い、前の版の道具が書いた結果
+    (work / "sweep_sep_stemgmd.json").write_text(json.dumps(old_tool), encoding="utf-8")
     product = {"n_songs": 2, "means": {"stft_midi": 1.0 + 0.01 * kick_extra, "m0_1": 0.9},
                "pooled_midi_hits": {"kick": _n(20, 20 + kick_extra, 20), "tom": _n(1, 3 + kick_extra, 0)},
                "pooled_tom_at_kick": {"at_kick": 2 + kick_extra, "hits": 3 + kick_extra},
@@ -56,7 +60,8 @@ def _fake_results(work: Path, model: Path, kick_extra: int, open_both: int, rms_
                "pooled_time_off": {"hihat": {"off5": 7, "off10": 3, "hits": 36, "songs": 2, "shifted_songs": 1, "median_shift_ms": -4.0}},
                "pooled_rise_gap": {"hihat": {"songs": 2, "over3": 1, "median_ms": 4.2}},
                "pooled_short": {"kick": {"short": 1, "hits": 20}}, "pooled_double": {"hihat": {"double": 4, "hits": 38}},
-               "pooled_midi_open_hihat": {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}}
+               "pooled_midi_open_hihat": {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0},
+               "pooled_midi_crash": {"hits": 13, "cymbal": 9 - kick_extra, "hihat": kick_extra, "none": 4}}
     (work / "product_stemgmd.json").write_text(json.dumps(product), encoding="utf-8")
     (work / "egmd_kit.json").write_text(json.dumps({"n_tracks": 28, "pooled": {"kick": _n(100, 110 + kick_extra, 99), "tom": _n(50, 40, 38)},
                                                    "m0_pooled": 0.9 - 0.01 * kick_extra}), encoding="utf-8")
@@ -114,6 +119,10 @@ def test_report_puts_the_baseline_in_parentheses(tmp_path):
     assert _row(md, "時刻の外れた打 hihat（5 ms 超／10 ms 超／比べた打）", "6. ")[1] == "7／3／36（7／3／36）"
     assert _row(md, "立ち上がりの位置の、2 つの決め方の差が 3 ms を超える曲 hihat（曲／ひな形のある曲）", "6. ")[1] == "1／2（1／2）"
     assert "強さの外れた打 snare" not in body and "オープンのハイハットの位置（MIDI にする打" not in body
+    assert _row(md, "クラッシュ系の位置（MIDI にする打。シンバル／ハイハットだけ／どちらも無い）", "6. ")[1] == "9／0／4（4／5／4）"
+    # 7. クラッシュ系の位置（前の版の道具が書いた、この欄の無い結果は、飛ばす）
+    assert _row(md, "StemGMD（生音のキット）", "7. ")[1:] == ["13", "10／0／3（5／5／3）", "10／0／3（10／0／3）", "10／0／3（0／10／3）", "0（0）"]
+    assert "| 分け直した StemGMD |" not in md.split("\n## 7. ", 1)[1] and "\n## 8. この表に無いもの" in md
 
     # 相手なし: かっこが付かない。--out で、別の場所に書ける
     out = tmp_path / "alone.md"

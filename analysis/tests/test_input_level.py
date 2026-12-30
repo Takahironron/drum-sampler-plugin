@@ -181,15 +181,17 @@ def test_sweep_tool_writes_tables(tmp_path):
     levelled = heads.index("M0-1（peak:-15）")
     assert rows["s01"][levelled] == rows["s02"][levelled]
     assert "| そのまま |" in md and "| -6 dB |" in md and "| peak:-15 |" in md and "| モデルの値 |" in md
-    # 表 2 の終わりの 2 つの列（キックと同じ位置のタム、オープンのハイハットの位置）。このモデルは、タムを出さず、正解に、オープンの
-    # ハイハットも無いので、どちらも、数は無い
+    # 表 2 の終わりの 3 つの列（キックと同じ位置のタム、オープンのハイハットの位置、クラッシュ系の位置）。このモデルは、タムを出さず、
+    # 正解に、オープンのハイハットも、クラッシュも無いので、どれも、数は無い
     table = md.splitlines()
     head = table.index("| 入力 | kick | snare | hihat | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | "
-                       "オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い。かっこの中は、続けて叩かれる打） |")
+                       "オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い。かっこの中は、続けて叩かれる打） | "
+                       "クラッシュ系の位置（シンバル／ハイハットだけ／どちらも無い） |")
     assert table[head + 1].count("|") == table[head].count("|") == table[head + 2].count("|")  # 区切りの行と、中身の行の、列の数が合う
-    assert all(line.endswith("| — | — |") for line in md.splitlines() if line.startswith(("| そのまま |", "| -6 dB |", "| peak:-15 |")))
+    assert all(line.endswith("| — | — | — |") for line in md.splitlines() if line.startswith(("| そのまま |", "| -6 dB |", "| peak:-15 |")))
     assert "- 「キックと同じ位置のタム」は、採譜の打のうち、キックの打と同じ位置（30 ms 以内）にあるタムの数" in md
     assert "- 「オープンのハイハットの位置」は、正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの" in md
+    assert "- 「クラッシュ系の位置」は、正解のクラッシュ系の打（crash・splash・china）の位置（50 ms 以内）に、採譜が出したもの" in md
 
 
 def test_sweep_tool_writes_json(tmp_path):
@@ -226,10 +228,11 @@ def test_sweep_tool_writes_json(tmp_path):
             assert {k: sum(c["songs"][sid][cls][k] for sid in c["songs"]) for k in ("ref", "est", "hit")} == c["pooled"][cls]
         # このモデルは、タムを出さず、正解に、オープンのハイハットも無い
         assert c["tom_at_kick"] == {"at_kick": 0, "hits": 0} and c["open_hihat"]["hits"] == 0 and c["open_hihat_run"]["hits"] == 0
+        assert c["crash"] == {"hits": 0, "cymbal": 0, "hihat": 0, "none": 0}  # クラッシュ系の打も無い
 
 
 def test_sweep_tally_counts_toms_at_kick_positions():
-    """表 2 の最後の列: 採譜の打のうち、キックと同じ位置のタム。推定の打だけで数える（正解にもラベルにも、よらない）。"""
+    """表 2 の「キックと同じ位置のタム」の列: 採譜の打のうち、キックと同じ位置のタム。推定の打だけで数える（正解にもラベルにも、よらない）。"""
     import sweep_transcription
     from drumeval import Hit
 
@@ -248,8 +251,22 @@ def test_sweep_tally_counts_toms_at_kick_positions():
     assert alone.tom_at_kick_cell() == "0／1"  # タムはあるが、同じ位置のものは無い: 「—」ではなく、0 と書く
 
 
+def test_sweep_tally_counts_what_came_out_at_crashes():
+    """表 2 の欄「クラッシュ系の位置」: 曲をまたいで足す。細かい種類の無い正解の曲は、数えない。"""
+    import sweep_transcription
+    from drumeval import Hit
+
+    t = sweep_transcription.Tally(("kick", "snare", "hihat", "tom", "cymbal"))
+    assert t.crash_cell() == "—" and t.summary()["crash"] == {"hits": 0, "cymbal": 0, "hihat": 0, "none": 0}
+    ref = [Hit(1.0, "crash", 100), Hit(2.0, "splash", 100), Hit(3.0, "china", 100), Hit(4.0, "ride", 100)]
+    t.add(ref, [Hit(1.0, "cymbal", 80), Hit(2.0, "hihat", 80)], ("kick", "snare", "hihat"))
+    t.add(ref[:1], [Hit(1.02, "cymbal", 80)], ("kick", "snare", "hihat"))
+    t.add([Hit(1.0, "cymbal", 100)], [], ("kick", "snare", "hihat"))
+    assert t.crash_cell() == "2／1／1" and t.summary()["crash"] == {"hits": 4, "cymbal": 2, "hihat": 1, "none": 1}
+
+
 def test_sweep_tally_counts_what_came_out_at_open_hihats():
-    """表 2 の最後の列: 正解のオープンのハイハットの位置に、採譜が出したもの（ハイハットだけ／両方／シンバルだけ／無い）。曲をまたいで足す。"""
+    """表 2 の「オープンのハイハットの位置」の列: 正解のオープンのハイハットの位置に、採譜が出したもの（ハイハットだけ／両方／シンバルだけ／無い）。曲をまたいで足す。"""
     import sweep_transcription
     from drumeval import Hit
 

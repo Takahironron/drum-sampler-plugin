@@ -69,6 +69,51 @@ def test_selection_takes_tom_and_cymbal_rich_performances_first(tmp_path):
     assert [h.time for h in long_hits] == sorted(h.time for h in long_hits)
 
 
+def _with_crashes(n_crash: int, gap: float, cls: str = "crash") -> list[Hit]:
+    """20 秒の、タムとシンバルの無い演奏に、`gap` 秒おきのクラッシュ系の打を `n_crash` 個足す。"""
+    return sorted(_performance(0, 0) + [Hit(0.5 + gap * k, cls, 110) for k in range(n_crash)], key=lambda h: h.time)
+
+
+def test_crash_pick_takes_turns_between_drummers(tmp_path):
+    """`--pick crash`: クラッシュ系の打の数と間隔で絞って、多い順に、奏者を 1 人ずつ回す。"""
+    root = _egmd(tmp_path / "egmd", {
+        "d1/s1/1_a_1.midi": _with_crashes(5, 3.0),
+        "d1/s1/2_b_1.midi": _with_crashes(12, 1.0),
+        "d1/s1/3_c_1.midi": _with_crashes(8, 2.0, "splash"),
+        "d1/s1/4_two_1.midi": _with_crashes(2, 5.0),  # 少なすぎる
+        "d1/s1/5_ride_1.midi": _with_crashes(24, 0.5),  # クラッシュで刻む演奏
+        "d1/s1/6_cymbals_1.midi": _performance(30, 30),  # ライドだけ
+        "d2/s1/1_d_1.midi": _with_crashes(4, 3.0, "china"),
+        "d2/s1/2_e_1.midi": _with_crashes(3, 0.8),  # 間隔が、ちょうど下限
+    })
+    got = [p.relative_to(root).as_posix() for p, _ in mk.select_performances(root, 40.0, 10, "crash")]
+    assert got == ["d1/s1/2_b_1.midi", "d2/s1/1_d_1.midi", "d1/s1/3_c_1.midi", "d2/s1/2_e_1.midi", "d1/s1/1_a_1.midi"]
+    assert [p.name for p, _ in mk.select_performances(root, 40.0, 2, "crash")] == ["2_b_1.midi", "1_d_1.midi"]
+    # 数えるのは、頭の `seconds` 秒の打だけ
+    assert [mk.crash_count(h) for h in (_with_crashes(41, 0.4), _with_crashes(40, 0.9), _with_crashes(41, 0.9), [])] == [0, 40, 0, 0]
+
+
+def test_split_and_every_kit(tmp_path):
+    """`--split` は、目録（csv）で、その分割の演奏だけにする。`--each-kit` は、選んだ演奏を、使うキットの全部で鳴らす。"""
+    kits = fake_kits(tmp_path / "kits", names=("kit_b", "kit_a", "kit_c"))
+    root = _egmd(tmp_path / "egmd", {"d1/s1/1_a_3.midi": _with_crashes(9, 2.0), "d1/s1/2_b_1.midi": _with_crashes(5, 3.0), "d2/s1/1_c_1.midi": _with_crashes(4, 3.0)})
+    base = [str(root), "--kits", str(kits), "--sr", "22050", "--pick", "crash"]
+    out = tmp_path / "out"
+    assert mk.main([*base, str(out), "--split", "test"]) == 1 and not out.exists()  # 目録が無い
+    rows = [("d1/s1/1_a_3.midi", "train"), ("d1/s1/1_a_4.midi", "train"), ("d1/s1/2_b_1.midi", "test"), ("d2/s1/1_c_1.midi", "validation")]
+    (root / "e-gmd.csv").write_text("drummer,split,midi_filename,audio_filename\n" + "".join(f"d,{s},{m},{m[:-5]}.wav\n" for m, s in rows), encoding="utf-8")
+    assert mk.main([*base, str(out), "--split", "test,validation", "--kit-names", "kit_a,kit_c", "--each-kit"]) == 0
+    assert sorted(p.name for p in out.iterdir()) == ["README.txt", "k01_kit_a", "k01_kit_c", "k02_kit_a", "k02_kit_c"]
+    sources = {d.name: (d / "source.txt").read_text(encoding="utf-8").splitlines() for d in out.iterdir() if d.is_dir()}
+    assert sources["k01_kit_a"] == ["d1/s1/2_b_1.midi", "kit=kit_a"] and sources["k01_kit_c"] == ["d1/s1/2_b_1.midi", "kit=kit_c"]
+    assert sources["k02_kit_a"][0] == sources["k02_kit_c"][0] == "d2/s1/1_c_1.midi"
+    assert (out / "k01_kit_a" / "hits.csv").read_bytes() == (out / "k01_kit_c" / "hits.csv").read_bytes()
+    assert (out / "k01_kit_a" / "drums.wav").read_bytes() != (out / "k01_kit_c" / "drums.wav").read_bytes()
+    text = (out / "README.txt").read_text(encoding="utf-8")
+    assert "クラッシュの多い演奏" in text and "test・validation" in text
+    assert mk.main([*base, str(tmp_path / "none"), "--split", "nothing"]) == 1  # その分割の演奏が無い
+
+
 def test_main_writes_songs_with_true_parts_that_the_eval_tools_can_read(tmp_path):
     import soundfile as sf
 

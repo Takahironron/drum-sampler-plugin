@@ -58,6 +58,7 @@ from drumeval.metrics import (  # noqa: E402
     SAME_POSITION_SHARE,
     TIME_OFF_SEC,
     TIME_SHIFT_SEC,
+    crash_outcomes,
     hit_band_balance_db,
     hit_band_mono_loss_db,
     hit_level_errors,
@@ -331,6 +332,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
         labeled = COARSE_CLASSES if truth_path else tuple(c for c in COARSE_CLASSES if c in parts)
         row["match_counts"] = {c: match_counts(scores[c]) for c in labeled}
         _put_open_hihat(row, "open_hihat", ref, est)
+        _put_crash(row, "crash", ref, est)
     row["parts"] = ",".join(sorted(parts)) if parts else ""
 
     # 切り出し (1): 混ざったドラムから、推定した打点で
@@ -430,6 +432,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                 row["f_midi"] = " ".join(f"{c[:2]}{sc[c].f_measure:.3f}" for c in M0_CLASSES)
                 row["midi_match_counts"] = {c: match_counts(sc[c]) for c in labeled}
                 _put_open_hihat(row, "midi_open_hihat", ref, ref_v)
+                _put_crash(row, "midi_crash", ref, ref_v)
         if truth_path and ref is not None:
             # 時刻の外れた打: MIDI にする打の時刻を、正解の時刻と比べる（正解の打がある標本だけ。疑似正解は、時刻が粗いので、出さない）。
             # 種類ごとの値は（5 ms 超の数, 10 ms 超の数, 比べた打, 差の中央値 ms ＝ その種類の一定のずれ）
@@ -847,6 +850,41 @@ def open_hihat_line(rows: list[dict]) -> str | None:
             "174 打のうち 163 が、ハイハットだけ）。採譜モデルどうしを比べる数（正解に、細かい種類がある標本だけ。区分 A には、出ない）。")
 
 
+CRASH_KEYS = ("cymbal", "hihat", "none")  # 表の欄の順: シンバル／ハイハットだけ（取り違え）／どちらも無い（取りこぼし）
+
+
+def _put_crash(row: dict, key: str, ref: list[Hit], hits: list[Hit]) -> None:
+    """正解のクラッシュ系の打の位置に、`hits` が出したもの（`metrics.crash_outcomes`）を、行に書く。数える打が無ければ、書かない
+    （細かい種類の無い正解 ＝ 疑似正解と、クラッシュ系の打の無い曲）。"""
+    v = crash_outcomes(ref, hits)
+    if v["hits"]:
+        row[key] = "/".join(str(v[k]) for k in CRASH_KEYS)
+        row[f"{key}_values"] = v
+
+
+def pooled_crash(rows: list[dict], key: str = "crash_values") -> dict[str, int]:
+    """`crash_outcomes` の数を、曲をまたいで足す。数のある曲が無ければ、空。"""
+    vals = [r[key] for r in rows if r.get(key)]
+    return {k: sum(v[k] for v in vals) for k in ("hits", *CRASH_KEYS)} if vals else {}
+
+
+def crash_line(rows: list[dict]) -> str | None:
+    """まとめの行「正解のクラッシュ系の位置に、採譜が出したもの」。数える打のある曲が無ければ None。"""
+    def text(p: dict[str, int]) -> str:
+        return (f"シンバル {p['cymbal']}、ハイハットだけ {p['hihat']}、どちらも無い {p['none']}"
+                f"（{p['hits']} 打。シンバルが出た打 {100.0 * p['cymbal'] / p['hits']:.1f}%）")
+
+    est, midi = pooled_crash(rows), pooled_crash(rows, "midi_crash_values")
+    if not est:
+        return None
+    return (f"- 正解のクラッシュ系の打（crash・splash・china）の位置（{1000 * ONSET_TOLERANCE_SEC:g} ms 以内）に、採譜が出したもの（全部の曲の合計。"
+            f"正解のハイハットも同じ位置にある打は、ハイハットだけが出ていても「どちらも無い」に数える）: 採譜の打 ＝ {text(est)}"
+            + (f"。MIDI にする打 ＝ {text(midi)}" if midi else "")
+            + "。「ハイハットだけ」は、取り違え ＝ 書き出した MIDI では、ハイハットのノートになる。「どちらも無い」は、取りこぼし ＝ その位置では、"
+            "ほかのパートの音だけが鳴る。余分なシンバル（上の、打をまとめた数）と、合わせて読む。採譜モデルどうしを比べる数（正解に、細かい種類が"
+            "ある標本だけ。区分 A には、出ない。`docs/phase0/結果/2026-12-31_シンバルの取りこぼし_クラウドの標本での測定.md`）。")
+
+
 def pooled_kit_styles(rows: list[dict]) -> dict[str, dict[str, int]]:
     """`--kit-styles` の回の、種類 → 奏法ごとの打の数（全部の曲の合計）と、曲の数（`songs`）、キットを分けた曲の数（`split_songs`）。
 
@@ -1194,7 +1232,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
             "dropped", "second_pass", "f_midi", "confidence",
             "n_isolated", "layers", "stft_rerender", "n_isolated_parts", "layers_parts", "stft_rerender_parts", "stft_parts_gain_choke",
             "kit_features", "stft_parts_features_all", "stft_parts_features_hihat", "stft_parts_features_none", "stft_parts_ceiling",
-            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "kit_styles", "timbre", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "same_type", "midi_tom_at_kick", "open_hihat", "midi_open_hihat", "level_off", "level_tail", "time_off", "rise_gap", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
+            "stft_parts_embed", "stft_parts_embed_ceiling", "kit_midi", "kit_styles", "timbre", "stft_midi", "stft_midi_48", "stft_midi_km", "loss_shares_midi", "midi_offsets", "midi_short", "midi_double", "same_type", "midi_tom_at_kick", "open_hihat", "midi_open_hihat", "crash", "midi_crash", "level_off", "level_tail", "time_off", "rise_gap", "part_dist", "part_dist_true", "loss_shares", "stft_self", "stft_parts_sum", "bands_sum", "bands_self", "bands_c", "bands_midi",
             "nmfd_snr", "fx_before", "fx_after", "fx_params")
     heads = ("曲ID", "開始秒", "秒", "推定", "正解の種類", "パートの出どころ", "F kick", "F snare", "F hihat", "M0-1", "推定の打（種類別）", "正解の打（種類別）",
              "疑似正解の打の大きさ（0〜−10／−10〜−20／−20〜−30 dB の数）",
@@ -1210,6 +1248,7 @@ def to_markdown(rows: list[dict], title: str) -> str:
              "キックと同じ位置のタム／タムの打（MIDI にする打）",
              "正解のオープンのハイハットの位置に出た打（ハイハットだけ/両方/シンバルだけ/無い。採譜の打）",
              "正解のオープンのハイハットの位置に出た打（同じ順。MIDI にする打）",
+             "正解のクラッシュ系の位置に出た打（シンバル/ハイハットだけ/どちらも無い。採譜の打）", "正解のクラッシュ系の位置に出た打（同じ順。MIDI にする打）",
              "強さの外れた打（3 dB 超／6 dB 超／比べた打。本当のパートの録音がある標本だけ）",
              "次の打の頭で、大きさが決まる打／比べた打（MIDI にする打。種類別。正解が要らない）",
              "時刻の外れた打（5 ms 超／10 ms 超／比べた打（その種類の、ずれの中央値 ms）。MIDI にする打。正解の打がある標本だけ）",
@@ -1251,6 +1290,8 @@ def to_markdown(rows: list[dict], title: str) -> str:
         if text := pooled_counts_text(true_rows, "midi_match_counts"):
             lines.append(f"- 正解に対する、**MIDI にする打**の、打をまとめた数（{midi_note}）: {text}")
         if line := open_hihat_line(true_rows):
+            lines.append(line)
+        if line := crash_line(true_rows):
             lines.append(line)
     if m0_pseudo:
         lines.append(f"- 疑似正解に対する M0-1 の平均: {np.mean(m0_pseudo):.3f}（分離ツールのパート分けの誤りを含むので目安。M0 の判定には使わない）")
@@ -1437,6 +1478,9 @@ def summary(rows: list[dict]) -> dict:
       `pooled_midi_open_hihat`（`hits`・`hihat`・`both`・`cymbal`・`none`）。そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、
       1 秒以内）は `pooled_open_hihat_run`／`pooled_midi_open_hihat_run`、曲ごとには `open_hihat_run_hihat`（その打のうち、ハイハットだけが
       出た割合。採譜の打）。
+    - `crash_cymbal`／`midi_crash_cymbal`: 正解のクラッシュ系の打のうち、その位置に、シンバルが出た打の割合（採譜の打／MIDI にする打。
+      `metrics.crash_outcomes`。細かい種類のある正解で、クラッシュ系の打のある曲だけ）。足した数は `pooled_crash`／`pooled_midi_crash`
+      （`hits`・`cymbal`・`hihat`・`none`）。
     - `pooled_kit_styles`: `--kit-styles` の回の、種類 → 奏法ごとの打の数（`open`・`half`・`closed`）と、曲の数（`songs`）、キットを分けた曲の数
       （`split_songs`）、奏法ごとの、短く鳴る打（`short_open` など）と 2 つ鳴る打（`double_open` など）。付けない回は、空。
     - `same_type_<種類>`: 打と同じ細かい種類の、キットの音が当たる打の割合（`metrics.same_type_hits`。細かい種類のある正解で、その種類の打が 2 つ以上の
@@ -1494,6 +1538,9 @@ def summary(rows: list[dict]) -> dict:
         run = r.get("open_hihat_run_values")
         if run:
             v["open_hihat_run_hihat"] = run["hihat"] / run["hits"]
+        for key in ("crash", "midi_crash"):
+            if cr := r.get(f"{key}_values"):
+                v[f"{key}_cymbal"] = cr["cymbal"] / cr["hits"]
         per_song[str(r["id"])] = v
     keys = sorted({k for v in per_song.values() for k in v})
     return {"n_songs": len(rows), "songs": [str(r["id"]) for r in rows],
@@ -1516,6 +1563,8 @@ def summary(rows: list[dict]) -> dict:
             "pooled_midi_open_hihat": pooled_open_hihat(rows, "midi_open_hihat_values"),
             "pooled_open_hihat_run": pooled_open_hihat(rows, "open_hihat_run_values"),
             "pooled_midi_open_hihat_run": pooled_open_hihat(rows, "midi_open_hihat_run_values"),
+            "pooled_crash": pooled_crash(rows),
+            "pooled_midi_crash": pooled_crash(rows, "midi_crash_values"),
             "per_song": per_song}
 
 
