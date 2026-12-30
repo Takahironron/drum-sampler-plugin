@@ -306,7 +306,7 @@ def augment(x: np.ndarray, sr: int, rng: np.random.Generator, bleed_files: list[
     return y.astype(np.float32)
 
 
-AUGMENTERS = ("v6", "v7")  # 増強の版（`EGMDChunks` の `augmenter`、`train_transcriber.py --augment`）
+AUGMENTERS = ("v6", "v7", "v7sep")  # 増強の版（`EGMDChunks` の `augmenter`、`train_transcriber.py --augment`）
 
 
 class EGMDChunks:
@@ -325,10 +325,13 @@ class EGMDChunks:
         （`drumeval.samplekit`。フォルダは `sample_kits`）で鳴らした音を返す。`sample_kit_names` で、使うキットを絞れる（省略で全部）。
 
         `augmenter`: 増強の版。"v6" は `augment`（音量 −12〜+6 dB、EQ、にじみ、雑音、飽和、短い残響）、"v7" は `drumeval.augment.augment_v7`
-        （それに、圧縮・リミッターと、最大値を −30〜+6 dBFS にそろえる）。
+        （それに、圧縮・リミッターと、最大値を −30〜+6 dBFS にそろえる）、"v7sep" は `drumeval.augment.augment_v7sep`（試し。半分の区間で、
+        にじみの代わりに、分離の道具のまね。`bleed_files` が要る）。
         """
         if augmenter not in AUGMENTERS:
             raise ValueError(f"増強の版が分からない: {augmenter}（{'、'.join(AUGMENTERS)} のどれか）")
+        if augmenter == "v7sep" and do_augment and not bleed_files:
+            raise ValueError("増強 v7sep は、伴奏にする音（bleed_files）が要る")
         self.augmenter = augmenter
         self.sample_kits = Path(sample_kits) if sample_kits else None
         self.sample_kit_ratio = sample_kit_ratio if self.sample_kits else 0.0
@@ -420,6 +423,10 @@ class EGMDChunks:
                 from .augment import augment_v7
 
                 x = augment_v7(x, self.cfg.sr, rng, self.bleed_files)
+            elif self.augmenter == "v7sep":
+                from .augment import augment_v7sep
+
+                x = augment_v7sep(x, self.cfg.sr, rng, self.bleed_files)
             else:
                 x = augment(x, self.cfg.sr, rng, self.bleed_files)
         feat = log_mel(x, self.cfg)

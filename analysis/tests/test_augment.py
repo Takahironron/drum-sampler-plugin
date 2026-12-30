@@ -7,7 +7,9 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from drumeval.augment import V7_PEAK_DBFS, augment_meta, augment_v7, compressor, limiter, reverb, set_peak, soft_clip  # noqa: E402
+from drumeval.augment import (  # noqa: E402
+    V7_PEAK_DBFS, V7SEP_PROB, augment_meta, augment_v7, augment_v7sep, compressor, limiter, reverb, separation_mimic, set_peak, soft_clip,
+)
 from drumeval.infer import level_db  # noqa: E402
 
 SR = 22050
@@ -124,3 +126,45 @@ def test_augment_v7_covers_levels_and_compression(tmp_path):
     assert not np.any(augment_v7(np.zeros(SR, dtype=np.float32), SR, np.random.default_rng(0)))
     meta = augment_meta()
     assert meta["augment_peak_dbfs"] == [lo, hi] and 0.0 < meta["augment_dynamics_prob"] <= 1.0
+
+
+def test_separation_mimic_keeps_the_time_and_is_optional(tmp_path):
+    """分離の道具のまね（試し。`--augment v7sep` のときだけ）: 打の位置は動かない（正解の時刻が、そのまま使える）。ドラムは削られ、伴奏が漏れる。
+    v7 の増強は、変わらない ＝ まねを通さない区間は、`augment_v7` そのもの。"""
+    import soundfile as sf
+
+    rng = np.random.default_rng(1)
+    t = np.arange(SR * 6) / SR
+    band = tmp_path / "band.wav"
+    sf.write(band, (0.1 * rng.standard_normal(t.size) * (1.0 + 0.5 * np.sin(2 * np.pi * 0.7 * t))).astype(np.float32), SR)
+    x = _drums(4.0)
+    x[3 * SR:] = 0.0  # 終わりの 1 秒は、ドラムが無い
+    gains = []
+    for seed in range(12):
+        y = separation_mimic(x, SR, np.random.default_rng(seed), [band])
+        assert y.shape == x.shape and np.all(np.isfinite(y))
+        lags = range(-60, 61)
+        best = max(lags, key=lambda k: float(y[max(0, k): y.size + min(0, k)] @ x[max(0, -k): x.size - max(0, k)]))
+        assert abs(best) <= 2, (seed, best)  # 0.1 ms より動かない
+        gains.append(float(y @ x / (x @ x)))
+        assert np.any(np.abs(y[int(3.5 * SR):]) > 0.0)  # ドラムの無い所にも、伴奏が、少し漏れる
+    assert min(gains) < 0.8 and max(gains) <= 1.05, gains  # 重なる所のドラムは、削られる
+    # 音が無いとき、読めない伴奏しか無いときは、そのまま
+    assert not np.any(separation_mimic(np.zeros(SR), SR, np.random.default_rng(0), [band]))
+    broken = tmp_path / "broken.wav"
+    broken.write_bytes(b"not a wav")
+    assert np.array_equal(separation_mimic(x, SR, np.random.default_rng(0), [broken]), x)
+
+    # 増強の全体: 半分ほどの区間だけが、まねを通る。残りは、`augment_v7` と、乱数まで同じ
+    f = x.astype(np.float32)
+    same = 0
+    for seed in range(40):
+        y = augment_v7sep(f, SR, np.random.default_rng(seed), [band])
+        assert y.dtype == np.float32 and y.shape == f.shape and np.all(np.isfinite(y))
+        after_first_draw = np.random.default_rng(seed)
+        after_first_draw.random()  # まねを通すかを決める 1 つ目の乱数
+        same += bool(np.array_equal(y, augment_v7(f, SR, after_first_draw, [band])))
+    assert 10 <= same <= 30
+    assert np.array_equal(augment_v7sep(f, SR, np.random.default_rng(3)), augment_v7(f, SR, np.random.default_rng(3)))  # 伴奏が無ければ、v7
+    assert augment_meta() == augment_meta("v7") and "augment_separation_prob" not in augment_meta()
+    assert augment_meta("v7sep") == {**augment_meta(), "augment_separation_prob": V7SEP_PROB}

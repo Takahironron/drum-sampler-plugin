@@ -240,6 +240,8 @@ def test_chunks_with_v7_augment_and_sample_kits(tmp_path):
     kits = fake_kits(tmp_path / "hits")
     with pytest.raises(ValueError, match="増強の版"):
         EGMDChunks(tracks, cfg, augmenter="v9")
+    with pytest.raises(ValueError, match="伴奏にする音"):  # 分離のまね（試し）は、伴奏が無いと、v7 と同じになってしまう ＝ 断る
+        EGMDChunks(tracks, cfg, augmenter="v7sep")
     with pytest.raises(ValueError, match="キットが見つからない"):
         EGMDChunks(tracks, cfg, sample_kits=tmp_path / "nothing", sample_kit_ratio=0.5)
     with pytest.raises(ValueError, match="キットが見つからない"):
@@ -379,6 +381,8 @@ def test_train_egmd_with_v7_options(tmp_path):
     """学習の道具: 増強 v7、対数メルの床、生音のキット（使わないキットの指定）、前のモデルから続ける。条件はモデルの json に残る。"""
     import json
 
+    import soundfile as sf
+
     from drumeval.infer import load_meta
     from test_samplekit import fake_kits
 
@@ -413,6 +417,17 @@ def test_train_egmd_with_v7_options(tmp_path):
     assert json.loads(cont.with_suffix(".json").read_text(encoding="utf-8"))["init_from"] == "m.best.pt"
     r = subprocess.run(base + ["--init-from", str(out.with_suffix(".best.pt")), "--out", str(tmp_path / "bad.onnx")], capture_output=True, text=True)
     assert r.returncode == 1 and "続きから学習できない" in r.stderr and not (tmp_path / "bad.onnx").exists()
+    # 分離のまね（試し。v7 の学習の条件ではない）: 伴奏の音のフォルダが無ければ、始めない。あれば、json に、版と割合が残る
+    sep = ["--augment", "v7sep", "--out", str(tmp_path / "sep.onnx")]
+    r = subprocess.run(base + sep, capture_output=True, encoding="utf-8")
+    assert r.returncode == 2 and "--bleed-dir" in r.stderr and not (tmp_path / "sep.onnx").exists()
+    band = tmp_path / "bleed" / "band.wav"
+    band.parent.mkdir()
+    sf.write(band, (0.1 * np.random.default_rng(0).standard_normal(44100 * 5)).astype(np.float32), 44100)
+    r = subprocess.run(base + sep + ["--bleed-dir", str(band.parent)], capture_output=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr
+    sep_meta = json.loads((tmp_path / "sep.json").read_text(encoding="utf-8"))
+    assert sep_meta["augment"] == "v7sep" and sep_meta["augment_separation_prob"] == 0.5 and "augment_separation_prob" not in meta
     # 無い名前のキットを外そうとしたら、始めない
     r = subprocess.run(base + ["--sample-kits", str(kits), "--sample-kit-holdout", "kit_z", "--out", str(tmp_path / "bad.onnx")], capture_output=True, text=True)
     assert r.returncode == 1 and "kit_z" in r.stderr

@@ -435,7 +435,7 @@ def train_egmd(args) -> int:
                          "augment": "none" if args.no_augment else args.augment,
                          # エポックごとに、区間の位置と増強が変わる（`chunk_loader`。v6 までは、ワーカーにエポックの番号が届かず、どのエポックも同じ区間だった ＝ この項目が無い）
                          "new_chunks_each_epoch": True,
-                         **(augment_meta() if args.augment == "v7" and not args.no_augment else {}),
+                         **(augment_meta(args.augment) if args.augment in ("v7", "v7sep") and not args.no_augment else {}),
                          **({"init_from": Path(args.init_from).name} if args.init_from else {}),
                          # 生音のキットで鳴らした区間（StemGMD の 1 打ずつの音、CC BY 4.0）。使ったキットの名前と、区間に占める割合
                          **({"sample_kits": sample_kit_names, "sample_kit_ratio": args.sample_kit_ratio} if sample_kit_names else {}),
@@ -778,7 +778,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--val-seconds", type=float, default=30.0)
     ap.add_argument("--no-augment", action="store_true")
     ap.add_argument("--augment", default="v6", choices=AUGMENTERS,
-                    help="増強の版（E-GMD のとき）。v6: 音量 −12〜+6 dB、EQ、にじみ、雑音、飽和、短い残響。v7: それに、圧縮・リミッターと、最大値を −30〜+6 dBFS にそろえる")
+                    help="増強の版（E-GMD のとき）。v6: 音量 −12〜+6 dB、EQ、にじみ、雑音、飽和、短い残響。v7: それに、圧縮・リミッターと、最大値を −30〜+6 dBFS にそろえる。"
+                         "v7sep: v7 の、半分の区間で、分離の道具のまねを通す（試し。--bleed-dir が要る。v7 の学習には、使わない）")
     ap.add_argument("--sample-kits", default=None, metavar="DIR",
                     help="1 打ずつ録った生音のキットのフォルダ（fetch_stemgmd_single_hits.py が置く data/stemgmd_single_hits）。指定すると、E-GMD の演奏をこの音で鳴らした区間を混ぜる")
     ap.add_argument("--sample-kit-ratio", type=float, default=0.3, help="生音のキットで鳴らした区間の割合（--sample-kits のとき）")
@@ -821,6 +822,9 @@ def main(argv: list[str] | None = None) -> int:
             args.seconds = 8.0
         return finetune_stems(args)
     if args.egmd:
+        if args.augment == "v7sep" and not args.no_augment and not args.bleed_dir:
+            print("--augment v7sep には --bleed-dir（伴奏にする、合成の音のフォルダ）が要る", file=sys.stderr)
+            return 2
         if args.hidden == 48:
             args.hidden = 160
         if args.layers == 1:
