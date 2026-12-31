@@ -206,6 +206,26 @@ def test_holdout_songs_are_picked_by_kit_name():
     assert n == 2 and pooled == {"kick": _n(5, 6, 4), "tom": _n(2, 0, 0)}
 
 
+def test_stops_before_running_when_the_egmd_folder_has_no_audio(tmp_path, capsys):
+    """MIDI だけの E-GMD（音が無い）を渡したら、何も走らせず、何も消さずに止まる（長い段の後で、生音のキットの段だけが失敗しないように）。"""
+    egmd = tmp_path / "e-gmd"
+    egmd.mkdir()
+    (tmp_path / "data" / "stemgmd_stems").mkdir(parents=True)
+    work = tmp_path / "work"
+    args = [str(_fake_model(tmp_path / "m", "new")), "--work", str(work), "--data", str(tmp_path / "data"), "--egmd", str(egmd)]
+    assert model_report.main(args) == 2 and "CSV が見つからない" in capsys.readouterr().err
+    (egmd / "e-gmd-v1.0.0.csv").write_text("split,midi_filename,audio_filename,duration,kit_name,style\n"
+                                           "test,a.midi,a.wav,1.0,Acoustic Kit,rock\ntrain,b.midi,b.wav,1.0,Acoustic Kit,rock\n", encoding="utf-8")
+    for name in ("a.midi", "b.midi", "b.wav"):  # 音があるのは、学習の分割のトラックだけ
+        (egmd / name).write_bytes(b"")
+    (work / "egmd_kit_squash.json").write_text('{"n_tracks": 1}', encoding="utf-8")
+    for extra in ([], ["--force"]):
+        assert model_report.main(args + extra) == 2 and "test のトラックが無い" in capsys.readouterr().err
+    assert [p.name for p in work.iterdir()] == ["egmd_kit_squash.json"]
+    (egmd / "a.wav").write_bytes(b"")
+    assert model_report.egmd_problem(egmd) is None
+
+
 def test_runs_the_tools_and_skips_finished_steps(tmp_path, capsys):
     """通し: 合成のステム 2 曲を、標本の場所に置いて、道具を走らせる。2 回目は、済んだ段を走らせない。"""
     pytest.importorskip("onnxruntime")

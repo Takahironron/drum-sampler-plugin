@@ -15,8 +15,9 @@
   1. 標本ごとに、採譜だけ（`sweep_transcription.py`。入力は、そのまま／最大値を −15 dBFS に／圧縮して、最大値を 0 dBFS に）。
   2. 製品の経路（`run_eval.py --parts nmfd`）を、StemGMD の標本と、それを分け直したステムで（`--skip-product` で省ける）。
   3. `--egmd <E-GMD のフォルダ>` を付けたときだけ: E-GMD の test の演奏（MIDI）を、学習に使っていない生音のキット（bluebird、brooklyn）で
-     鳴らした採点（`eval_egmd.py --sample-kit`。そのままと、`--squash`）。タムとシンバルの打の多い試験。E-GMD は、目録（csv）と MIDI が
-     あればよい。
+     鳴らした採点（`eval_egmd.py --sample-kit`。そのままと、`--squash`）。タムとシンバルの打の多い試験。E-GMD は、目録（csv）、MIDI、音
+     （WAV）のそろったフォルダ（音は鳴らさないが、`eval_egmd.py` は、音と MIDI の両方があるトラックだけを使う）。MIDI だけの配布物を
+     渡すと、何も走らせずに止まる。
 - 済んだ段（作業フォルダに、結果の JSON がある段）は、走らせ直さない（`--force` で、作業フォルダの前の結果を消して、全部を
   走らせ直す）。作業フォルダには、モデルのファイルの中身の印（sha256）を書いておき、**別のモデルの結果があるフォルダでは、始めずに
   止まる**（2 つのモデルの数が、1 つの表に混ざらないように。しきい値を選び直したモデル ＝ `.json` が変わったモデル、も、別のモデル
@@ -410,7 +411,7 @@ def render(this: dict, base: dict | None, missing: list[SampleSet], egmd_asked: 
         lines += ["## 5. 採譜: E-GMD の演奏を、生音のキットで鳴らした音", "", "- 結果が無い（段が失敗した。作業フォルダの `egmd_kit.log` を見る）。", ""]
     else:
         lines += ["## 5. 採譜: E-GMD の演奏を、生音のキットで鳴らした音", "",
-                  "- 走らせていない（`--egmd <E-GMD のフォルダ>` を付けると、走る。E-GMD は、目録と MIDI があればよい）。", ""]
+                  "- 走らせていない（`--egmd <E-GMD のフォルダ>` を付けると、走る。E-GMD は、音と MIDI のそろったフォルダ）。", ""]
 
     # 6. 製品の経路
     psets = [s for s in SETS if s.key in this["product"]]
@@ -481,13 +482,30 @@ def render(this: dict, base: dict | None, missing: list[SampleSet], egmd_asked: 
     return lines
 
 
+def egmd_problem(root: Path) -> str | None:
+    """`--egmd` のフォルダが、採点に使えない理由の文（使えるなら None）。
+
+    `eval_egmd.py` は、生音のキットで鳴らすときも、音（WAV）と MIDI の両方があるトラックだけを使う（`drumeval.egmd.read_index`）。MIDI だけの
+    配布物を渡すと、ほかの長い段が終わった後で、生音のキットの段だけが「トラックが無い」で失敗する（2026-12-31）ので、始める前に確かめる。
+    """
+    from drumeval.egmd import read_index
+
+    try:
+        tracks = read_index(root)
+    except FileNotFoundError as e:
+        return str(e)
+    if any(t.split == "test" for t in tracks):
+        return None
+    return f"E-GMD のフォルダに、音（WAV）と MIDI の両方がある、test のトラックが無い: {root}（MIDI だけの配布物では、走らない）"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("model", help="ONNX の採譜モデル（同じ名前の .json が隣に要る）")
     ap.add_argument("--work", required=True, help="作業フォルダ（段ごとの結果と、表 report.md を書く。モデルごとに、別のフォルダ）")
     ap.add_argument("--baseline", default=None, help="比べる相手のモデルの作業フォルダ（この道具で作ったもの）")
     ap.add_argument("--data", default=str(HERE.parent / "data"), help="標本のフォルダの親（既定は、リポジトリの data/）")
-    ap.add_argument("--egmd", default=None, help="E-GMD のフォルダ（目録と MIDI）。付けると、生音のキットで鳴らした採点も走らせる")
+    ap.add_argument("--egmd", default=None, help="E-GMD のフォルダ（目録、MIDI、音）。付けると、生音のキットで鳴らした採点も走らせる")
     ap.add_argument("--sample-kits-dir", default=None, help="StemGMD の「1 打ずつの音」の場所（--egmd のとき。既定は eval_egmd.py と同じ）")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="並べて走らせる段の数")
     ap.add_argument("--skip-product", action="store_true", help="製品の経路（run_eval.py。長い）を走らせない")
@@ -526,6 +544,11 @@ def main(argv: list[str] | None = None) -> int:
         if not any(s.name.startswith("sweep_") for s in steps):
             print(f"標本のフォルダが、1 つも無い: {data}（{'、'.join(s.folder for s in SETS)}）", file=sys.stderr)
             return 1
+        if args.egmd and any(s.name.startswith("egmd_") and (args.force or _read_json(s.result) is None) for s in steps):
+            why = egmd_problem(Path(args.egmd))
+            if why:
+                print(why, file=sys.stderr)
+                return 2
         mark_path.write_text(json.dumps(mark, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
         if args.force:
             # 前の結果を、全部消す（今回は走らせない段のものも ＝ 別のモデルの数が、表に残らないように。失敗した段の、前の結果も）
