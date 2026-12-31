@@ -23,6 +23,8 @@
    細かい種類のある正解の曲だけ。シンバル／ハイハットだけ ＝ 取り違え／どちらも無い ＝ 取りこぼし。2026-12-31）。
    `squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
    そろえる（録ったままのドラムを、曲から分けたステムの音に寄せる。正解つきの標本で、圧縮した音での崩れ方を見る。2026-12-23）。
+   `floor:-50` は、対数メルにする前に、音の最大値より 50 dB 小さい白色雑音と同じだけの、一定の床を足す（`drumeval.infer.input_floor_mel`。
+   床の低いモデル ＝ v7 が、分離で残ったごく小さい音を、打として拾うのを抑える試し。2026-12-31。プラグインには無い）。
 3. しきい値ごとの F（`--sweep-at` の条件ごと。既定は、そのまま・`peak:-15`・`p95:-30`）。
 
 入力の音量をそろえる処理は、モデルの `.json` の `input_level`（最大値をそろえる。`drumeval.infer`）で、プラグインにも入っている
@@ -48,7 +50,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from drumeval import transcription_scores  # noqa: E402
 from drumeval.augment import squash  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
-from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
+from drumeval.infer import (check_input_floor, import_onnxruntime, input_floor_mel, input_gain, level_db, load_meta, model_input_level,  # noqa: E402
+                            parse_input_level, resample_to)
 from drumeval.labels import M0_CLASSES  # noqa: E402
 from drumeval.metrics import OPEN_HIHAT_RUN_SEC, crash_outcomes, hits_at_same_position, open_hihat_outcomes  # noqa: E402
 from drumeval.stems import read_stem_songs  # noqa: E402
@@ -65,8 +68,16 @@ def condition_gain(x: np.ndarray, hop: int, cond: str) -> float:
     kind, sep, value = cond.partition(":")
     if kind == "gain" and sep:
         return 10.0 ** (float(value) / 20.0)
+    if condition_floor(cond) is not None:
+        return 1.0
     parse_input_level(cond)
     return input_gain(x, hop, cond)
+
+
+def condition_floor(cond: str) -> float | None:
+    """`floor:-50` の条件なら、床の高さ（音の最大値から何 dB か）。ほかの条件は None。範囲の外なら ValueError。"""
+    kind, sep, value = cond.partition(":")
+    return check_input_floor(float(value)) if kind == "floor" and sep else None
 
 
 def condition_apply(x: np.ndarray, sr: int, hop: int, cond: str) -> np.ndarray:
@@ -83,6 +94,8 @@ def condition_name(cond: str) -> str:
         return "そのまま" if float(value) == 0.0 else f"{float(value):+g} dB"
     if kind == "squash":
         return f"圧縮して、最大値を {float(value):g} dBFS に"
+    if kind == "floor":
+        return f"床を、最大値の {float(value):g} dB に"
     return cond
 
 
@@ -185,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--only", default=None, help="曲 ID をコンマ区切りで指定すると、その曲だけ測る（例: a01,a07）")
     ap.add_argument("--conditions", default=",".join(DEFAULT_CONDITIONS),
                     help="表 2 の入力の条件（コンマ区切り）。gain:-12 = 一律に 12 dB 下げる、peak:-15 = 最大値を −15 dBFS に、p95:-30 = p95 を −30 dBFS に、"
-                         "squash:0 = 圧縮（コンプ ＋ リミッター）してから、最大値を 0 dBFS に")
+                         "squash:0 = 圧縮（コンプ ＋ リミッター）してから、最大値を 0 dBFS に、floor:-50 = 最大値より 50 dB 小さい雑音と同じ床を足す")
     ap.add_argument("--sweep-at", default=",".join(DEFAULT_SWEEP_AT), help="表 3（しきい値ごとの F）を出す入力の条件（コンマ区切り）")
     ap.add_argument("--json", default=None, help="表 2 の数（入力の条件ごと）を、JSON でも書く先（model_report.py が読む）")
     args = ap.parse_args(argv)
@@ -225,7 +238,8 @@ def main(argv: list[str] | None = None) -> int:
         audio.append(np.asarray(resample_to(x, sr, cfg.sr), dtype=np.float64))
 
     def probabilities(cond: str) -> list[np.ndarray]:
-        return [sess.run(None, {in_name: log_mel(condition_apply(x, cfg.sr, cfg.hop, cond), cfg)[None]})[0][0] for x in audio]
+        return [sess.run(None, {in_name: log_mel(condition_apply(x, cfg.sr, cfg.hop, cond), cfg,
+                                                 input_floor_mel(x, cfg, condition_floor(cond)))[None]})[0][0] for x in audio]
 
     def tally(probs: list[np.ndarray], threshold) -> Tally:
         t = Tally(classes)

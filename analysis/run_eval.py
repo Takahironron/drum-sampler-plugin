@@ -258,7 +258,7 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
                   parts_mode: str = "sl", save_kit_dir: str | None = None, nmfd_residual: bool = True, nmfd_options: dict | None = None,
                   nmfd_legacy: bool = False, tag: str = "", input_level: str | None = None, second_pass: tuple[str, ...] = (),
                   kit_styles: tuple[str, ...] = (), onset_rule: str = "valley", level_trim_sec: float = 0.0,
-                  match_timbre_db: float = 0.0, kit_together: bool = False) -> dict:
+                  match_timbre_db: float = 0.0, kit_together: bool = False, input_floor: float | None = None) -> dict:
     wav = wav or find_stem(song_dir)
 
     def out_path(name: str) -> Path:
@@ -281,17 +281,18 @@ def evaluate_song(song_dir: Path, est_csv: Path | None, max_seconds: float, song
     elif model:
         from drumeval.infer import model_input_level, resolve_input_level, transcribe_onnx
 
-        est = transcribe_onnx(x, sr, model, threshold, input_level)
+        est = transcribe_onnx(x, sr, model, threshold, input_level, input_floor)
         if second_pass:
             # 採譜の 2 段目（試し）の候補: 同じモデルの出力を、その種類だけ、低いしきい値で拾い直す（`drumeval.second_pass`）
-            second_candidates = [h for h in transcribe_onnx(x, sr, model, second_pass_thresholds(model, threshold, second_pass), input_level)
-                                 if h.time < x.size / sr]
+            second_candidates = [h for h in transcribe_onnx(x, sr, model, second_pass_thresholds(model, threshold, second_pass), input_level,
+                                                            input_floor) if h.time < x.size / sr]
         # 既定は、モデルの json の通り（種類別のしきい値と、入力の音量）。しきい値を替えた回（--threshold、--thresholds）と、
         # 入力の音量をそろえた回は、名前に書く（json に input_level があるモデルで、そろえなかった回も）
         thr_text = ("" if threshold is None else "@" + "・".join(f"{c}={v:g}" for c, v in threshold.items()) if isinstance(threshold, dict)
                     else f"@{threshold:g}")
         level = resolve_input_level(model, input_level)
         level_text = f"、入力 {level}" if level else "、入力はそろえない" if model_input_level(model) else ""
+        level_text += f"、入力の床 {input_floor:g} dB" if input_floor is not None else ""
         row["est_source"] = Path(model).stem + thr_text + level_text + (f"、2 段目 {'・'.join(second_pass)}" if second_pass else "")
     else:
         est = transcribe(x, sr)
@@ -1643,6 +1644,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="--model に渡す音の音量を、そろえてから採譜する（例: peak:-15 = 評価する区間の最大値を −15 dBFS に。p95:-30 = 約 10 ms ごとの RMS の"
                          "上から 5%% の値を −30 dBFS に。none = そろえない）。採譜だけに効く（切り出しと距離は、元の音量のまま）。"
                          "既定は、モデルの json の input_level の通り（無ければ、そろえない）＝ プラグインと同じ")
+    ap.add_argument("--input-floor", type=float, default=None, metavar="dB",
+                    help="採譜の入力の床（試し。評価の道具だけで、プラグインには無い）: 音の最大値から、この dB だけ小さい白色雑音と同じ、一定の床を足してから"
+                         "採譜する（例: -50）。分離で残った、ごく小さい音を、打として拾うのを抑える。採譜だけに効く。--model と一緒に使う")
     ap.add_argument("--second-pass", default=None, metavar="種類,...",
                     help="採譜の 2 段目（試し。評価の道具だけで、プラグインには無い）: 採譜が取りこぼした打を、パート分けの後で、そのパートの音で"
                          "確かめて足す。足す種類をコンマで並べる（例: hihat）。--model と --parts nmfd と一緒に使う")
@@ -1694,6 +1698,15 @@ def main(argv: list[str] | None = None) -> int:
                 parse_input_level(args.input_level)
             except ValueError as e:
                 ap.error(str(e))
+    if args.input_floor is not None:
+        from drumeval.infer import check_input_floor
+
+        if not args.model:
+            ap.error("--input-floor は --model と一緒に使う")
+        try:
+            check_input_floor(args.input_floor)
+        except ValueError as e:
+            ap.error(str(e))
     threshold: float | dict[str, float] | None = args.threshold
     if args.thresholds:
         if not args.model or args.threshold is not None:
@@ -1764,7 +1777,7 @@ def main(argv: list[str] | None = None) -> int:
                                   save_kit_dir=args.save_kit, nmfd_residual=not args.nmfd_no_residual, nmfd_legacy=args.nmfd_legacy, tag=args.tag,
                                   input_level=args.input_level, second_pass=second_pass, kit_styles=kit_styles, kit_together=args.kit_together,
                                   onset_rule=args.onset_rule, level_trim_sec=args.level_trim / 1000.0,
-                                  match_timbre_db=args.match_timbre))
+                                  match_timbre_db=args.match_timbre, input_floor=args.input_floor))
     if args.json:
         import json
 
