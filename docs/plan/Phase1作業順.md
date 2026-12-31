@@ -7,25 +7,24 @@
 
 ## 0. いま、Takahiro がやること（2026-12-31 の夜、v7 の PC での採点が届いた後の時点。終わったら、書き直す）
 
-1 は、PC に走らせておくだけ（数分の見込み）。ブランチは、いまのまま。`main` に切り替えない（`docs/phase0/手元での評価の手順.md` の 2）。
+1 は、PC に走らせておくだけ（`stem_numbers.py` は数分、`whole_song_check.py` は 10 分ほどの見込み。クラウドで測った時間から。PC では、測っていない）。ブランチは、いまのまま。`main` に切り替えない（`docs/phase0/手元での評価の手順.md` の 2）。
 
 | 順 | やること | なぜ | 手順 |
 |---|---|---|---|
-| 1 | **「数だけのファイル」を書き出して、渡す**（音は入らない） | v7 は、E-GMD の test では v6 より良い（0.936 → 0.956）が、区分 A（CD 曲）では、シンバルがほとんど出なくなった（10 曲で 80 → 17 打）。クラウドの標本では起きないので、理由が分からない。このファイルがあれば、PC との往復なしで調べられる（`docs/phase0/結果/2026-12-31_採譜v7_区分Aでの結果と入力の床.md` の 5〜6 節） | 下の最初のかたまり。終わったら `data\results\stem_numbers.json` を渡す |
+| 1 | **「数だけのファイル」を書き出して、渡す**（音は入らない） | v7 は、E-GMD の test では v6 より良い（0.936 → 0.956）が、区分 A（CD 曲）では、シンバルがほとんど出なくなった（10 曲で 80 → 17 打）。クラウドの標本では起きないので、理由が分からない。このファイルがあれば、PC との往復なしで調べられる（`docs/phase0/結果/2026-12-31_採譜v7_区分Aでの結果と入力の床.md` の 5〜6 節） | 下の最初のかたまり。終わったら `data\results\` の `stem_numbers.json` と `2026-12-31_whole_v6.md` を渡す（2 つ目は、4 の、スネアの伸びの調べに使う） |
 | 2 | **DAW の中で動かす**（M1 の判定）。採譜モデルは、いままで通り v6 で | 実際の DAW では、まだ 1 度も動かしていない。Phase 1 の判定（ステム → 1 分以内にキット → MIDI で DAW に渡す）に残っている、いちばん大きいもの。v6 と v7 のどちらにするかとは、関係なく進められる | `docs/phase0/手元での評価の手順.md` の 7 の 3〜4、8、9。プラグインは、[2026-12-26 の実行](https://github.com/Takahironron/drum-sampler-plugin/actions/runs/51935180110) の下の Artifacts の `DrumSamplerPlugin-windows-vst3`（GitHub にサインインして取る） |
 | 3 | **v7 を、3 曲だけ聞く**（a04・a10・a07。プラグインの中で、「元のステム／再現」） | 数の上では、a04 と a10 のキックは直り（キックの位置の余分なタムが 0 打）、a07 のシンバルは減った（20 → 2 打）。耳でもそうかで、v7 を土台にするかを決める | 2 と同じ実行の `DrumSamplerPlugin-windows-standalone`（2026-12-23 より前のビルドは、v7 を正しく動かせない）。「① 解析」の採譜モデルに `analysis\models\crnn_egmd_v7.onnx` を選んで、解析する。v6 のキットは、`Documents\DrumSamplerPlugin\Kits` に前の分が残っているので、「kit.json を読む」で開いて比べられる |
-| 4 | **スネアの伸びの試しを聞く**（a05・a09）と、**曲の途中で、音が変わる曲があるかを見る** | スネアの伸びの直し（`--match-timbre 2`）を、入れるかを決める。伸びの足りなさが、「曲の途中で、響きや明るさが変わる」形から来ているかが分かる | 下の 2 つ目のかたまり。初めの 2 行で作った 2 つのキットを、「kit.json を読む」で、順に開いて聞く（a09 も同じ）。最後の 1 行は、走らせて、できたファイルを渡すだけ |
+| 4 | **スネアの伸びの試しを聞く**（a05・a09） | スネアの伸びの直し（`--match-timbre 2`）を、入れるかを決める | 下の 2 つ目のかたまりで作った 2 つのキットを、「kit.json を読む」で、順に開いて聞く（a09 も同じ） |
 
 ```
 git pull
 python analysis\stem_numbers.py data\stems --model analysis\models\crnn_egmd_v6.onnx --model analysis\models\crnn_egmd_v7.onnx --out data\results\stem_numbers.json
+python analysis\whole_song_check.py data\stems --model analysis\models\crnn_egmd_v6.onnx --out data\results\2026-12-31_whole_v6.md --json data\results\2026-12-31_whole_v6.json
 ```
 
 ```
-python analysis\analyze_stem.py data\stems\a05\drum.wav data\kits\a05_now --model analysis\models\crnn_egmd_v7.onnx
-python analysis\analyze_stem.py data\stems\a05\drum.wav data\kits\a05_tone --model analysis\models\crnn_egmd_v7.onnx --match-timbre 2
-
-python analysis\whole_song_check.py data\stems --model analysis\models\crnn_egmd_v7.onnx --out data\results\2026-12-31_whole_v7.md --json data\results\2026-12-31_whole_v7.json
+python analysis\analyze_stem.py data\stems\a05\drum.wav data\kits\a05_now --model analysis\models\crnn_egmd_v6.onnx
+python analysis\analyze_stem.py data\stems\a05\drum.wav data\kits\a05_tone --model analysis\models\crnn_egmd_v6.onnx --match-timbre 2
 ```
 
 - **ついでに、30 秒で確かめられること**（a03 の「全体的に少しくもり気味」と、a05 の「スネアの伸び」）: `data\stems\a03\original_cut.wav` は、元の音を、モノラルにしただけのもの。これを、`drum.wav` の 6 秒からと聞き比べて、もう、くもって聞こえるなら、理由は「再現」がモノラルであること（a05 は 37 秒から）。
