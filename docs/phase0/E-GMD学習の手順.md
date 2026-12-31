@@ -87,7 +87,7 @@ python analysis\egmd_offsets.py D:\data\e-gmd-v1.0.0
 
 ## 3. 学習
 
-### v7（2026-12-23 に準備。次に学習するモデル）
+### v7（2026-12-23 に準備。2026-12-31 に、Takahiro の PC で学習した: 5.9 時間、学習の中の検証 0.932。採点は、まだ）
 
 ```
 git pull
@@ -108,10 +108,10 @@ python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir dat
 - **途中で止まったら**（PC の再起動、停電など。2026-12-31 から）: 3 行目と同じコマンドの終わりに、`--resume` を付けて、もう一度走らせる。最後に終わったエポックの次から続く（エポックの終わりごとに `analysis\models\crnn_egmd_v7.resume.pt` を書いてある。止まったエポックは、頭からやり直し。学習が終わると、このファイルは消える）。条件が違うと、始めずに、違う所が出る。付けずに始めたときも、途中の学習があれば、最初に知らせが出る（そのまま走らせると、最初からになる）。寝ている間に走らせるときは、Windows のスリープと、自動の再起動（Windows Update）が入らないようにしておく。
 - **学習が走っている間（止まったら、`--resume` で最後まで終わるまで）は、このフォルダで `git pull` をしない**: Windows では、エポックごとに作り直すワーカーが、コードをファイルから読み直す ＝ 途中から、新しいコードの混ざった学習になる（Windows と同じ始め方 ＝ spawn で、確かめた）。してしまったときは、ログに「注意: 学習の途中で、道具のコードが変わった」が出る。
 - それ以外の設定（8,000 本、16 エポック、GRU 160 × 2 層、EMA、合成音 15% など）は v6 と同じ。時間も、ほぼ同じ見込み（v6 は約 6 時間。増強と、1 打ずつの音で鳴らす処理は、1 区間あたり 10〜20 ms 増えるだけ ＝ クラウドの CPU で測った値。エポックの変わり目の待ちは、16 エポックで 10 分ほど。ワーカーごとに、キットの音が 0.2 GB ほどメモリに載る）。
-- **寝ている間に、採点と置き場まで、続けて走らせるとき**（2026-12-31）: 上の 3 行目の代わりに、次のかたまりを、そのまま貼る。学習が最後まで終わったとき（終了コード 0）だけ、続きが走る ＝ 途中で止まった学習の、途中のモデルを、採点したり、置き場に置いたりしない（止まっていたら、`--resume` を付けて続きから。最後まで終わったら、下の「終わったら」の行を打つ）。PowerShell での動きは、クラウドでは試せていない（うまく続かなくても、学習したモデルは残る）。朝、画面に出た結果と、`data\results\v7_run_eval.md` を渡してもらえれば、読む。
+- **寝ている間に、採点と置き場まで、続けて走らせるとき**（2026-12-31）: 上の 3 行目の代わりに、次のかたまりを、そのまま貼る。学習が最後まで終わったとき（続きから始めるためのファイル `crnn_egmd_v7.resume.pt` が、消えているとき）だけ、続きが走る ＝ 途中で止まった学習の、途中のモデルを、採点したり、置き場に置いたりしない（止まっていたら、`--resume` を付けて続きから。最後まで終わったら、下の「終わったら」の行を打つ）。PowerShell での動きは、クラウドでは試せていない（うまく続かなくても、学習したモデルは残る）。**2026-12-31 の朝の版は、終了コード（`$LASTEXITCODE`）が 0 のときだけ続ける書き方で、PC では、学習が最後まで終わったのに、続きが走らなかった**（道具は 0 を返す作りなので、Python が閉じるときの終了コードが、0 でなかった、と読んだ。値は、見ていない）＝ 終了コードでは、見ない。朝、画面に出た結果と、`data\results\v7_run_eval.md` を渡してもらえれば、読む。
   ```
   python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir data\bleed_synth --augment v7 --log-scale 1e10 --sample-kits data\stemgmd_single_hits --sample-kit-holdout bluebird,brooklyn --out analysis\models\crnn_egmd_v7.onnx
-  if ($LASTEXITCODE -eq 0) {
+  if ((Test-Path analysis\models\crnn_egmd_v7.onnx) -and -not (Test-Path analysis\models\crnn_egmd_v7.resume.pt)) {
     python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split validation --max-tracks 160 --write-thresholds
     python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --by-kit --worst 10 --diagnose --sweep
     python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --seconds 60 --sample-kit bluebird,brooklyn
