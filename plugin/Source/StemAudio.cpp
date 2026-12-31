@@ -1,36 +1,33 @@
 #include "StemAudio.h"
 
+#include "AudioFileChecks.h"
 #include "StemAnalysis.h"
 #include "Text.h"
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace drum
 {
-    std::shared_ptr<const StemAudio> readStemAudio (const juce::File& file, juce::String& error, const std::function<bool()>& shouldStop)
+    /** readStemAudio の中身。メモリの確保に失敗すると、std::bad_alloc を投げる。 */
+    static std::shared_ptr<const StemAudio> readStemAudioOrThrow (const juce::File& file, juce::String& error, const std::function<bool()>& shouldStop)
     {
         error = {};
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-        if (reader == nullptr)
+        // 音声ファイルは、ここを通して開く（付属の塊を読み手に読ませない、ビット数とヘッダーの言う形を、確保の前に確かめる。
+        // 長すぎるファイルも、ここで断る。ヘッダーの言う長さがファイルより長ければ、ファイルにある分だけ読む。AudioFileChecks.h の 2〜7）
+        auto opened = openAudioFile (file, maxStemSeconds);
+        if (opened.reader == nullptr)
         {
-            error = utf8 ("音声ファイルを読めない（WAV、AIFF、FLAC などに対応）: ") + file.getFullPathName();
+            error = (opened.problem.isNotEmpty() ? opened.problem : unreadableAudioMessage()) + file.getFullPathName();
             return nullptr;
         }
+        const auto& reader = opened.reader;
         const int channels = juce::jmin (2, (int) reader->numChannels);
         const juce::int64 length = reader->lengthInSamples;
-        if (channels <= 0 || length <= 0 || reader->sampleRate <= 0.0)
+        if (channels <= 0 || length <= 0)
         {
             error = utf8 ("音が入っていない: ") + file.getFullPathName();
-            return nullptr;
-        }
-        const double seconds = (double) length / reader->sampleRate;
-        if (seconds > maxStemSeconds)
-        {
-            error = utf8 ("長すぎる（") + juce::String (seconds / 60.0, 1) + utf8 (" 分。") + juce::String (maxStemSeconds / 60.0, 0) + utf8 (" 分まで）: ")
-                    + file.getFullPathName();
             return nullptr;
         }
 
@@ -38,11 +35,13 @@ namespace drum
         stem->file = file;
         stem->sampleRate = reader->sampleRate;
         stem->audio.setSize (channels, (int) length);
+        stem->audio.clear(); // 読み手が写さなかった所が、確保しただけのメモリのまま、音にならないように（AudioFileChecks.h の 3）
         const int numPeaks = (int) ((length + StemAudio::peakBlock - 1) / StemAudio::peakBlock);
         stem->peakMin.assign ((size_t) numPeaks, 0.0f);
         stem->peakMax.assign ((size_t) numPeaks, 0.0f);
 
         constexpr int blockSize = 1 << 16; // peakBlock の倍数
+        BadSamples bad; // 数でない値と、桁外れに大きい値。「元のステム」は、サンプルをそのまま出すので、1 つでもあれば断る（AudioFileChecks.h の 1）
         for (juce::int64 pos = 0; pos < length; pos += blockSize)
         {
             if (shouldStop != nullptr && shouldStop())
@@ -53,6 +52,8 @@ namespace drum
                 error = utf8 ("音声ファイルを途中までしか読めない: ") + file.getFullPathName();
                 return nullptr;
             }
+            for (int ch = 0; ch < channels; ++ch)
+                bad.add (stem->audio.getReadPointer (ch, (int) pos), n);
             // 波形の表: チャンネルの平均の、最小と最大
             const float* const left = stem->audio.getReadPointer (0, (int) pos);
             const float* const right = channels > 1 ? stem->audio.getReadPointer (1, (int) pos) : left;
@@ -71,7 +72,27 @@ namespace drum
                 stem->peakMax[index] = hi;
             }
         }
+        if (bad.any())
+        {
+            error = bad.message() + file.getFullPathName();
+            return nullptr;
+        }
         return stem;
+    }
+
+    std::shared_ptr<const StemAudio> readStemAudio (const juce::File& file, juce::String& error, const std::function<bool()>& shouldStop)
+    {
+        // 確保に失敗したら、断る（受け止めないと、裏のスレッドから例外が出て、DAW ごと落ちる。JUCE の読み手も、ヘッダーの中の
+        // 大きさの通りに確保することがある。AudioFileChecks.h の 3）
+        try
+        {
+            return readStemAudioOrThrow (file, error, shouldStop);
+        }
+        catch (const std::bad_alloc&)
+        {
+            error = outOfMemoryMessage() + file.getFullPathName();
+            return nullptr;
+        }
     }
 
     StemLoader::StemLoader() : juce::Thread ("DrumSampler stem loader")

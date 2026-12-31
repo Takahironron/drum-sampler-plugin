@@ -12,6 +12,15 @@ HTTP の範囲指定（Range）で、zip の目録と、選んだトラックの
   ファイルごとに −73〜+119 ms のずれがある）を測って `label_offset.txt` に書く。`run_eval.py` はその値を正解の打点に足す。
 - 選び方: 分割（既定 test）、`beat`（フィルでない）、長さ `--min-seconds`〜`--max-seconds`。キットが重ならないように 1 キット 1 本ずつ、
   スタイルも散るように選ぶ（乱数の種で決まる）。`--kits` でキット名の一部を指定できる。
+- `--ids` で、**演奏を名指しで取る**（目録の `id` の列。例: `drummer8/session1/8`）: その演奏を、`--kits` に合うキットの全部で取る
+  （`--kits` が無ければ、43 キットの全部）。分割（`--split`）は見るが、長さと `beat` の条件、`--n`、乱数は使わない。
+  **オープンのハイハットで刻む演奏**（採譜が、続けて叩かれるオープンのハイハットを、ハイハットとして出すかを見る標本。2026-12-25）::
+
+      python analysis/fetch_egmd_sample.py --ids drummer8/session1/8,drummer7/session3/132,drummer7/session3/133,drummer9/session1/7 \
+          --kits "Acoustic Kit,Classic Rock,Jazz Funk" --out data/egmd_openhat_src --stems-out data/egmd_openhat
+      python analysis/sweep_transcription.py <モデル.onnx> data/egmd_openhat --out data/results/sweep_openhat.md
+
+  （test の 4 つの演奏 × 3 キット ＝ 12 本、180 MB。v6 は、オープンのハイハット 402 打のうち、続けて叩かれる 174 打で、ハイハットだけ 163。）
 - 出典の表示: Callender, Hawthorne, Engel (2020) "Improving Perceptual Quality of Drum Transcription with the Expanded Groove MIDI
   Dataset", arXiv:2004.00188。https://magenta.tensorflow.org/datasets/e-gmd 。ライセンスの整理は `docs/phase0/ライセンス一覧.md`。
 - `data/` は `.gitignore` 済み。音声はコミットしない。
@@ -158,6 +167,16 @@ def select_rows(rows: list[dict], n: int, split: str, min_sec: float, max_sec: f
     return picked
 
 
+def select_by_ids(rows: list[dict], ids: list[str], split: str, kits: list[str]) -> list[dict]:
+    """名指しの演奏（目録の `id`）を、`kits` に合うキットの全部で選ぶ。順は、`ids` の順、その中は、キット名の順。"""
+    picked: list[dict] = []
+    for gid in ids:
+        found = [r for r in rows if r.get("id") == gid and (split == "all" or r.get("split") == split)
+                 and (not kits or any(k.lower() in (r.get("kit_name") or "").lower() for k in kits))]
+        picked += sorted(found, key=lambda r: r.get("kit_name") or "")
+    return picked
+
+
 def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", text.lower())[:14] or "x"
 
@@ -173,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seconds", type=float, default=90.0)
     ap.add_argument("--kits", default="", help="キット名の一部をコンマ区切りで（例: Acoustic,Jazz,808）")
     ap.add_argument("--styles", default="", help="スタイル名の一部をコンマ区切りで（例: rock,funk,jazz）")
+    ap.add_argument("--ids", default="", metavar="演奏[,演奏…]",
+                    help="演奏を名指しで取る（目録の id の列。例: drummer8/session1/8）。--kits に合うキットの全部で取る。--n と長さの条件は使わない")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--max-mb", type=float, default=80.0, help="1 ファイルの大きさの上限（MB）。超えるトラックは飛ばす")
     ap.add_argument("--url", default=URL)
@@ -194,8 +215,18 @@ def main(argv: list[str] | None = None) -> int:
             for kit in sorted({k for k, _ in c}):
                 print(f"{kit}: " + " ".join(f"{s} {c[(kit, s)]}" for s in ("train", "validation", "test") if c.get((kit, s))))
             return 0
-        picked = select_rows(rows, args.n * 2, args.split, args.min_seconds, args.max_seconds,
-                             [k for k in args.kits.split(",") if k.strip()], [s for s in args.styles.split(",") if s.strip()], args.seed)
+        kits = [k.strip() for k in args.kits.split(",") if k.strip()]
+        ids = [i.strip() for i in args.ids.split(",") if i.strip()]
+        if ids:
+            picked = select_by_ids(rows, ids, args.split, kits)
+            missing = [i for i in ids if not any(r.get("id") == i for r in picked)]
+            if missing:
+                print(f"--ids: 見つからない演奏（分割 {args.split}、キットの条件に合うもの）: {', '.join(missing)}", file=sys.stderr)
+                return 2
+            args.n = len(picked)
+        else:
+            picked = select_rows(rows, args.n * 2, args.split, args.min_seconds, args.max_seconds, kits,
+                                 [s for s in args.styles.split(",") if s.strip()], args.seed)
         out = Path(args.out)
         out.mkdir(parents=True, exist_ok=True)
         done: list[dict] = []

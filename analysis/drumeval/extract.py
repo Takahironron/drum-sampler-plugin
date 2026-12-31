@@ -198,9 +198,56 @@ def _rise_strength(env: np.ndarray, rate: float) -> np.ndarray:
     return np.maximum(env - np.concatenate([np.zeros(lag), env[:-lag]]), 0.0)
 
 
+ONSET_RULES = ("valley", "first-rise")  # 立ち上がりの位置の決め方（`refine_onsets` の `onset_rule`）。プラグインは "valley"
+# "first-rise"（試し）で、「はっきりした上がり」とみなす、上がりの強さの下限（その種類の、いちばん強い上がりに対する割合）。
+# キックは、頭の小さい立ち上がり（ビーターの音）の後に、低い音の大きい山が来るので、低くする。ほかの種類は、打の手前の坂
+# （ほかの音のにじみ、分離の前ぶれ）を拾わないように、高くする（`docs/phase0/結果/2026-12-27_打点の時刻の精度.md`）
+FIRST_RISE_SHARE = {"kick": 0.15}
+FIRST_RISE_SHARE_DEFAULT = 0.25
+
+
+def parse_onset_rule(text: str) -> tuple[str, float | None]:
+    """`onset_rule` の書き方（"valley"、"first-rise"、"first-rise:0.2"）を、（決め方, 割合）に分ける。割合が無ければ None（種類ごとの既定）。"""
+    name, _, share = text.partition(":")
+    if name not in ONSET_RULES or (share and name != "first-rise"):
+        raise ValueError(f"立ち上がりの位置の決め方が分からない: {text!r}（{'、'.join(ONSET_RULES)}、first-rise:割合）")
+    if not share:
+        return name, None
+    value = float(share)
+    if not 0.0 < value <= 1.0:
+        raise ValueError(f"first-rise の割合は、0 より大きく 1 以下: {text!r}")
+    return name, value
+
+
+def _first_rise_position(tmpl: np.ndarray, k_lo: int, k_peak: int, rate: float, rise: float, share: float) -> tuple[int, float] | None:
+    """ひな形の、最初の「はっきりした上がり」の位置（試し。`refine_onsets` の `onset_rule="first-rise"`）。
+
+    上がりの強さ（2 ms 前との差）が、山までの間の最大の `share` 倍に、初めて届く点を探す。その 2 ms 手前の高さを「床」として、
+    床から山までの `rise` の高さを、そこから後ろへ見て、最初に超える位置。返すのは（超えた点, 前の点との間の補い ＝ −1〜0）。
+    床が平らな（打の手前に音の無い）ひな形では、"valley" と、ほぼ同じ位置になる。上がりが無いひな形では None。
+    """
+    lag = max(int(0.002 * rate), 1)
+    seg = tmpl[k_lo : k_peak + 1]
+    if seg.size <= lag + 1:
+        return None
+    rs = seg[lag:] - seg[:-lag]
+    top = float(rs.max())
+    if top <= 0.0:
+        return None
+    k = k_lo + int(np.argmax(rs >= share * top))  # 「はっきりした上がり」の始まり（届いた点の 2 ms 手前）
+    floor = float(tmpl[k])
+    level = floor + rise * (float(tmpl[k_peak]) - floor)
+    while k < k_peak and tmpl[k] < level:
+        k += 1
+    f = 0.0
+    if k > 0 and tmpl[k] > tmpl[k - 1]:
+        f = float(np.clip((level - tmpl[k - 1]) / (tmpl[k] - tmpl[k - 1]), 0.0, 1.0)) - 1.0
+    return k, f
+
+
 def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], search_sec: float = 0.02, iterations: int = 3,
                   rise: float = 0.1, post_sec: float = 0.02, shape: str = "rise", stay: float = 0.2,
-                  stats: dict | None = None) -> list[Hit]:
+                  stats: dict | None = None, onset_rule: str = "valley") -> list[Hit]:
     """各打の時刻を、そのパートの音の立ち上がりに合わせ直す（採譜の時刻は約 10 ms 刻みで、最大 1 フレームずれる）。
 
     種類ごとに「立ち上がりの形のひな形」を作り、各打をひな形との相互相関が最大になる位置へ動かす。
@@ -234,9 +281,23 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
     いると、包絡の次の山に合わせることがある（どちらも、音が打の途中から始まるステムでだけ起きる）。
 
     `stats`（空の dict を渡す）には、打ごとの `"corr"`（ひな形との相関の最大値、0〜1。合わせなかった打は None）を `hits` と同じ順で入れる。
+    `"rise_gap_ms"` には、ひな形を作れた種類ごとに、2 つの決め方（下の `onset_rule`）の、立ち上がりの位置の差（"first-rise" の
+    既定の割合での位置 − "valley" の位置。ms。正なら、"first-rise" の方が後ろ）を入れる。どちらの決め方で合わせた回でも、同じ値。
+    正解が要らない目安: 3 ms を超える種類は、"valley"（プラグイン）が、打を、その分だけ早く出している疑いがある（クラウドの標本の、
+    3 ms を超えた（曲 × 種類）の 9 割あまりで、"valley" の時刻が、正解から 3 ms を超えてずれていた。2026-12-27）。
+
+    `onset_rule`: 最後の、ひな形の立ち上がりの位置の決め方。既定の "valley" は、上の通り（プラグインと同じ。C++ と一致させてある）。
+    "valley" は、打の手前から音のあるパート（ライドの刻みの中のハイハット、曲から分けたステムの、分離のにじみ）で、手前のゆるい坂を
+    立ち上がりとみなして、その種類の打を、まとめて 4〜15 ms 早く出す（2026-12-27 に測った。種類の中では一定なので、プラグインの中の
+    再生では、位置は合う。書き出した MIDI と、キットの音の頭から立ち上がりまでの長さが、ずれる）。"first-rise" は、その試し
+    （`_first_rise_position`。`"first-rise:0.2"` の形で、割合を、全部の種類に同じ値にもできる）。**評価の道具だけの試しで、
+    プラグイン・`analyzer.analyze`・C++ には、入れていない**（`run_eval.py --onset-rule`）。変わるのは、種類ごとの一定の量だけ
+    （打ごとの合わせ方は、同じ）。
     """
+    rule_name, rule_share = parse_onset_rule(onset_rule)
     out = list(hits)
     corr_out: list[float | None] = [None] * len(hits)
+    gap_out: dict[str, float] = {}
     by_cls: dict[str, list[int]] = {}
     for i, h in enumerate(hits):
         by_cls.setdefault(to_coarse(h.cls), []).append(i)
@@ -358,6 +419,15 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
         f = 0.0
         if k > 0 and tmpl[k] > tmpl[k - 1]:  # しきい値を超える位置を、前の点との間で直線で補う
             f = float(np.clip((level - tmpl[k - 1]) / (tmpl[k] - tmpl[k - 1]), 0.0, 1.0)) - 1.0
+        if stats is not None:
+            # 2 つの決め方の、立ち上がりの位置の差（"first-rise" の既定の割合 − "valley"。ms）。正解が要らない目安（下の説明）
+            other = _first_rise_position(tmpl, k_lo, k_peak, rate, rise, FIRST_RISE_SHARE.get(cls, FIRST_RISE_SHARE_DEFAULT))
+            gap_out[cls] = 0.0 if other is None else float((other[0] + other[1]) - (k + f)) / rate * 1000.0
+        if rule_name == "first-rise":  # 試し: 最初の「はっきりした上がり」の位置（決まらないひな形では、上の "valley" のまま）
+            share = rule_share if rule_share is not None else FIRST_RISE_SHARE.get(cls, FIRST_RISE_SHARE_DEFAULT)
+            found = _first_rise_position(tmpl, k_lo, k_peak, rate, rise, share)
+            if found is not None:
+                k, f = found
         shift = k + f - pre
         for j, i in enumerate(idx):
             t = ((cur[j] - pad) + frac[j] + shift) / rate
@@ -367,6 +437,7 @@ def refine_onsets(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], sea
                 corr_out[i] = float(corr[j])
     if stats is not None:
         stats["corr"] = corr_out
+        stats["rise_gap_ms"] = gap_out
     return out
 
 
@@ -661,6 +732,15 @@ def build_kit_by_level(segments: list[Segment], sr: int, n_per_class: int | dict
     - 区分は、音量の順に同じ数ずつ（打の多い音量帯に音を多く割く）。
     - 各区分で、音色（減衰・明るさ・帯域の配分）がその区分の中央に最も近い音を選ぶ（同じ距離なら、音量の小さい方。`KIT_TIE_TOLERANCE`）。
     - 余韻の途中で切れていない音（`tail_level_db` < `TAIL_CUT_DB`）が区分にあれば、その中から選ぶ。
+    - 切れた音しか無い区分では、最も長い音を選ぶ（同じ長さの音がいくつもあれば、その中の普通の音）。切れた音の長さは、その打の、
+      次の同じ種類の打までの間隔。短い音を選ぶと、同じ区分の、間隔の長い打で、余韻が途中で消える（「短く鳴る打」。`short_ringing_hits`
+      が数える）。最も長い音なら、その区分の候補の、どの打の間隔にも足りる（2026-12-24。それまでは、切れた音の中でも普通の音を
+      選んでいた。クラウドの標本の 26 曲で、短く鳴る打は 193 → 123。残るのは、候補に、もっと長い間隔の後の音が無い打）。
+      候補にならなかった打には、当てはまらない（選ばれる音が替わると、音量の近い打が、まとめてその音に移る。短く鳴る打が
+      増える曲もある）。
+      次の打で止める種類（`CHOKE_CLASSES`）だけ。シンバルは、今まで通り、区分の全部から普通の音を選ぶ（止めないので、長い音は、
+      次の打の音と重なる。ライドの刻みの曲で、種類ごとの距離が悪くなった）。
+      `docs/phase0/結果/2026-12-24_キットの音の選び方_短く鳴る打.md`。
     - 分離の確からしさの低い打は、先に候補から外す（`confident_segments`）。
 
     クラウドの標本での MIDI だけの距離（k-means の代表 → この選び方。正解の打点／取りこぼしあり）:
@@ -680,9 +760,15 @@ def build_kit_by_level(segments: list[Segment], sr: int, n_per_class: int | dict
             timbre = _timbre(feats)
             z = (timbre - np.median(timbre, axis=0)) / (timbre.std(axis=0) + 1e-3)
             whole = np.array([tail_level_db(s.audio, sr) < TAIL_CUT_DB for s in segs])
+            size = np.array([s.audio.size for s in segs])
             chosen = []
             for group in np.array_split(np.argsort(feats[:, 0], kind="stable"), n_cls):
-                cand = group[whole[group]] if np.any(whole[group]) else group
+                if np.any(whole[group]):  # 切れていない音があれば、その中から
+                    cand = group[whole[group]]
+                elif cls in CHOKE_CLASSES:  # 切れた音しか無ければ、最も長い音（サンプル数が同じものがあれば、その中から）
+                    cand = group[size[group] == size[group].max()]
+                else:  # 次の打で止めない種類（シンバル）は、区分の全部から
+                    cand = group
                 center = np.median(z[group], axis=0)
                 d = ((z[cand] - center) ** 2).sum(axis=1)
                 chosen.append(int(cand[int(np.flatnonzero(d <= d.min() * (1.0 + KIT_TIE_TOLERANCE) + 1e-12)[0])]))
@@ -701,8 +787,16 @@ def build_kit_by_level(segments: list[Segment], sr: int, n_per_class: int | dict
 
 
 def hit_segments_from_parts(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit],
-                            max_len_sec: float | dict[str, float] | None = None) -> list[np.ndarray | None]:
-    """各打の「自分の区間」（打点から同じ種類の次の打まで、上限は種類ごと）をパート別ステムから取る。hits と同じ順。"""
+                            max_len_sec: float | dict[str, float] | None = None, end_trim_sec: float = 0.0) -> list[np.ndarray | None]:
+    """各打の「自分の区間」（打点から同じ種類の次の打まで、上限は種類ごと）をパート別ステムから取る。hits と同じ順。
+
+    `end_trim_sec`（試し。既定の 0 は、いまのまま ＝ プラグインと同じ。C++ と一致させてあるのは、0 のとき）: 次の同じ種類の打で終わる
+    区間を、その打点の、この秒数だけ手前で切る。打の大きさ（区間の最大値 ＝ MIDI の強さの元）を測る区間の終わりに、次の打の
+    立ち上がりが入ると（打点が、音の立ち上がりより、少しでも後ろにあると、入る）、弱い打が、次の強い打の頭の大きさで測られる
+    （ゴーストノートが、大きすぎる強さになる）。キットの音の切り出し（`cut_segments`）は、次の打点の `2 × SAMPLE_LEAD_SEC` 手前で
+    終わるので、同じ値にすると、打の大きさと、キットの音の大きさが、同じ終わりで測られる。**評価の道具だけの試しで、プラグイン・
+    `analyzer.analyze`・C++ には、入れていない**（`run_eval.py --level-trim`。`docs/phase0/結果/2026-12-27_打点の時刻の精度.md` の 9.5）。
+    """
     out: list[np.ndarray | None] = [None] * len(hits)
     by_cls: dict[str, list[int]] = {}
     for i, h in enumerate(hits):
@@ -719,8 +813,35 @@ def hit_segments_from_parts(parts: dict[str, tuple[np.ndarray, int]], hits: list
             start = int(round(t * sr))
             end = min(start + int(min(next_t - t, limit) * sr), x.size)
             if end - start >= int(0.005 * sr):
+                if end_trim_sec > 0.0 and k + 1 < len(idx) and next_t - t <= limit:  # 試し: 次の打で終わる区間だけ、終わりを手前に
+                    end = max(end - int(round(end_trim_sec * sr)), start + int(0.005 * sr))
                 out[i] = x[start:end]
     return out
+
+
+LEVEL_TAIL_TRIM_SEC = 2 * SAMPLE_LEAD_SEC  # 「次の打の頭」とみなす、区間の終わりの長さ（キットの音の切り出しの終わりと同じ ＝ 4 ms）
+LEVEL_TAIL_DB = 3.0  # 区間の終わりを切ると、大きさがこれを超えて下がる打を、「次の打の頭で、大きさが決まる打」と数える
+
+
+def level_tail_hits(parts: dict[str, tuple[np.ndarray, int]], hits: list[Hit], trim_sec: float = LEVEL_TAIL_TRIM_SEC,
+                    drop_db: float = LEVEL_TAIL_DB) -> dict[str, tuple[int, int]]:
+    """「次の打の頭で、大きさが決まる打」を、種類ごとに数える: 種類 → (その打の数, 比べた打の数)。
+
+    打の大きさ（MIDI の強さの元）は、打点から、次の同じ種類の打点までの区間の最大値（`hit_segments_from_parts`）。その最大値が、区間の
+    終わりの `trim_sec`（次の打の立ち上がりの頭）にあって、そこを切ると `drop_db` を超えて下がる打を数える。そういう打は、自分の音ではなく、
+    次の打の頭の大きさで、強さが決まっている（弱い打の次に、強い打が来ると、弱い打が、大きすぎる強さになる）。音と打点だけで数える
+    （正解が要らない ＝ 区分 A でも出る）。数えるだけで、打の大きさは、変えない。記録は `docs/phase0/結果/2026-12-27_打点の時刻の精度.md` の 9.5。
+    """
+    full = hit_segments_from_parts(parts, hits)
+    cut = hit_segments_from_parts(parts, hits, end_trim_sec=trim_sec)
+    out: dict[str, tuple[int, int]] = {}
+    for h, a, b in zip(hits, full, cut):
+        if a is None or b is None:
+            continue
+        drop = 20.0 * np.log10(np.max(np.abs(a)) + 1e-9) - 20.0 * np.log10(np.max(np.abs(b)) + 1e-9)
+        n, m = out.get(to_coarse(h.cls), (0, 0))
+        out[to_coarse(h.cls)] = (n + int(drop > drop_db), m + 1)
+    return {c: out[c] for c in COARSE_CLASSES if c in out}
 
 
 def build_kit(
@@ -954,6 +1075,114 @@ def render_midi(hits: list[Hit], kit: Kit, duration: float | None = None, choke:
         length = min(seg.size - skip, n - start)
         if length > 0:
             out[start : start + length] += seg[skip : skip + length]
+    return out
+
+
+def short_ringing_hits(hits: list[Hit], kit: Kit, duration: float, margin_sec: float = 0.02) -> dict[str, tuple[int, int]]:
+    """「短く鳴る打」を数える。種類 → (短く鳴る打の数, その種類の打の数)。
+
+    `render_midi`（プラグインの鳴らし方）で、余韻の途中で切れたキットの音（`tail_level_db` >= `TAIL_CUT_DB`）が当たり、
+    その打が鳴っていられる長さ（次の同じ種類の打まで。最後の打は、音の終わりまで。どちらも、種類ごとの切り出しの上限
+    `MAX_LEN_SEC` まで）が、その音の長さより `margin_sec` 以上長い打。元の音では余韻が続く所で、キットの音が先に終わる。
+    キットと打点だけで数える（正解が要らない）ので、区分 A でも数えられる。音の選び方は `render_midi` と同じ（強さ → 目標の
+    ピーク → ピークの最も近い音）。シンバルは、次の打で止めない種類だが、同じ数え方をする。
+    """
+    sr = kit.sr
+    out: dict[str, tuple[int, int]] = {}
+    for cls in kit.parts:
+        pool = sorted(((smp, peak) for smp, peak, _ in kit.all_samples(cls)), key=lambda t: t[1])
+        own = sorted((h for h in hits if to_coarse(h.cls) == cls), key=lambda h: h.time)
+        if not pool or not own:
+            continue
+        peaks = np.array([p for _, p in pool])
+        rng_db = kit.level_range.get(cls) or level_range_for(peaks)
+        cut = [tail_level_db(smp, sr) >= TAIL_CUT_DB for smp, _ in pool]
+        length = [smp.size / sr - SAMPLE_LEAD_SEC for smp, _ in pool]
+        n_short = 0
+        for k, h in enumerate(own):
+            j = int(np.argsort(np.abs(peaks - level_for_velocity(h.velocity, rng_db)), kind="stable")[0])
+            room = min((own[k + 1].time if k + 1 < len(own) else duration) - h.time, max_len_for(cls))
+            n_short += bool(cut[j] and room > length[j] + margin_sec)
+        out[cls] = (n_short, len(own))
+    return out
+
+
+DOUBLE_SOUND_CLASSES = ("snare", "hihat")  # 「2 つ鳴る打」を数える種類（下の `double_sounding_hits`）
+SECOND_ONSET_MIN_SEC = 0.06  # 2 つ目の立ち上がりは、打点から、これより後で探す（最初の打の立ち上がりを拾わない）
+SECOND_ONSET_END_SEC = 0.02  # 音の終わりの、これより手前まで
+RISE_AFTER_SEC, RISE_BEFORE_SEC = 0.005, 0.015  # 立ち上がりを測る窓（後、前）
+
+
+def rise_curve_db(x: np.ndarray, sr: int, ref_db: float) -> np.ndarray:
+    """各サンプルの「立ち上がり」（dB）: その後 5 ms の平均パワー ÷ その前 15 ms の平均パワー。
+
+    分母と分子に、`ref_db`（その音の打の大きさ。dBFS）より 60 dB 小さい音のパワーを足す（無音どうしの比で、大きい値が出ないように）。
+    """
+    x = np.asarray(x, dtype=np.float64)
+    n_after, n_before = max(int(RISE_AFTER_SEC * sr), 1), max(int(RISE_BEFORE_SEC * sr), 1)
+    cum = np.concatenate([[0.0], np.cumsum(x * x)])
+    n = np.arange(x.size)
+    after = (cum[np.minimum(n + n_after, x.size)] - cum[n]) / n_after
+    before = (cum[n] - cum[np.maximum(n - n_before, 0)]) / n_before
+    floor = 10.0 ** ((ref_db - 60.0) / 10.0)
+    return 10.0 * np.log10((after + floor) / (before + floor))
+
+
+def second_onset_sec(sample: np.ndarray, sr: int, rise_db: float = 9.0, floor_db: float = 20.0) -> float | None:
+    """キットの音（切り出した音。打点の `SAMPLE_LEAD_SEC` 前から始まる）の中の、2 つ目の音の立ち上がりの位置（打点からの秒）。無ければ None。
+
+    立ち上がり（`rise_curve_db`）が `rise_db` 以上で、そこから 20 ms の最大値が、音の最大値より `floor_db` 以上小さくない所の、最初のもの。
+    音だけで見る（正解が要らない）。見つかるのは、採譜が取りこぼした同じ種類の打のほか、ほかの種類の打の漏れや、分離で残った伴奏の音。
+    """
+    x = np.asarray(sample, dtype=np.float64)
+    lo, hi = int((SAMPLE_LEAD_SEC + SECOND_ONSET_MIN_SEC) * sr), x.size - int(SECOND_ONSET_END_SEC * sr)
+    if hi - lo < int(0.005 * sr):
+        return None
+    peak = float(np.max(np.abs(x))) + 1e-12
+    ratio = rise_curve_db(x, sr, 20.0 * np.log10(peak))
+    win = int(0.02 * sr)
+    level = peak * 10.0 ** (-floor_db / 20.0)
+    for k in np.flatnonzero(ratio[lo:hi] >= rise_db) + lo:
+        if np.max(np.abs(x[k : k + win])) >= level:
+            return (k + int(np.argmax(ratio[k : min(k + win, hi)]))) / sr - SAMPLE_LEAD_SEC  # その近くで、立ち上がりが最も大きい所
+    return None
+
+
+def double_sounding_hits(hits: list[Hit], kit: Kit, duration: float, margin_sec: float = 0.02,
+                         classes: tuple[str, ...] = DOUBLE_SOUND_CLASSES) -> dict[str, tuple[int, int]]:
+    """「2 つ鳴る打」を数える。種類 → (2 つ鳴る打の数, その種類の打の数)。
+
+    `render_midi`（プラグインの鳴らし方）で、中に 2 つ目の音の立ち上がり（`second_onset_sec`）があるキットの音が当たり、次の同じ種類の打で
+    止まる前に、それが鳴る打（次の打までの間隔が、2 つ目の立ち上がりの位置より `margin_sec` 以上長い）。1 回叩いた所で、2 つ鳴る。
+    キットと打点だけで数える（正解が要らない）ので、区分 A でも数えられる。音の選び方は `short_ringing_hits` と同じ。
+
+    数えるのは、スネアとハイハットだけ。キック・タム・シンバルは、この見つけ方が、正解から数えた数（中に、採譜が取りこぼした同じ種類の打が
+    ある音が当たる打）と合わない（キックは、打が 1 つだけの音の 4〜5 割で、低い音の波の山を、立ち上がりとして拾う）。
+    ハイハットは、正解から数えた数と、曲ごとの順位相関が 0.78（クラウドの 68 曲）。スネアは、合わない（0.15）: 見つかる立ち上がりの 9 割は、
+    本当の打の位置だが、半分は、ほかの種類の打の漏れで、スネアの取りこぼしの方は、ほとんどが、音に残っていない。どちらの種類でも、数えて
+    いるのは「キットの音の中の、聞こえる大きさの 2 つ目の音」で、「取りこぼした打」そのものではない。
+    `docs/phase0/結果/2026-12-24_採譜の2段目_ハイハットの取りこぼし.md` の 13。
+    """
+    sr = kit.sr
+    out: dict[str, tuple[int, int]] = {}
+    for cls in kit.parts:
+        if cls not in classes:
+            continue
+        pool = sorted(((smp, peak) for smp, peak, _ in kit.all_samples(cls)), key=lambda t: t[1])
+        own = sorted((h for h in hits if to_coarse(h.cls) == cls), key=lambda h: h.time)
+        if not pool or not own:
+            continue
+        peaks = np.array([p for _, p in pool])
+        rng_db = kit.level_range.get(cls) or level_range_for(peaks)
+        second = [second_onset_sec(smp, sr) for smp, _ in pool]
+        n_double = 0
+        for k, h in enumerate(own):
+            j = int(np.argsort(np.abs(peaks - level_for_velocity(h.velocity, rng_db)), kind="stable")[0])
+            if second[j] is None:
+                continue
+            room = (own[k + 1].time if k + 1 < len(own) else duration) - h.time
+            n_double += bool(cls not in CHOKE_CLASSES or room > second[j] + margin_sec)
+        out[cls] = (n_double, len(own))
     return out
 
 

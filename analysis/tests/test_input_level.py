@@ -181,6 +181,152 @@ def test_sweep_tool_writes_tables(tmp_path):
     levelled = heads.index("M0-1（peak:-15）")
     assert rows["s01"][levelled] == rows["s02"][levelled]
     assert "| そのまま |" in md and "| -6 dB |" in md and "| peak:-15 |" in md and "| モデルの値 |" in md
+    # 表 2 の終わりの 3 つの列（キックと同じ位置のタム、オープンのハイハットの位置、クラッシュ系の位置）。このモデルは、タムを出さず、
+    # 正解に、オープンのハイハットも、クラッシュも無いので、どれも、数は無い
+    table = md.splitlines()
+    head = table.index("| 入力 | kick | snare | hihat | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | "
+                       "オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い。かっこの中は、続けて叩かれる打） | "
+                       "クラッシュ系の位置（シンバル／ハイハットだけ／どちらも無い） |")
+    assert table[head + 1].count("|") == table[head].count("|") == table[head + 2].count("|")  # 区切りの行と、中身の行の、列の数が合う
+    assert all(line.endswith("| — | — | — |") for line in md.splitlines() if line.startswith(("| そのまま |", "| -6 dB |", "| peak:-15 |")))
+    assert "- 「キックと同じ位置のタム」は、採譜の打のうち、キックの打と同じ位置（30 ms 以内）にあるタムの数" in md
+    assert "- 「オープンのハイハットの位置」は、正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの" in md
+    assert "- 「クラッシュ系の位置」は、正解のクラッシュ系の打（crash・splash・china）の位置（50 ms 以内）に、採譜が出したもの" in md
+
+
+def test_sweep_tool_writes_json(tmp_path):
+    """`--json`: 表 2 の数を、JSON でも書く（モデルどうしを比べる `model_report.py` が読む）。表の数と、同じ値。"""
+    pytest.importorskip("onnxruntime")
+    import json
+
+    import sweep_transcription
+
+    stems = _stems(tmp_path)
+    out, js = tmp_path / "sweep.md", tmp_path / "sub" / "sweep.json"
+    assert sweep_transcription.main([str(MODEL), str(stems), "--out", str(out), "--json", str(js), "--conditions", "peak:-15", "--sweep-at", "gain:0"]) == 0
+    d = json.loads(js.read_text(encoding="utf-8"))
+    assert d["model"] == MODEL.stem and d["n_songs"] == 2 and d["n_true"] == 2 and d["input_level"] is None
+    assert list(d["conditions"]) == ["gain:0", "peak:-15"]  # 「そのまま」は、いつも入る
+    assert set(d["thresholds"]) == set(d["classes"])
+    # 曲ごとの音量と長さ（同じ演奏の、そのままの音量と、20 dB 小さい音）
+    assert sorted(d["levels"]) == ["s01", "s02"] and d["levels"]["s01"]["seconds"] == d["levels"]["s02"]["seconds"] > 1.0
+    for key in ("peak_db", "p95_db", "rms_db"):
+        assert d["levels"]["s01"][key] - d["levels"]["s02"][key] == pytest.approx(20.0, abs=0.02)
+    md = out.read_text(encoding="utf-8")
+    for cond, name in (("gain:0", "そのまま"), ("peak:-15", "peak:-15")):
+        c = d["conditions"][cond]
+        assert c["name"] == name
+        row = [x.strip() for x in next(line for line in md.splitlines() if line.startswith(f"| {name} |")).split("|")[1:-1]]
+        assert row[len(d["classes"]) + 1] == f"{c['m0_pooled']:.3f}" and row[len(d["classes"]) + 2] == f"{c['m0_per_song_mean']:.3f}"
+        for k, cls in enumerate(d["classes"]):
+            n = c["pooled"][cls]
+            assert n["ref"] > 0 and n["hit"] <= min(n["ref"], n["est"])
+            assert row[1 + k].startswith(f"{c['f'][cls]:.3f}")
+        # 曲ごとの数を足すと、全部の曲の数になる
+        assert sorted(c["songs"]) == ["s01", "s02"]
+        for cls in d["classes"]:
+            assert {k: sum(c["songs"][sid][cls][k] for sid in c["songs"]) for k in ("ref", "est", "hit")} == c["pooled"][cls]
+        # このモデルは、タムを出さず、正解に、オープンのハイハットも無い
+        assert c["tom_at_kick"] == {"at_kick": 0, "hits": 0} and c["open_hihat"]["hits"] == 0 and c["open_hihat_run"]["hits"] == 0
+        assert c["crash"] == {"hits": 0, "cymbal": 0, "hihat": 0, "none": 0}  # クラッシュ系の打も無い
+
+
+def test_sweep_tally_counts_toms_at_kick_positions():
+    """表 2 の「キックと同じ位置のタム」の列: 採譜の打のうち、キックと同じ位置のタム。推定の打だけで数える（正解にもラベルにも、よらない）。"""
+    import sweep_transcription
+    from drumeval import Hit
+
+    classes = ("kick", "snare", "hihat", "tom", "cymbal")
+    t = sweep_transcription.Tally(classes)
+    assert t.tom_at_kick_cell() == "—"  # タムの打が無い
+    est = [Hit(0.5, "kick"), Hit(0.52, "tom"), Hit(1.0, "kick"), Hit(1.2, "tom"), Hit(2.0, "tom"), Hit(2.01, "kick")]
+    # 疑似正解の曲（ラベルは、キックだけ）: タムは、F には入らないが、この列には入る。1 回しか読めない入力でも、同じ
+    t.add([Hit(0.5, "kick")], iter(est), ("kick",))
+    assert t.tom_at_kick == [2, 3] and t.tom_at_kick_cell() == "2／3"
+    assert t.pooled["kick"] == [1, 3, 1] and t.pooled["tom"] == [0, 0, 0]  # F の数え方は、変わらない
+    t.add([], [Hit(0.3, "tom")], classes)  # キックの無い曲のタム: 同じ位置には数えない。曲をまたいで足す
+    assert t.tom_at_kick == [2, 4] and t.tom_at_kick_cell() == "2／4"
+    alone = sweep_transcription.Tally(classes)
+    alone.add([], [Hit(0.3, "tom")], classes)
+    assert alone.tom_at_kick_cell() == "0／1"  # タムはあるが、同じ位置のものは無い: 「—」ではなく、0 と書く
+
+
+def test_sweep_tally_counts_what_came_out_at_crashes():
+    """表 2 の欄「クラッシュ系の位置」: 曲をまたいで足す。細かい種類の無い正解の曲は、数えない。"""
+    import sweep_transcription
+    from drumeval import Hit
+
+    t = sweep_transcription.Tally(("kick", "snare", "hihat", "tom", "cymbal"))
+    assert t.crash_cell() == "—" and t.summary()["crash"] == {"hits": 0, "cymbal": 0, "hihat": 0, "none": 0}
+    ref = [Hit(1.0, "crash", 100), Hit(2.0, "splash", 100), Hit(3.0, "china", 100), Hit(4.0, "ride", 100)]
+    t.add(ref, [Hit(1.0, "cymbal", 80), Hit(2.0, "hihat", 80)], ("kick", "snare", "hihat"))
+    t.add(ref[:1], [Hit(1.02, "cymbal", 80)], ("kick", "snare", "hihat"))
+    t.add([Hit(1.0, "cymbal", 100)], [], ("kick", "snare", "hihat"))
+    assert t.crash_cell() == "2／1／1" and t.summary()["crash"] == {"hits": 4, "cymbal": 2, "hihat": 1, "none": 1}
+
+
+def test_sweep_tally_counts_what_came_out_at_open_hihats():
+    """表 2 の「オープンのハイハットの位置」の列: 正解のオープンのハイハットの位置に、採譜が出したもの（ハイハットだけ／両方／シンバルだけ／無い）。曲をまたいで足す。"""
+    import sweep_transcription
+    from drumeval import Hit
+
+    classes = ("kick", "snare", "hihat", "tom", "cymbal")
+    t = sweep_transcription.Tally(classes)
+    assert t.open_hihat_cell() == "—"
+    ref = [Hit(1.0, "hihat_open"), Hit(2.0, "hihat_open"), Hit(3.0, "hihat_open"), Hit(4.0, "hihat_open"), Hit(5.0, "hihat_closed")]
+    est = [Hit(1.01, "hihat"), Hit(2.0, "hihat"), Hit(2.02, "cymbal"), Hit(3.0, "cymbal"), Hit(5.0, "cymbal")]  # クローズの位置のシンバルは、数えない
+    t.add(ref, iter(est), classes)
+    # かっこの中は、そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、1 秒以内）: 2.0・3.0・4.0 は、前のオープンから、ちょうど 1 秒
+    assert t.open_hihat == {"hits": 4, "hihat": 1, "both": 1, "cymbal": 1, "none": 1} and t.open_hihat_cell() == "1／1／1／1（0／1／1／1）"
+    t.add([Hit(1.0, "hihat_open")], [Hit(1.0, "cymbal")], classes)
+    assert t.open_hihat_cell() == "1／1／2／1（0／1／1／1）"
+    t.add([Hit(1.0, "hihat")], [Hit(1.0, "cymbal")], ("kick", "snare", "hihat"))  # 細かい種類の無い正解（疑似正解）は、数えない
+    assert t.open_hihat["hits"] == 5
+    none = sweep_transcription.Tally(classes)
+    none.add([Hit(1.0, "hihat_closed")], [Hit(1.0, "cymbal")], classes)
+    assert none.open_hihat_cell() == "—"  # オープンのハイハットが無い
+    assert t.open_hihat_run == {"hits": 3, "hihat": 0, "both": 1, "cymbal": 1, "none": 1}
+    runs = sweep_transcription.Tally(classes)
+    ref = [Hit(1.0, "hihat_open"), Hit(1.5, "hihat_open"), Hit(2.0, "hihat_open"), Hit(2.5, "hihat_closed"), Hit(3.0, "hihat_open"), Hit(4.5, "hihat_open")]
+    runs.add(ref, [Hit(1.0, "hihat"), Hit(1.5, "cymbal"), Hit(2.0, "hihat"), Hit(2.0, "cymbal"), Hit(3.0, "hihat")], classes)
+    # 1.5 と 2.0 が、続けて叩かれる打。3.0 は、クローズの後。4.5 は、前のオープンから 1.5 秒
+    assert runs.open_hihat_run == {"hits": 2, "hihat": 0, "both": 1, "cymbal": 1, "none": 0} and runs.open_hihat_cell() == "2／1／1／1（0／1／1／0）"
+    lone = sweep_transcription.Tally(classes)
+    lone.add([Hit(1.0, "hihat_closed"), Hit(1.5, "hihat_open")], [Hit(1.5, "hihat")], classes)
+    assert lone.open_hihat_cell() == "1／0／0／0"  # 続けて叩かれる打が無ければ、かっこは出さない
+
+
+def test_sweep_tool_can_squash_the_input(tmp_path):
+    """`squash:<dBFS>`: コンプとリミッターを掛けてから、最大値をそろえる（録ったままのドラムを、曲から分けたステムの音に寄せる）。"""
+    pytest.importorskip("onnxruntime")
+    import sweep_transcription
+    from drumeval.infer import level_db
+
+    # 大きい打（0.5 秒ごと）と、その間の小さい打
+    sr = 22050
+    rng = np.random.default_rng(0)
+    x = np.zeros(2 * sr)
+    for k in range(4):
+        i, n = int((0.5 * k + 0.02) * sr), int(0.2 * sr)
+        x[i: i + n] += 0.8 * np.exp(-np.arange(n) / (0.040 * sr)) * np.sin(2 * np.pi * 180 * np.arange(n) / sr)
+        j, m = int((0.5 * k + 0.27) * sr), int(0.08 * sr)
+        x[j: j + m] += 0.02 * rng.standard_normal(m) * np.exp(-np.arange(m) / (0.015 * sr))
+    y = sweep_transcription.condition_apply(x, sr, 220, "squash:-3")
+    assert abs(level_db(y, 220, "peak") + 3.0) < 1e-6
+
+    def loud_minus_quiet(v):  # 大きい打と小さい打の、音量の差（dB）
+        loud, quiet = v[int(0.02 * sr): int(0.07 * sr)], v[int(0.27 * sr): int(0.30 * sr)]
+        return 10.0 * np.log10(np.mean(loud**2) / np.mean(quiet**2))
+
+    assert loud_minus_quiet(y) < loud_minus_quiet(x) - 6.0  # 大きい打と小さい打の差が縮む
+    assert np.allclose(sweep_transcription.condition_apply(x, 22050, 220, "gain:-6"), x * 10 ** (-6 / 20))  # ほかの条件は、係数を掛けるだけ
+    assert sweep_transcription.condition_name("squash:0") == "圧縮して、最大値を 0 dBFS に"
+    stems = _stems(tmp_path)
+    out = tmp_path / "sweep.md"
+    assert sweep_transcription.main([str(MODEL), str(stems), "--out", str(out), "--conditions", "squash:0,squash:-15", "--sweep-at", "squash:0"]) == 0
+    md = out.read_text(encoding="utf-8")
+    assert "| 圧縮して、最大値を 0 dBFS に |" in md and "| 圧縮して、最大値を -15 dBFS に |" in md and "### 入力: 圧縮して、最大値を 0 dBFS に" in md
+    assert sweep_transcription.main([str(MODEL), str(stems), "--conditions", "squash:loud"]) == 2
 
 
 def test_sweep_tool_rejects_bad_input(tmp_path):

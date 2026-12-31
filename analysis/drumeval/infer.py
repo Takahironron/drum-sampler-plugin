@@ -44,6 +44,8 @@ def load_meta(onnx_path: str | Path) -> tuple[FeatureConfig, tuple[str, ...], fl
     """返り値のしきい値は、json に `thresholds`（種類別）があればその辞書、無ければ `threshold`（1 つ）。"""
     meta = json.loads(Path(onnx_path).with_suffix(".json").read_text(encoding="utf-8"))
     cfg = FeatureConfig(**meta["features"])
+    if not cfg.log_scale > 0:  # 対数メルの log(1 + log_scale × パワー)。C++（`readModelInfo`）も、0 以下なら止まる
+        raise ValueError(f"採譜モデルの json の features.log_scale がおかしい: {cfg.log_scale!r}（{Path(onnx_path).with_suffix('.json')}）")
     thr = meta.get("thresholds") or float(meta.get("threshold", 0.5))
     return cfg, tuple(meta["classes"]), thr
 
@@ -170,5 +172,11 @@ def transcribe_onnx(x: np.ndarray, sr: int, onnx_path: str | Path, threshold: fl
         x = np.asarray(x, dtype=np.float64) * input_gain(x, cfg.hop, level)
     feat = log_mel(x, cfg)[None]  # [1, T, M]
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    prob = sess.run(None, {sess.get_inputs()[0].name: feat})[0][0]
-    return pick_hits(prob, cfg, classes, thr)
+    out = sess.run(None, {sess.get_inputs()[0].name: feat})[0]
+    # 出力は、単精度の [1, コマ, 種類]。C++（`Transcriber::run`）と同じ所で、同じ理由の文で止まる（2026-12-25。C++ は、出力を単精度の数として
+    # 読むので、型の違うモデルを通すと、確保の外を読む。CI の pipeline parity の「断るモデル」）
+    if getattr(out, "ndim", 0) != 3 or out.shape[0] != 1 or out.shape[2] != len(classes):
+        raise ValueError(f"モデルの出力の形が [1, frames, classes] ではない: {getattr(out, 'shape', None)}（{onnx_path}）")
+    if out.dtype != np.float32:
+        raise ValueError(f"モデルの出力が、単精度の浮動小数点ではない: {out.dtype}（{onnx_path}）")
+    return pick_hits(out[0], cfg, classes, thr)

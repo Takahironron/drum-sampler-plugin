@@ -59,6 +59,16 @@ def describe(meta: dict) -> list[str]:
         lines.append(f"  にじみ用の音声: {meta.get('bleed_files', '?')} 本（{meta['bleed_dir']}）")
     if "train_tracks" in meta:
         lines.append(f"  学習のトラック: {meta['train_tracks']} 本、エポック {meta.get('epochs', '?')}")
+    # v7 から: 増強の版、対数メルの床、生音のキットで鳴らした区間（無い項目は、v6 までの形）
+    recipe = [f"増強 {meta['augment']}"] if "augment" in meta else []
+    if "log_scale" in (meta.get("features") or {}):
+        recipe.append(f"対数メルの log_scale {float(meta['features']['log_scale']):g}")
+    if meta.get("sample_kits"):
+        recipe.append(f"生音のキット {len(meta['sample_kits'])} 種（{'、'.join(meta['sample_kits'])}）を、区間の {meta.get('sample_kit_ratio', '?')} に")
+    if recipe:
+        lines.append("  学習の条件: " + "、".join(recipe))
+    if meta.get("init_from"):
+        lines.append(f"  初期値: {meta['init_from']}")
     thr = meta.get("thresholds")
     if thr:
         lines.append("  しきい値: " + " ".join(f"{c} {float(v):g}" for c, v in thr.items()))
@@ -93,6 +103,10 @@ def main(argv: list[str] | None = None) -> int:
         meta = json.loads((src / (name + ".json")).read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         print(f"{name}.json を読めない: {e}", file=sys.stderr)
+        return 2
+
+    if meta.get("init_from") and EVAL_ONLY.match(model_name(str(meta["init_from"]))):
+        print(f"{name} は、評価用に限るモデル（{meta['init_from']}）の重みから学習してある。評価用に限るので、置き場には置かない", file=sys.stderr)
         return 2
 
     repo = Path(args.models_repo).resolve()

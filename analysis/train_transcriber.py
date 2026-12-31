@@ -15,6 +15,8 @@ E-GMD（実データ。CC BY 4.0。GPU があれば自動で使う）::
   CD 曲のステムを混ぜたモデルは評価用に限る（製品のモデルには権利の明確な音だけを使う。R3）。
 - 出力: `<out>.onnx` と、特徴量の設定・種類・しきい値を書いた `<out>.json`。チェックポイント `<out>.pt` も毎エポック書く。
   エポックごとの検証の結果は `<out>.log.txt` に残る。
+- 途中で止まったら（PC の再起動など）: 同じコマンドの終わりに `--resume` を付けると、最後に終わったエポックの次から続ける
+  （`<out>.resume.pt`。学習が終わると消える）。できる重みは、止めずに走らせたときと同じ（CPU で確かめた。GPU の計算は、もともと最後の桁が揺れる）。
 微調整（実ステムの疑似ラベル。評価用ステムに合わせる。leave-one-out で曲ごとに前後を測る）::
 
     python train_transcriber.py --finetune-stems data\\stems --init-from models/crnn_egmd_v5.pt --holdout all --egmd D:\\data\\e-gmd-v1.0.0 --out models/crnn_ft_v5.onnx
@@ -40,6 +42,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit, transcription_scores  # noqa: E402
 from drumeval.align import EGMD_HEAD_RAMP_SEC  # noqa: E402
+from drumeval.augment import augment_meta  # noqa: E402
+from drumeval.egmd import AUGMENTERS  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, FeatureConfig, frame_targets, log_mel, pick_hits  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
 from drumeval.synth import render  # noqa: E402
@@ -122,6 +126,13 @@ def format_scores(scores: dict, classes: tuple[str, ...]) -> str:
 
 
 def export_onnx(model, cfg: FeatureConfig, classes: tuple[str, ...], out: Path, threshold: float | dict[str, float], meta_extra: dict) -> Path:
+    """モデルを ONNX と json に書き出す。**渡したモデルは、動かさない**（写しを CPU に移して書き出す）。
+
+    2026-12-31 まで、渡したモデルそのものを CPU に移していて、EMA の重みを書き出した後、GPU に戻していなかった ＝ 途中のエポックで EMA が
+    最良になると、次のエポックの最初の更新（CPU の EMA と、GPU の重みを足す所）で、学習が止まる形だった（v6 までの学習では、たまたま、起きていない）。
+    """
+    import copy
+
     import torch
 
     from drumeval.infer import import_onnxruntime
@@ -129,8 +140,7 @@ def export_onnx(model, cfg: FeatureConfig, classes: tuple[str, ...], out: Path, 
     ort = import_onnxruntime()
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    model.eval()
-    model_cpu = model.to("cpu")
+    model_cpu = copy.deepcopy(model).to("cpu").eval()
     dummy = torch.zeros(1, 200, cfg.n_mels)
     torch.onnx.export(model_cpu, dummy, str(out), input_names=["log_mel"], output_names=["prob"],
                       dynamic_axes={"log_mel": {0: "batch", 1: "frames"}, "prob": {0: "batch", 1: "frames"}},
@@ -220,16 +230,106 @@ def load_eval_examples(tracks, cfg: FeatureConfig, seconds: float) -> list[tuple
     return examples
 
 
+def chunk_loader(dataset, batch: int, workers: int, context: str | None = None):
+    """学習の区間を配る DataLoader。**ワーカーは、エポックごとに作り直す**（`persistent_workers` を使わない）。
+
+    区間の位置と増強は、データセットの `set_epoch` の番号で決まる。ワーカーは、作られたときのデータセットの写しを持つので、
+    使い回すと、後から変えた番号が届かない。どのエポックも、最初のエポックと同じ区間・同じ増強になる
+    （2026-12-23 に見つけた。v6 までの学習は、この状態だった ＝ モデルの json に `new_chunks_each_epoch` が無い）。
+    作り直すと、エポックの初めに、ワーカーの立ち上げ（と、生音のキットの読み込み）の分だけ待つ。
+    `context` は、テストが Windows と同じ始め方（spawn）を試すためのもの。
+    """
+    from torch.utils.data import DataLoader
+
+    return DataLoader(dataset, batch_size=batch, shuffle=True, num_workers=workers, drop_last=True,
+                      multiprocessing_context=context if workers > 0 else None)
+
+
+# 続きから始めるとき（`--resume`）に、違っていてもよい引数（結果に効かないものと、フォルダの場所。中身は `resume_signature` で見る）
+RESUME_FREE_ARGS = ("out", "workers", "device", "resume", "egmd", "bleed_dir", "sample_kits")
+
+
+def resume_signature(args, cfg: FeatureConfig, train, val, bleed: list[Path], sample_kit_names: list[str]) -> dict[str, str]:
+    """途中の学習が、いまの条件の続きかを見分ける印: 引数、学習と検証のトラック（順も）と正解の時刻の直し、にじみの音、キット、対数メル。"""
+    import hashlib
+
+    def digest(lines) -> str:
+        return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+
+    return {**{"--" + k.replace("_", "-"): str(v) for k, v in vars(args).items() if k not in RESUME_FREE_ARGS},
+            "学習のトラック": f"{len(train)} 本 {digest(f'{t.key} {t.offset:.6f}' for t in train)}",
+            "検証のトラック": f"{len(val)} 本 {digest(f'{t.key} {t.offset:.6f}' for t in val)}",
+            "にじみの音": f"{len(bleed)} 本 {digest(b.name for b in bleed)}",
+            "生音のキット": "、".join(sample_kit_names),
+            "対数メル": json.dumps(cfg.__dict__, sort_keys=True)}
+
+
+def code_digest() -> str:
+    """学習の道具のコード（このファイルと drumeval）の印。学習の途中で変わったことに、気付くため。
+
+    Windows では、エポックごとに作り直すワーカーが、コードをファイルから読み直す（spawn）＝ 学習中に `git pull` すると、次のエポックから、
+    区間の作り方や増強が、新しいコードになる（黙って、条件の混ざった学習になる）。読めないとき（入れ替わっている最中など）は "" ＝ 変わった扱い。
+    """
+    import hashlib
+
+    here = Path(__file__).resolve().parent
+    try:
+        return hashlib.sha256(b"".join(p.read_bytes() for p in [Path(__file__), *sorted((here / "drumeval").glob("*.py"))])).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def save_resume(path: Path, state: dict) -> str:
+    """続きから始めるためのファイルを書く。書き終えてから置き換える（書いている途中で止まっても、前のエポックのものが残る）。
+
+    書けなければ、理由を返す（学習は止めない ＝ 一晩の学習を、続きのファイルのために失わない）。書けたら ""。
+    """
+    import os
+
+    import torch
+
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        torch.save(state, tmp)
+        os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001（ディスクがいっぱい、ほかのプログラムが開いている、など）
+        return f"{type(e).__name__}: {e}"
+    return ""
+
+
+def load_resume(path: Path, signature: dict[str, str]) -> tuple[dict | None, str]:
+    """途中の学習を読む。返すのは（状態、続けられない理由）。条件が違えば、読まない。"""
+    import torch
+
+    if not path.is_file():
+        return None, f"途中の学習が見つからない: {path}（1 つ目のエポックが終わる前に止まったか、もう終わっている）"
+    try:
+        state = torch.load(str(path), map_location="cpu")
+        old = state["signature"]
+    except Exception as e:  # noqa: BLE001（壊れたファイル）
+        return None, f"途中の学習を読めない: {path}（{type(e).__name__}: {e}）"
+    diff = [f"{k}: {old.get(k, '（無い）')} → {signature.get(k, '（無い）')}" for k in {**old, **signature} if old.get(k) != signature.get(k)]
+    if diff:
+        return None, "途中の学習と、いまの条件が違うので、続きから始められない（最初から始めるなら、--resume を外す）:\n  " + "\n  ".join(diff)
+    return state, ""
+
+
 def train_egmd(args) -> int:
     import torch
     import torch.nn.functional as F
-    from torch.utils.data import DataLoader
 
     from drumeval.egmd import CLASSES5, EGMDChunks, collect_bleed_files, read_index
     from drumeval.model import DrumCRNN
 
     classes = CLASSES5
-    cfg = FeatureConfig(n_mels=args.n_mels)
+    # 一晩かかる学習なので、おかしい設定は、始める前に止める
+    if not args.log_scale > 0:
+        print(f"--log-scale は 0 より大きい値にする: {args.log_scale}", file=sys.stderr)
+        return 1
+    if args.sample_kits and not (0.0 <= args.sample_kit_ratio and args.synthetic_ratio + args.sample_kit_ratio <= 1.0):
+        print(f"--sample-kit-ratio は 0 以上で、--synthetic-ratio との和を 1 以下にする: {args.sample_kit_ratio} ＋ {args.synthetic_ratio}", file=sys.stderr)
+        return 1
+    cfg = FeatureConfig(n_mels=args.n_mels, log_scale=args.log_scale)
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
     device = pick_device(args.device)
@@ -274,12 +374,40 @@ def train_egmd(args) -> int:
     bleed = collect_bleed_files(args.bleed_dir) if args.bleed_dir else []
     kits = sorted({t.kit for t in train})
     print(f"E-GMD: 学習 {len(train)} 本（キット {len(kits)} 種）、検証 {len(val)} 本、にじみ用の音声 {len(bleed)} 本、device={device}", flush=True)
+    # 生音のキット（1 打ずつ録った音。`drumeval.samplekit`）で、E-GMD の演奏を鳴らした区間を混ぜる
+    sample_kit_names: list[str] = []
+    if args.sample_kits:
+        from drumeval.samplekit import kit_names
+
+        held = [k.strip() for k in (args.sample_kit_holdout or "").split(",") if k.strip()]
+        found = kit_names(args.sample_kits)
+        unknown = [k for k in held if k not in found]
+        if unknown or not found:
+            print(f"--sample-kits に、キットが見つからない: {args.sample_kits}（見つかったキット: {found}、--sample-kit-holdout に無い名前: {unknown}）\n"
+                  "  先に python analysis/fetch_stemgmd_single_hits.py を走らせる", file=sys.stderr)
+            return 1
+        sample_kit_names = [k for k in found if k not in held]
+        print(f"生音のキット: {len(sample_kit_names)} 種（{'、'.join(sample_kit_names)}）を、区間の {args.sample_kit_ratio:g} に使う"
+              + (f"。使わないキット: {'、'.join(held)}" if held else ""), flush=True)
 
     ds = EGMDChunks(train, cfg, chunk_sec=args.seconds, chunks_per_track=args.chunks_per_track, bleed_files=bleed,
-                    do_augment=not args.no_augment, classes=classes, seed=args.seed, synthetic_ratio=args.synthetic_ratio)
-    dl = DataLoader(ds, batch_size=args.batch, shuffle=True, num_workers=args.workers, drop_last=True,
-                    persistent_workers=args.workers > 0)
+                    do_augment=not args.no_augment, classes=classes, seed=args.seed, synthetic_ratio=args.synthetic_ratio,
+                    augmenter=args.augment, sample_kits=args.sample_kits if sample_kit_names else None,
+                    sample_kit_ratio=args.sample_kit_ratio if sample_kit_names else 0.0, sample_kit_names=sample_kit_names or None)
+    dl = chunk_loader(ds, args.batch, args.workers)
     model = DrumCRNN(cfg.n_mels, len(classes), hidden=args.hidden, pools=args.pools, delta=not args.no_delta, layers=args.layers).to(device)
+    init_note = ""
+    if args.init_from:
+        # 前のモデルの重みから続ける（対数メルの設定とモデルの形が同じときだけ）
+        ck0 = torch.load(str(args.init_from), map_location=device)
+        if FeatureConfig(**ck0["features"]) != cfg or tuple(ck0["classes"]) != tuple(classes):
+            print(f"--init-from のモデルは、対数メルの設定か種類が違うので、続きから学習できない: {ck0['features']}、{ck0['classes']}\n"
+                  f"  いまの設定: {cfg.__dict__}、{list(classes)}", file=sys.stderr)
+            return 1
+        weights0 = ck0.get("weights", "raw") if args.init_weights == "auto" else args.init_weights
+        model.load_state_dict(ck0["ema_state_dict"] if weights0 == "ema" and "ema_state_dict" in ck0 else ck0["state_dict"])
+        init_note = f"、初期値 {Path(args.init_from).name}（{weights0}）"
+        print(f"初期値: {args.init_from}（{weights0} の重み、エポック {ck0.get('epoch')}）", flush=True)
     # 重みの移動平均（EMA）。エポック間の揺れを抑え、検証と test の差を小さくする
     import copy
 
@@ -315,9 +443,31 @@ def train_egmd(args) -> int:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     log_path = out.with_suffix(".log.txt")
-    log_path.write_text(f"E-GMD: 学習 {len(train)} 本（キット {len(kits)} 種）、検証 {len(val)} 本、にじみ用の音声 {len(bleed)} 本、"
+    # 途中で止まった学習の続き（エポックの終わりごとに書く。学習が終わったら消す）
+    resume_path = out.with_suffix(".resume.pt")
+    signature = resume_signature(args, cfg, train, val, bleed, sample_kit_names)
+    resumed = None
+    if args.resume:
+        resumed, why = load_resume(resume_path, signature)
+        if resumed is None:
+            print(why, file=sys.stderr)
+            return 1
+        model.load_state_dict(resumed["model"])
+        ema.load_state_dict(resumed["ema"])
+        opt.load_state_dict(resumed["opt"])
+        sched.load_state_dict(resumed["sched"])
+    elif resume_path.is_file():
+        old, _ = load_resume(resume_path, signature)
+        if old:
+            print(f"途中までの学習がある（エポック {old['epoch']}/{args.epochs} まで）: {resume_path}\n"
+                  "  続きから始めるなら、いま止めて、同じコマンドに --resume を付ける。このままなら、最初から始める", flush=True)
+    header = (f"E-GMD: 学習 {len(train)} 本（キット {len(kits)} 種）、検証 {len(val)} 本、にじみ用の音声 {len(bleed)} 本、"
                         f"合成の混ぜ込み {args.synthetic_ratio:g}、hidden {args.hidden}、layers {args.layers}、n_mels {args.n_mels}、pools {args.pools}、"
-                        f"delta {not args.no_delta}、EMA {args.ema}、batch {args.batch}、epochs {args.epochs}、lr {args.lr}\n", encoding="utf-8")
+                        f"delta {not args.no_delta}、EMA {args.ema}、batch {args.batch}、epochs {args.epochs}、lr {args.lr}、"
+                        f"増強 {'なし' if args.no_augment else args.augment}、対数メルの log_scale {cfg.log_scale:g}、区間 {args.seconds:g} 秒、"
+                        f"生音のキット {len(sample_kit_names)} 種 × {args.sample_kit_ratio if sample_kit_names else 0:g}{init_note}\n")
+    # 続きからのときは、ログも、そのエポックまでのものに戻す（--resume を付け忘れて始め直した後だと、前のログは消えている）
+    log_path.write_text(header if resumed is None else resumed["log"], encoding="utf-8")
 
     def log(msg: str) -> None:
         print(msg, flush=True)
@@ -328,8 +478,21 @@ def train_egmd(args) -> int:
     val_examples = load_eval_examples(val, cfg, args.val_seconds)
     best_m0, best_thr = -1.0, 0.5
     t_start = time.time()
-    step = 0
-    for epoch in range(1, args.epochs + 1):
+    step, first_epoch = 0, 1
+    if resumed is not None:
+        best_m0, best_thr, step, first_epoch = resumed["best_m0"], resumed["best_thr"], resumed["step"], resumed["epoch"] + 1
+        t_start -= resumed["elapsed"]
+        log(f"続きから: エポック {first_epoch}/{args.epochs} から（{resume_path.name}。ここまでの最良の検証 M0-1 {best_m0:.3f}）")
+        torch.set_rng_state(resumed["rng"])  # 区間を配る順と、dropout。止めずに走らせたときと同じにする
+        if device.startswith("cuda") and resumed["cuda_rng"]:
+            torch.cuda.set_rng_state_all(resumed["cuda_rng"])
+    code = code_digest()
+    if resumed is not None and resumed.get("code") != code:
+        log("注意: 学習の道具のコードが、止まる前と変わっている（続きは、新しいコードで走る）")
+    for epoch in range(first_epoch, args.epochs + 1):
+        if code != code_digest():
+            code = code_digest()
+            log(f"注意: 学習の途中で、道具のコードが変わった（git pull？）。エポック {epoch} から、新しいコードが混ざりうる")
         ds.set_epoch(epoch)
         model.train()
         losses = []
@@ -368,7 +531,8 @@ def train_egmd(args) -> int:
             chosen = ema if best_name == "ema" else model
             torch.save(ckpt, out.with_suffix(".best.pt"))  # 最良エポック（ONNX と同じ重み。微調整の初期値に使う）
             export_onnx(chosen, cfg, classes, out, best_thr,
-                        {"trained_on": "E-GMD (CC BY 4.0)" + (f" + synthetic {args.synthetic_ratio:g}" if args.synthetic_ratio else ""),
+                        {"trained_on": "E-GMD (CC BY 4.0)" + (f" + synthetic {args.synthetic_ratio:g}" if args.synthetic_ratio else "")
+                                       + (f" + StemGMD single hits (CC BY 4.0) {args.sample_kit_ratio:g}" if sample_kit_names else ""),
                          "epochs": epoch, "train_tracks": len(train), "kits": len(kits), "hidden": args.hidden, "layers": args.layers, "pools": args.pools,
                          "delta": not args.no_delta, "weights": best_name, "ema": args.ema,
                          "bleed_files": len(bleed), "bleed_dir": str(args.bleed_dir or ""),  # にじみに使った音の出どころ（製品に入れるモデルは権利の明確な音だけ。R3）
@@ -377,9 +541,27 @@ def train_egmd(args) -> int:
                          # 音の頭の打の正解の読み方: 最初の打からこの長さの間で、ずれが 0 から全部まで付く（`align.shifted_time`。v6 までは、全部の打に足した ＝ この項目が無い）
                          "label_head_ramp_ms": round(EGMD_HEAD_RAMP_SEC * 1000.0, 3),
                          "egmd_note_map": "54=hihat, 56=cymbal",  # E-GMD のタンバリン（54）とカウベル（56）も正解に数えた（v5 までは数えていない）
+                         # 増強の版（v6 までは、この項目が無い ＝ "v6" と同じ）。v7 は、圧縮・リミッターと、最大値を決まった範囲にそろえる（`drumeval.augment`）
+                         "augment": "none" if args.no_augment else args.augment,
+                         # エポックごとに、区間の位置と増強が変わる（`chunk_loader`。v6 までは、ワーカーにエポックの番号が届かず、どのエポックも同じ区間だった ＝ この項目が無い）
+                         "new_chunks_each_epoch": True,
+                         **(augment_meta(args.augment) if args.augment in ("v7", "v7sep") and not args.no_augment else {}),
+                         **({"init_from": Path(args.init_from).name} if args.init_from else {}),
+                         # 生音のキットで鳴らした区間（StemGMD の 1 打ずつの音、CC BY 4.0）。使ったキットの名前と、区間に占める割合
+                         **({"sample_kits": sample_kit_names, "sample_kit_ratio": args.sample_kit_ratio} if sample_kit_names else {}),
                          "val_m0_1": best_m0, "val_scores": {str(k): v for k, v in scores.items()}, "seed": args.seed})
-            model.to(device)
+        why = save_resume(resume_path, {"signature": signature, "code": code, "epoch": epoch, "step": step, "best_m0": float(best_m0), "best_thr": best_thr,
+                                        "elapsed": time.time() - t_start, "log": log_path.read_text(encoding="utf-8"),
+                                        "model": model.state_dict(), "ema": ema.state_dict(),
+                                        "opt": opt.state_dict(), "sched": sched.state_dict(), "rng": torch.get_rng_state(),
+                                        "cuda_rng": torch.cuda.get_rng_state_all() if device.startswith("cuda") else []})
+        if why:
+            print(f"  続きから始めるためのファイルを書けない（学習は続ける）: {resume_path}（{why}）", flush=True)
     log(f"終了。最良の検証 M0-1 {best_m0:.3f}（しきい値 {best_thr}）。モデル: {out}。ログ: {log_path}")
+    try:
+        resume_path.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"途中の学習のファイルを消せない（消してよい）: {resume_path}（{e}）", flush=True)
     return 0
 
 
@@ -470,7 +652,7 @@ def finetune_one(args, songs, holdout_id: str | None, egmd_train, egmd_val, blee
     """`holdout_id` 以外の曲で微調整し、`holdout_id` で前後を測る。返り値: 前後の採点と出力先。"""
     import torch
     import torch.nn.functional as F
-    from torch.utils.data import ConcatDataset, DataLoader
+    from torch.utils.data import ConcatDataset
 
     from drumeval.egmd import EGMDChunks, estimate_offset, load_audio
     from drumeval.stems import StemChunks, song_examples
@@ -535,8 +717,7 @@ def finetune_one(args, songs, holdout_id: str | None, egmd_train, egmd_val, blee
     if egmd_train:
         parts.append(_WithMask(EGMDChunks(egmd_train, cfg, chunk_sec=args.seconds, chunks_per_track=args.chunks_per_track, bleed_files=bleed,
                                           do_augment=not args.no_augment, classes=classes, seed=args.seed, synthetic_ratio=args.synthetic_ratio), len(classes)))
-    dl = DataLoader(ConcatDataset(parts), batch_size=args.batch, shuffle=True, num_workers=args.workers, drop_last=True,
-                    persistent_workers=args.workers > 0)
+    dl = chunk_loader(ConcatDataset(parts), args.batch, args.workers)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     total_steps = max(len(dl) * args.epochs, 1)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=total_steps, pct_start=0.3)
@@ -716,12 +897,24 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-delta", action="store_true", help="対数メルの時間差分のチャンネルを使わない（v4 から既定で使う）")
     ap.add_argument("--val-seconds", type=float, default=30.0)
     ap.add_argument("--no-augment", action="store_true")
+    ap.add_argument("--augment", default="v6", choices=AUGMENTERS,
+                    help="増強の版（E-GMD のとき）。v6: 音量 −12〜+6 dB、EQ、にじみ、雑音、飽和、短い残響。v7: それに、圧縮・リミッターと、最大値を −30〜+6 dBFS にそろえる。"
+                         "v7sep: v7 の、半分の区間で、分離の道具のまねを通す（試し。--bleed-dir が要る。v7 の学習には、使わない）")
+    ap.add_argument("--sample-kits", default=None, metavar="DIR",
+                    help="1 打ずつ録った生音のキットのフォルダ（fetch_stemgmd_single_hits.py が置く data/stemgmd_single_hits）。指定すると、E-GMD の演奏をこの音で鳴らした区間を混ぜる")
+    ap.add_argument("--sample-kit-ratio", type=float, default=0.3, help="生音のキットで鳴らした区間の割合（--sample-kits のとき）")
+    ap.add_argument("--sample-kit-holdout", default=None, help="学習に使わないキットの名前（コンマ区切り。そのキットの曲で、見ていないキットでの精度を測るため）")
+    ap.add_argument("--log-scale", type=float, default=1000.0,
+                    help="対数メルの log(1 + log_scale × メルのパワー) の log_scale（E-GMD のとき。v6 までは 1000、v7 は 1e10。モデルの json の features に書く。"
+                         "何も付けなければ 1000 ＝ v6 までと同じ）")
     ap.add_argument("--synthetic-ratio", type=float, default=0.15, help="E-GMD の区間の代わりに合成音（電子系のキックを含む）を返す割合（E-GMD のとき）")
     # 微調整（実ステムの疑似ラベル）
     ap.add_argument("--finetune-stems", default=None, metavar="DIR",
                     help="評価用ステムのフォルダ（data/stems）。run_eval.py が書いた hits_pseudo.csv（か正解の hits.csv／.mid）のある曲で、"
                          "--init-from のモデルを短く学習し直す。--egmd を併せて渡すと E-GMD の区間も混ぜる（忘れ防止。--max-tracks 本、既定 200）")
-    ap.add_argument("--init-from", default=None, help="初期値のチェックポイント（train_egmd の .best.pt か .pt）。微調整では必須")
+    ap.add_argument("--init-from", default=None,
+                    help="初期値のチェックポイント（train_egmd の .best.pt か .pt）。微調整では必須。--egmd だけのときは、その重みから続けて学習する"
+                         "（製品に入れるモデルの初期値にできるのは、製品に入れられるモデル ＝ v6 から、だけ。json の init_from に名前が残る）")
     ap.add_argument("--init-weights", default="auto", choices=("auto", "raw", "ema"), help="チェックポイントの生の重みか EMA か（auto は学習時に選ばれた方）")
     ap.add_argument("--holdout", default=None, help="評価に回す曲 ID（コンマ区切り）。all なら曲ごとに leave-one-out。省略すると全曲で学習（当てはまりだけ出る）")
     ap.add_argument("--song-ids", default=None, help="微調整に使う曲 ID をコンマ区切りで絞る（省略で全曲）")
@@ -729,7 +922,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seconds", type=float, default=60.0, help="古い hits_pseudo.csv（コメント行なし）の区間の長さ（run_eval.py の既定と同じ）")
     ap.add_argument("--mix-init", type=float, default=0.0,
                     help="微調整の後に初期値の重みを混ぜる割合（0〜1。0.5 で半々）。学習した曲に寄り過ぎるのを抑える（robust fine-tuning）。既定 0")
+    ap.add_argument("--resume", action="store_true",
+                    help="途中で止まった E-GMD の学習を、続きから始める（同じコマンドの終わりに付ける。エポックの終わりごとに <out>.resume.pt を書いてある。"
+                         "止まったエポックは、頭からやり直す。条件が違えば、始めない）")
     args = ap.parse_args(argv)
+    if args.resume and (args.finetune_stems or not args.egmd):
+        print("--resume は、--egmd の学習（微調整でないもの）だけ", file=sys.stderr)
+        return 2
     if args.finetune_stems:
         if not args.init_from:
             print("--finetune-stems には --init-from（初期値の .pt）が要る", file=sys.stderr)
@@ -749,6 +948,9 @@ def main(argv: list[str] | None = None) -> int:
             args.seconds = 8.0
         return finetune_stems(args)
     if args.egmd:
+        if args.augment == "v7sep" and not args.no_augment and not args.bleed_dir:
+            print("--augment v7sep には --bleed-dir（伴奏にする、合成の音のフォルダ）が要る", file=sys.stderr)
+            return 2
         if args.hidden == 48:
             args.hidden = 160
         if args.layers == 1:

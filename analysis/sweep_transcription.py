@@ -16,16 +16,27 @@
 出す表:
 1. 曲ごとの音量（最大値、p95 ＝ 約 10 ms ごとの RMS の上から 5% の値）と、M0-1（そのまま／音量をそろえたとき）。
 2. 入力の条件ごとの F（モデルのしきい値）。条件は、そのまま、一律に下げる（`gain:-12`）、最大値をそろえる（`peak:-15`）、
-   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。
+   p95 をそろえる（`p95:-30`）。`--conditions` で変えられる。終わりの 3 つの列は、(a) 採譜の打のうち、キックと同じ位置のタムの数
+   （`metrics.hits_at_same_position`。正解が要らない。採譜が、1 つの音を、キックとタムの両方として出している疑い。2026-12-25）、(b) 正解のオープンのハイハットの
+   位置に、採譜が出したもの（`metrics.open_hihat_outcomes`。細かい種類のある正解の曲だけ。かっこの中は、そのうち、続けて叩かれる打 ＝ 1 つ前の
+   ハイハットの打もオープンで、1 秒以内。2026-12-25）、(c) 正解のクラッシュ系の位置に、採譜が出したもの（`metrics.crash_outcomes`。
+   細かい種類のある正解の曲だけ。シンバル／ハイハットだけ ＝ 取り違え／どちらも無い ＝ 取りこぼし。2026-12-31）。
+   `squash:0` は、コンプとリミッターを掛けてから、最大値を 0 dBFS に
+   そろえる（録ったままのドラムを、曲から分けたステムの音に寄せる。正解つきの標本で、圧縮した音での崩れ方を見る。2026-12-23）。
 3. しきい値ごとの F（`--sweep-at` の条件ごと。既定は、そのまま・`peak:-15`・`p95:-30`）。
 
 入力の音量をそろえる処理は、モデルの `.json` の `input_level`（最大値をそろえる。`drumeval.infer`）で、プラグインにも入っている
 （2026-12-20）。この道具は、条件を自分で並べて比べるので、json の値には従わない（json の値は、結果の頭に書く）。
+
+`--json` を付けると、表 2 の数（入力の条件ごとの、種類ごとの「正解／出した打／当たり」、M0-1、キックと同じ位置のタム、オープンの
+ハイハットの位置に出たもの、クラッシュ系の位置に出たもの ＝ `crash`）と、曲ごとの音量と長さ（`levels`。2 つのモデルが、同じ音を測ったかを、後から確かめるため）を、JSON にも
+書く（モデルどうしを比べる `model_report.py` が読む。2026-12-27）。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from datetime import date
 from pathlib import Path
@@ -35,15 +46,18 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import transcription_scores  # noqa: E402
+from drumeval.augment import squash  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
 from drumeval.infer import import_onnxruntime, input_gain, level_db, load_meta, model_input_level, parse_input_level, resample_to  # noqa: E402
 from drumeval.labels import M0_CLASSES  # noqa: E402
+from drumeval.metrics import OPEN_HIHAT_RUN_SEC, crash_outcomes, hits_at_same_position, open_hihat_outcomes  # noqa: E402
 from drumeval.stems import read_stem_songs  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
 DEFAULT_CONDITIONS = ("gain:0", "gain:-6", "gain:-12", "gain:-18", "peak:-9", "peak:-12", "peak:-15", "peak:-18", "peak:-21",
                       "p95:-24", "p95:-27", "p95:-30", "p95:-33")
 DEFAULT_SWEEP_AT = ("gain:0", "peak:-15", "p95:-30")
+# `squash:<dBFS>` の条件の圧縮（コンプ ＋ リミッター）の中身は、`drumeval.augment.SQUASH`（`eval_egmd.py --squash` と同じもの）
 
 
 def condition_gain(x: np.ndarray, hop: int, cond: str) -> float:
@@ -55,10 +69,20 @@ def condition_gain(x: np.ndarray, hop: int, cond: str) -> float:
     return input_gain(x, hop, cond)
 
 
+def condition_apply(x: np.ndarray, sr: int, hop: int, cond: str) -> np.ndarray:
+    """条件を掛けた音を返す。`squash:0` は、圧縮（`drumeval.augment.SQUASH`）してから、最大値を 0 dBFS にそろえる。ほかは、係数を掛けるだけ。"""
+    kind, sep, value = cond.partition(":")
+    if kind == "squash" and sep:
+        return squash(x, sr, float(value))
+    return x * condition_gain(x, hop, cond)
+
+
 def condition_name(cond: str) -> str:
     kind, _, value = cond.partition(":")
     if kind == "gain":
         return "そのまま" if float(value) == 0.0 else f"{float(value):+g} dB"
+    if kind == "squash":
+        return f"圧縮して、最大値を {float(value):g} dBFS に"
     return cond
 
 
@@ -69,19 +93,38 @@ class Tally:
         self.classes = classes
         self.pooled = {c: [0, 0, 0] for c in classes}
         self.per_song: list[dict[str, float]] = []  # 曲ごとの {種類: F}（ラベルのある種類だけ）
+        self.per_song_counts: list[dict[str, list[int]]] = []  # 曲ごとの {種類: [正解, 出した打, 当たり]}（ラベルのある種類だけ）
+        self.tom_at_kick = [0, 0]  # キックと同じ位置のタム、タムの打（推定の打だけで数える。正解もラベルも要らない）
+        # 正解のオープンのハイハットの位置に出たもの（`metrics.open_hihat_outcomes`。細かい種類のある正解だけ）
+        self.open_hihat = {"hits": 0, "hihat": 0, "both": 0, "cymbal": 0, "none": 0}
+        self.open_hihat_run = dict(self.open_hihat)  # そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、`OPEN_HIHAT_RUN_SEC` 以内）
+        # 正解のクラッシュ系（crash・splash・china）の位置に出たもの（`metrics.crash_outcomes`。細かい種類のある正解だけ）
+        self.crash = {"hits": 0, "cymbal": 0, "hihat": 0, "none": 0}
 
     def add(self, ref, est, labeled: tuple[str, ...]) -> None:
+        est = list(est)
+        n_at, n_tom = hits_at_same_position(est)
+        self.tom_at_kick[0] += n_at
+        self.tom_at_kick[1] += n_tom
+        for k, n in open_hihat_outcomes(ref, est).items():
+            self.open_hihat[k] += n
+        for k, n in open_hihat_outcomes(ref, est, after_open_sec=OPEN_HIHAT_RUN_SEC).items():
+            self.open_hihat_run[k] += n
+        for k, n in crash_outcomes(ref, est).items():
+            self.crash[k] += n
         st = transcription_scores(ref, est, self.classes)
-        f = {}
+        f, counts = {}, {}
         for c in self.classes:
             if c not in labeled:
                 continue
             f[c] = st[c].f_measure
+            n_hit = int(round(st[c].recall * st[c].n_ref)) if st[c].n_ref and st[c].n_est else 0
             self.pooled[c][0] += st[c].n_ref
             self.pooled[c][1] += st[c].n_est
-            if st[c].n_ref and st[c].n_est:
-                self.pooled[c][2] += int(round(st[c].recall * st[c].n_ref))
+            self.pooled[c][2] += n_hit
+            counts[c] = [st[c].n_ref, st[c].n_est, n_hit]
         self.per_song.append(f)
+        self.per_song_counts.append(counts)
 
     def prf(self, c: str) -> tuple[float, float, float]:
         n_ref, n_est, n_hit = self.pooled[c]
@@ -102,6 +145,36 @@ class Tally:
             out.append(f"{f:.3f}（{p:.2f}／{r:.2f}）" if self.pooled[c][0] or self.pooled[c][1] else "—")
         return out
 
+    def tom_at_kick_cell(self) -> str:
+        n_at, n_tom = self.tom_at_kick
+        return f"{n_at}／{n_tom}" if n_tom else "—"
+
+    def summary(self, song_ids: list[str] | None = None) -> dict:
+        """表 2 の 1 行の数を、JSON に書く形で返す（`--json`。`model_report.py` が読む）。`song_ids`（`add` した順）があれば、曲ごとの数も。"""
+        songs = {}
+        if song_ids is not None:
+            songs = {"songs": {sid: {c: {"ref": n[0], "est": n[1], "hit": n[2]} for c, n in counts.items()}
+                               for sid, counts in zip(song_ids, self.per_song_counts)}}
+        return {**songs, "pooled": {c: {"ref": n[0], "est": n[1], "hit": n[2]} for c, n in self.pooled.items()},
+                "f": {c: self.prf(c)[2] for c in self.classes},
+                "m0_pooled": self.m0_pooled(),
+                "m0_per_song_mean": float(np.nanmean(self.m0_per_song())) if self.per_song else float("nan"),
+                "tom_at_kick": {"at_kick": self.tom_at_kick[0], "hits": self.tom_at_kick[1]},
+                "open_hihat": dict(self.open_hihat), "open_hihat_run": dict(self.open_hihat_run), "crash": dict(self.crash)}
+
+    def open_hihat_cell(self) -> str:
+        """「ハイハットだけ／両方／シンバルだけ／無い」。続けて叩かれる打があれば、その分を、かっこの中に。数える打が無ければ「—」。"""
+        def text(oh: dict[str, int]) -> str:
+            return f"{oh['hihat']}／{oh['both']}／{oh['cymbal']}／{oh['none']}"
+
+        if not self.open_hihat["hits"]:
+            return "—"
+        return text(self.open_hihat) + (f"（{text(self.open_hihat_run)}）" if self.open_hihat_run["hits"] else "")
+
+    def crash_cell(self) -> str:
+        """「シンバル／ハイハットだけ／どちらも無い」。数える打が無ければ「—」。"""
+        return f"{self.crash['cymbal']}／{self.crash['hihat']}／{self.crash['none']}" if self.crash["hits"] else "—"
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -111,8 +184,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-seconds", type=float, default=60.0, help="1 曲で使う長さ（秒）")
     ap.add_argument("--only", default=None, help="曲 ID をコンマ区切りで指定すると、その曲だけ測る（例: a01,a07）")
     ap.add_argument("--conditions", default=",".join(DEFAULT_CONDITIONS),
-                    help="表 2 の入力の条件（コンマ区切り）。gain:-12 = 一律に 12 dB 下げる、peak:-15 = 最大値を −15 dBFS に、p95:-30 = p95 を −30 dBFS に")
+                    help="表 2 の入力の条件（コンマ区切り）。gain:-12 = 一律に 12 dB 下げる、peak:-15 = 最大値を −15 dBFS に、p95:-30 = p95 を −30 dBFS に、"
+                         "squash:0 = 圧縮（コンプ ＋ リミッター）してから、最大値を 0 dBFS に")
     ap.add_argument("--sweep-at", default=",".join(DEFAULT_SWEEP_AT), help="表 3（しきい値ごとの F）を出す入力の条件（コンマ区切り）")
+    ap.add_argument("--json", default=None, help="表 2 の数（入力の条件ごと）を、JSON でも書く先（model_report.py が読む）")
     args = ap.parse_args(argv)
 
     conditions = [c.strip() for c in args.conditions.split(",") if c.strip()]
@@ -121,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
         conditions.insert(0, "gain:0")  # 「そのまま」は、いつも出す（比べる相手）
     try:
         for c in (*conditions, *sweep_at):
-            condition_gain(np.ones(4), 2, c)
+            condition_apply(np.ones(4), 100, 2, c)
     except ValueError as e:
         print(f"条件の書き方が違う: {e}", file=sys.stderr)
         return 2
@@ -150,7 +225,7 @@ def main(argv: list[str] | None = None) -> int:
         audio.append(np.asarray(resample_to(x, sr, cfg.sr), dtype=np.float64))
 
     def probabilities(cond: str) -> list[np.ndarray]:
-        return [sess.run(None, {in_name: log_mel(x * condition_gain(x, cfg.hop, cond), cfg)[None]})[0][0] for x in audio]
+        return [sess.run(None, {in_name: log_mel(condition_apply(x, cfg.sr, cfg.hop, cond), cfg)[None]})[0][0] for x in audio]
 
     def tally(probs: list[np.ndarray], threshold) -> Tally:
         t = Tally(classes)
@@ -182,22 +257,39 @@ def main(argv: list[str] | None = None) -> int:
               "| 曲 | 正解 | 最大値（dBFS） | p95（dBFS） | RMS（dBFS） | " + " | ".join(f"M0-1（{condition_name(c)}）" for c in show) + " |",
               "|---|---|---|---|---|" + "---|" * len(show)]
     peaks, p95s = [], []
+    levels: dict[str, dict[str, float]] = {}  # 曲ごとの音量と長さ（`--json`。同じ音を測ったかを、後から確かめられるように）
     for i, (s, x) in enumerate(zip(songs, audio)):
         peak, p95 = level_db(x, cfg.hop, "peak"), level_db(x, cfg.hop, "p95")
         rms = 10.0 * np.log10(max(float(np.mean(x**2)), 1e-30))
         peaks.append(peak)
         p95s.append(p95)
+        levels[s.song_id] = {"peak_db": round(float(peak), 2), "p95_db": round(float(p95), 2), "rms_db": round(float(rms), 2),
+                             "seconds": round(x.size / cfg.sr, 3)}
         lines.append(f"| {s.song_id} | {'正解' if s.truth == 'hits' else '疑似正解'} | {peak:.1f} | {p95:.1f} | {rms:.1f} | "
                      + " | ".join(f"{per_song[c][i]:.3f}" for c in show) + " |")
     lines += ["", f"- 最大値の中央 {np.median(peaks):.1f} dBFS（{min(peaks):.1f}〜{max(peaks):.1f}）、p95 の中央 {np.median(p95s):.1f} dBFS（{min(p95s):.1f}〜{max(p95s):.1f}）", ""]
 
     # 2. 入力の条件ごとの F
     lines += ["## 2. 入力の音量ごとの F（モデルのしきい値）", "",
-              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 |", "|---|" + "---|" * (len(classes) + 2)]
+              "| 入力 | " + " | ".join(classes) + " | M0-1 | 曲ごとの M0-1 の平均 | キックと同じ位置のタム／タムの打 | オープンのハイハットの位置（ハイハットだけ／両方／シンバルだけ／無い。かっこの中は、続けて叩かれる打） | クラッシュ系の位置（シンバル／ハイハットだけ／どちらも無い） |", "|---|" + "---|" * (len(classes) + 5)]
     for cond in conditions:
         t = at_model[cond]
-        lines.append(f"| {condition_name(cond)} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} | {np.nanmean(t.m0_per_song()):.3f} |")
-    lines += ["", "- 数えた正解の打: " + "、".join(f"{c} {at_model['gain:0'].pooled[c][0]}" for c in classes), ""]
+        lines.append(f"| {condition_name(cond)} | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} | {np.nanmean(t.m0_per_song()):.3f} | {t.tom_at_kick_cell()} | {t.open_hihat_cell()} | {t.crash_cell()} |")
+    lines += ["", "- 数えた正解の打: " + "、".join(f"{c} {at_model['gain:0'].pooled[c][0]}" for c in classes),
+              "- 「キックと同じ位置のタム」は、採譜の打のうち、キックの打と同じ位置（30 ms 以内）にあるタムの数（全部の曲の合計。打点だけで数える ＝ 正解が要らない。"
+              "疑似正解の曲でも、全部の打を数える）。本物の演奏では、少ない（E-GMD の正解で、タムが 5 打以上の演奏の 9 割が、タムの 36% 以下）。"
+              "多いときは、採譜が、1 つの音を、キックとタムの両方として出している疑いがある（音の大きいステムで出やすい ＝ 入力の音量で、数が変わるかを見る。"
+              "`docs/phase0/結果/2026-12-25_打の強さの正しさ.md` の 16）",
+              "- 「オープンのハイハットの位置」は、正解のオープンのハイハットの位置（50 ms 以内）に、採譜が出したもの（全部の曲の合計。"
+              "ハイハットだけ／ハイハットとシンバルの両方／シンバルだけ／どちらも無い。正解に、シンバルが同じ位置にある打は、数えない。"
+              "正解に、細かい種類のある曲だけ ＝ 疑似正解の曲は、入らない）。シンバルが出ると、書き出した MIDI では、その位置に、シンバルの"
+              "ノートがある。v6 は、生音のキットで出す。かっこの中は、そのうち、続けて叩かれる打（1 つ前のハイハットの打もオープンで、"
+              f"{OPEN_HIHAT_RUN_SEC:g} 秒以内 ＝ オープンで刻む所。v6 は、E-GMD の録音では、ほとんどを、ハイハットとして出す）"
+              "（`docs/phase0/結果/2026-12-25_パート分けの調べ_打の音の行き先と直せる範囲.md` の 10.4）",
+              "- 「クラッシュ系の位置」は、正解のクラッシュ系の打（crash・splash・china）の位置（50 ms 以内）に、採譜が出したもの（全部の曲の合計。"
+              "シンバル／ハイハットだけ ＝ 取り違え／どちらも無い ＝ 取りこぼし。正解のハイハットも同じ位置にある打は、取り違えに数えない。正解に、細かい種類の"
+              "ある曲だけ）。2 つ目と 3 つ目は、音量としきい値の置き方でも動くので、cymbal の適合率（余分）と、合わせて読む"
+              "（`docs/phase0/結果/2026-12-31_シンバルの取りこぼし_クラウドの標本での測定.md`）", ""]
 
     # 3. しきい値ごとの F
     lines += ["## 3. しきい値ごとの F", ""]
@@ -214,6 +306,15 @@ def main(argv: list[str] | None = None) -> int:
         t = tally(probs[cond], thr)
         lines.append("| モデルの値 | " + " | ".join(t.cells()) + f" | {t.m0_pooled():.3f} |")
         lines += ["", "- F が最も高いしきい値: " + "、".join(f"{c} {best[c][1]:g}（{best[c][0]:.3f}）" for c in classes), ""]
+
+    if args.json:
+        summary = {"model": Path(args.model).stem, "stems_dir": str(stems_dir), "n_songs": len(songs), "n_true": n_true,
+                   "max_seconds": args.max_seconds, "classes": list(classes), "thresholds": {c: float(thr_of(c)) for c in classes},
+                   "input_level": str(model_level) if model_level else None, "levels": levels,
+                   "conditions": {cond: {"name": condition_name(cond), **at_model[cond].summary([s.song_id for s in songs])} for cond in conditions}}
+        Path(args.json).parent.mkdir(parents=True, exist_ok=True)
+        Path(args.json).write_text(json.dumps(summary, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+        print(f"書き出した: {args.json}", file=sys.stderr)
 
     text = "\n".join(lines) + "\n"
     if args.out:

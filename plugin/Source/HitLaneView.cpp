@@ -325,6 +325,24 @@ namespace drum
 
     void HitLaneView::applyEdit (const std::function<int (Transcription&)>& edit)
     {
+        // 手直しは、ここで表示している一覧（hits）の番号で作ってある。その一覧は、最後に refresh か、この関数が写したもの。その後で、
+        // 打点が、外から入れ替わっていたら（ホストが状態を渡した、解析が終わって、できたキットを読み込んだ。画面の次の更新 ＝ タイマー
+        // の前）、番号は、もう無い一覧のもの ＝ そのまま送ると、入れ替わった一覧の、別の打を、動かす・消す。その手直しは、送らずに
+        // 捨てて、表示を合わせ直す（選んでいた打は、refresh が探し直す）。なぞっている途中なら、なぞるのも、そこで終える
+        const auto& now = processor.transcription();
+        if (now.revision() != seenHitsRevision || hits != now.hits())
+        {
+            if (dragMode == DragMode::hit)
+            {
+                if (dragMoved)
+                    processor.endHitGesture();
+                dragMode = DragMode::none;
+                dragMoved = false;
+            }
+            refresh();
+            return;
+        }
+
         int newSelected = selected;
         processor.editHits ([&newSelected, &edit] (Transcription& t) { newSelected = edit (t); });
 

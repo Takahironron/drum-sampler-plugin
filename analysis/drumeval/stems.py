@@ -258,7 +258,7 @@ class StemChunks:
     def __getitem__(self, i: int):
         import torch
 
-        rng = np.random.default_rng((self.seed * 1_000_003 + self.epoch * 7_919 + 104_729 + i) % (2**32))
+        rng = np.random.default_rng([self.seed, self.epoch, i, 1])  # 最後の 1 は、E-GMD の区間（drumeval.egmd）と違う並びにするため
         song = self.songs[i % len(self.songs)]
         full = self.audio_of(song)
         n = int(self.chunk_sec * self.cfg.sr)

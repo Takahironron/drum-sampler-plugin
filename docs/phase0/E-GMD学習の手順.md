@@ -87,6 +87,75 @@ python analysis\egmd_offsets.py D:\data\e-gmd-v1.0.0
 
 ## 3. 学習
 
+### v7（2026-12-23 に準備。2026-12-31 に、Takahiro の PC で学習した: 5.9 時間、学習の中の検証 0.932）
+
+**いまの状態（2026-12-31）**: 学習、しきい値の選び直し、置き場、クラウドの標本での v6 との比べ、Python と C++ の一致は、済（`結果/2026-12-31_採譜v7_クラウドの標本での比べ.md`。v6 より良い。心配していた、オープンで刻む所の崩れと、余分なタムは、無い。クラッシュがハイハットとして出る打は、増えた ＝ シンバルのしきい値 0.6 が候補）。まだなのは、PC での E-GMD の test の採点と、区分 A、聞き比べ。下は、次のモデルを学習するときのために残す。
+
+```
+git pull
+python analysis\fetch_stemgmd_single_hits.py
+python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir data\bleed_synth --augment v7 --log-scale 1e10 --sample-kits data\stemgmd_single_hits --sample-kit-holdout bluebird,brooklyn --out analysis\models\crnn_egmd_v7.onnx
+```
+
+- **1 行目の `git pull` を、必ず先に**: 2026-12-31 に、学習の道具の不具合を直した。重みの移動平均（EMA）が、途中のエポックで最良になると、GPU では、次のエポックの最初で、学習が止まる形だった（書き出しのときに、EMA を CPU に移して、戻していなかった。v6 までの学習では、たまたま、起きていない ＝ v6 は、最後の 16 エポック目で、EMA が、最良に 0.002 まで近づいていた）。GPU での確かめは、クラウドではできない（CPU で、重みを移さないことと、直す前と後で、同じ学習の重みが、同じになることを確かめた）。
+- 2 行目（初回だけ、数分）: StemGMD（CC BY 4.0）の「1 打ずつの音」（生音のキット 10 種 × 9 パート × 強さ 10 段。zip 0.2 GB、展開して 1 GB）を、`data\stemgmd_single_hits\` に取ってくる。学習データにだけ使う（音を製品に入れない。コミットしない。`ライセンス一覧.md` の 4a）。にじみの合成音（`data\bleed_synth`）は、v6 のときに作ったものを、そのまま使う（無ければ、v6 の 1 行目で作る）。
+- 3 行目が学習。v6 との違いは 5 つ（1〜3 は、区分 A のような「曲から分けたステム」に寄せるため。クラウドの小さい学習で、1 つずつ効き方を確かめて決めた。測ったことは `結果/2026-12-23_採譜v7の準備_圧縮した音と対数メルの床と生音のキット.md`。決めたことは、その 8 節）:
+  1. **対数メルの床を 70 dB 下げる**（`--log-scale 1e10`）。v6 までの `log(1 + 1000 × パワー)` は、E-GMD の小さい音では、打の 7〜9 割が「ほぼパワーに比例する」区間に入っていて、音量で入力の桁が変わっていた。1e6（30 dB）では足りない: 最大値が −12 dBFS より小さい音で、ハイハットを落とす（同じ記録の 6.6）。1e8 と 1e10 は、種を変えて 2 回ずつ比べて、1e10 にした（E-GMD の中と、小さい音で上がる。弱くなる条件は、見つからなかった。16 bit の丸めの誤差が入力に出始めるので、これより下げない。同じ記録の 6.8）。**2026-12-23 の最初の版の手順には、`--log-scale 1e8` と書いてあった。1e10 が正しい**。
+  2. **増強に、コンプ・リミッター・長い残響・広い音量を足す**（`--augment v7`）。最後に、最大値を −30〜+6 dBFS の中の値にそろえる。v6 は、圧縮して音量を上げた音で、大きく崩れる（生音の標本で 0.911 → 0.734）。
+  3. **生音のキットで鳴らした区間を 3 割混ぜる**（`--sample-kits`。割合の既定が 0.3）。E-GMD の演奏（MIDI）を、1 打ずつの音で鳴らす。v6 は、生音のキットの音で、タムとキックを余分に出す。`--sample-kit-holdout bluebird,brooklyn` の 2 キットは、学習に使わない（この 2 キットで、「見ていないキット」での精度を測るため。下の `--sample-kit` の採点と、クラウドにある StemGMD の標本）。
+  4. **頭の打の正解**（2.5 節の最後の項目。`git pull` してあれば自動。モデルの `.json` に `label_head_ramp_ms` が残る）。
+  5. **エポックごとに、区間の位置と増強を引き直す**（不具合の直し。`git pull` してあれば自動。`.json` に `new_chunks_each_epoch` が残る）。v6 までの学習は、ワーカーにエポックの番号が届かず、最初のエポックと同じ 16,000 個の区間を、同じ増強のまま、16 回見ていた（同じ記録の 5）。直した後は、エポックの初めに、ワーカーの立ち上げと、生音のキットの読み込みの分（数十秒）だけ待つ。
+- **`--augment` は、`v7` のまま**（道具には、`v7sep` ＝ 分離の道具のまねを足す試し、もある。2026-12-31。v7 の学習には、使わない。本番の v7 で、区分 A の a10 のように、金物の刻みがハイハットとして出る形が残ったら、次に試す候補。`結果/2026-12-31_シンバルの取りこぼし_クラウドの標本での測定.md` の 7）。
+- 学習の最初に、次の行が出ることを確かめる: 「生音のキット: 8 種（detroit_garage、east_bay、…）を、区間の 0.3 に使う。使わないキット: bluebird、brooklyn」。ログ（`.log.txt`）の 1 行目に「増強 v7、対数メルの log_scale 1e+10、…、生音のキット 8 種 × 0.3」。
+- **途中で止まったら**（PC の再起動、停電など。2026-12-31 から）: 3 行目と同じコマンドの終わりに、`--resume` を付けて、もう一度走らせる。最後に終わったエポックの次から続く（エポックの終わりごとに `analysis\models\crnn_egmd_v7.resume.pt` を書いてある。止まったエポックは、頭からやり直し。学習が終わると、このファイルは消える）。条件が違うと、始めずに、違う所が出る。付けずに始めたときも、途中の学習があれば、最初に知らせが出る（そのまま走らせると、最初からになる）。寝ている間に走らせるときは、Windows のスリープと、自動の再起動（Windows Update）が入らないようにしておく。
+- **学習が走っている間（止まったら、`--resume` で最後まで終わるまで）は、このフォルダで `git pull` をしない**: Windows では、エポックごとに作り直すワーカーが、コードをファイルから読み直す ＝ 途中から、新しいコードの混ざった学習になる（Windows と同じ始め方 ＝ spawn で、確かめた）。してしまったときは、ログに「注意: 学習の途中で、道具のコードが変わった」が出る。
+- それ以外の設定（8,000 本、16 エポック、GRU 160 × 2 層、EMA、合成音 15% など）は v6 と同じ。時間も、ほぼ同じ見込み（v6 は約 6 時間。増強と、1 打ずつの音で鳴らす処理は、1 区間あたり 10〜20 ms 増えるだけ ＝ クラウドの CPU で測った値。エポックの変わり目の待ちは、16 エポックで 10 分ほど。ワーカーごとに、キットの音が 0.2 GB ほどメモリに載る）。
+- **寝ている間に、採点と置き場まで、続けて走らせるとき**（2026-12-31）: 上の 3 行目の代わりに、次のかたまりを、そのまま貼る。学習が最後まで終わったとき（続きから始めるためのファイル `crnn_egmd_v7.resume.pt` が、消えているとき）だけ、続きが走る ＝ 途中で止まった学習の、途中のモデルを、採点したり、置き場に置いたりしない（止まっていたら、`--resume` を付けて続きから。最後まで終わったら、下の「終わったら」の行を打つ）。PowerShell での動きは、クラウドでは試せていない（うまく続かなくても、学習したモデルは残る）。**2026-12-31 の朝の版は、終了コード（`$LASTEXITCODE`）が 0 のときだけ続ける書き方で、PC では、学習が最後まで終わったのに、続きが走らなかった**（道具は 0 を返す作りなので、Python が閉じるときの終了コードが、0 でなかった、と読んだ。値は、見ていない）＝ 終了コードでは、見ない。朝、画面に出た結果と、`data\results\v7_run_eval.md` を渡してもらえれば、読む。
+  ```
+  python analysis\train_transcriber.py --egmd D:\data\e-gmd-v1.0.0 --bleed-dir data\bleed_synth --augment v7 --log-scale 1e10 --sample-kits data\stemgmd_single_hits --sample-kit-holdout bluebird,brooklyn --out analysis\models\crnn_egmd_v7.onnx
+  if ((Test-Path analysis\models\crnn_egmd_v7.onnx) -and -not (Test-Path analysis\models\crnn_egmd_v7.resume.pt)) {
+    python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split validation --max-tracks 160 --write-thresholds
+    python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --by-kit --worst 10 --diagnose --sweep
+    python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --seconds 60 --sample-kit bluebird,brooklyn
+    python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --seconds 60 --sample-kit bluebird,brooklyn --squash
+    python analysis\put_model.py crnn_egmd_v7
+    python analysis\run_eval.py data\stems --model analysis\models\crnn_egmd_v7.onnx --parts nmfd --render --tag v7 --save-kit kit_v7 --out data\results\v7_run_eval.md
+  }
+  ```
+- 終わったら、4 節と同じ手順（名前を `crnn_egmd_v7` に変える）:
+  ```
+  python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split validation --max-tracks 160 --write-thresholds
+  python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --by-kit --worst 10 --diagnose --sweep
+  python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --seconds 60 --sample-kit bluebird,brooklyn
+  python analysis\eval_egmd.py analysis\models\crnn_egmd_v7.onnx D:\data\e-gmd-v1.0.0 --split test --max-tracks 60 --seconds 60 --sample-kit bluebird,brooklyn --squash
+  python analysis\put_model.py crnn_egmd_v7
+  python analysis\run_eval.py data\stems --model analysis\models\crnn_egmd_v7.onnx --parts nmfd --render --tag v7 --save-kit kit_v7 --out data\results\YYYY-MM-DD_v7.md
+  ```
+  3〜4 行目（2026-12-23 に足した選択肢）は、E-GMD の test の演奏（MIDI）を、学習に使っていない生音のキット（bluebird、brooklyn）で鳴らして採点する。正解は、MIDI の時刻そのもの。`--squash` は、圧縮して、最大値を 0 dBFS に上げてから採譜する（区分 A のステムに近い音）。**同じ 2 行を、v6（`analysis\models\crnn_egmd_v6.onnx`）でも走らせて、並べる**（クラウドの一部では、v6 は、演奏 28 本のときに 0.892 と 0.750 ＝ 2026-12-23。フォルダにある test の演奏が 44 本に増えた後は、0.874 と 0.743 ＝ 2026-12-27。**使う演奏が違えば、数は変わる ＝ v6 と v7 は、同じフォルダで、同じ打ち方で測って、並べる**）。
+  比べる相手は v6（test の 58 本で、打をまとめた値 0.936、曲ごとの平均 0.887。区分 A は `--tag v6` の回）。**区分 A は、距離の平均だけで決めない**: まとめの「打をまとめた数」（スネアとキックの当たり）と、聞き比べ（`rerender_midi_v7.wav` と `rerender_midi_v6.wav` を、`original_cut.wav` と）で決める。
+  **ハイハットの「余分」の数も、v6 と比べる**: クラウドで、標本に合成の伴奏を混ぜて、分離の道具で分け直した音では、試しのモデルのハイハットは、当たりも余分も増えた（余分が v6 の 1.3〜2.5 倍。同じ記録の 6.9）。余分なハイハットが気になるときは、学習し直す前に、しきい値を上げた回を足して、聞き比べる（最後の行に `--thresholds hihat=0.9 --tag v7h --save-kit kit_v7h` を付けて、もう 1 回）。
+  **キックとタムの取り違えも、v6 と比べる**（2026-12-25）: v6 は、音の大きい、生音のキットのステムで、1 つの音を、キックとタムの両方として出すことがある（キックの位置に、元に無いタム。タムの位置に、元に無いキック）。区分 A の結果のまとめの「キックと同じ位置のタム」の行（打点だけで数える ＝ 正解が要らない）と、「MIDI にする打の、打をまとめた数」のタムの余分を、v6 の回（`--tag v6k`）と並べる。割合の高い曲は、キックの位置で、タムが鳴っているかを聞く（`結果/2026-12-25_打の強さの正しさ.md` の 16）。
+  **オープンのハイハットも、v6 と比べる**（2026-12-25。クラウドでも測れる ＝ 置き場に置いた後なら、PC で打たなくてよい）: (1) オープンのハイハットの位置に、シンバルが出ていないか（`sweep_transcription.py` の表 2 の「オープンのハイハットの位置」の列。順は、ハイハットだけ／両方／シンバルだけ／無い。v6 は、StemGMD の 12 曲で 35／6／4／5。「両方」が多ければ、学習し直す前に、シンバルのしきい値を試す ＝ `--thresholds cymbal=0.7`）。(2) **オープンで刻む所が、崩れていないか**（続けて叩かれるオープンのハイハット。同じ列の、かっこの中）。ふつうの標本には、この打が、ほとんど無いので、E-GMD の test の、オープンで刻む 4 つの演奏 × 3 キットを取って、測る:
+  ```
+  python analysis\fetch_egmd_sample.py --ids drummer8/session1/8,drummer7/session3/132,drummer7/session3/133,drummer9/session1/7 --kits "Acoustic Kit,Classic Rock,Jazz Funk" --out data\egmd_openhat_src --stems-out data\egmd_openhat
+  python analysis\sweep_transcription.py analysis\models\crnn_egmd_v7.onnx data\egmd_openhat --conditions gain:0,peak:-15,squash:0 --out data\results\YYYY-MM-DD_v7_openhat.md
+  ```
+  v6 は、174 打のうち、ハイハットだけが、そのままの音で 163（163／1／0／10）、圧縮して音量を上げた音（表の「圧縮して、最大値を 0 dBFS に」の行）で 54（54／8／23／89 ＝ v6 は、圧縮した音で、ここが崩れる）。v7 は、どちらでも、ハイハットが出ることを期待する。クラウドで、v7 の条件で試しに学習した小さいモデルは、6〜31 だったが、これは、小さい学習に使ったデータに、この叩き方が無かったため（足して学習すると、出る。v7 の増強のせいではない ＝ v7 の条件は、変えていない。`結果/2026-12-25_パート分けの調べ_打の音の行き先と直せる範囲.md` の 12 節）。**本物の v7 で、ここが崩れていたら、v7 を使う前に、知らせてください。**
+  **クラッシュの取りこぼしと、ハイハットとの取り違えも、v6 と比べる**（2026-12-31。クラウドで測る ＝ 置き場に置いた後なら、PC で打たなくてよい）: 正解のクラッシュ系の打の位置に、採譜が、シンバル／ハイハットだけ／どちらも無い、のどれを出したか（`sweep_transcription.py` の表 2 の最後の列、`run_eval.py` のまとめの行）。標本は、E-GMD の test の演奏を、学習に使っていない生音のキットで鳴らした、クラッシュの多い 36 曲（`data/egmd_crash`。作り方は `評価用ステム一覧.md`）と、それを分け直したステム。v6 は、190 打のうち、きれいな音で 158／3／29、圧縮して音量を上げた音で 84／2／104、分け直したステムで 58／41／91、それを圧縮した音で 49／19／122。クラウドで、v7 の条件で試しに学習した小さいモデルは、分け直したステムで、「どちらも無い」が減るかわりに、「ハイハットだけ」が 1.5〜2.6 倍に増えた（`結果/2026-12-31_シンバルの取りこぼし_クラウドの標本での測定.md`。**シンバルを正しく拾うほど、MIDI だけの距離は悪くなりうる** ＝ 距離が v6 より悪くても、それだけで退けない。同じ記録の 9.1）＝ 本物の v7 でも、**「ハイハットだけ」が、v6 より増えていないか**を見る（区分 A の a10 の「一番伸びのあるシンバルが、ハイハットとして分離されている」と、同じ形）。
+  **置き場に置いた後の、クラウドでの v6 との比べは、1 つのコマンドにまとめてある**（2026-12-27。`analysis/model_report.py`。PC で打たなくてよい ＝ `put_model.py` で置いたら、知らせてください）: この節の、クラウドで測れる数（上の、オープンのハイハットの (1) と (2)、下の段落の、生音の標本・分け直したステム・製品の経路の数、3〜4 行目と同じ、生音のキットで鳴らした採点）を、まとめて走らせて、どの数にも、v6 の数を、かっこの中に並べた、1 つの表（作業フォルダの `report.md`）にする:
+  ```
+  python analysis/model_report.py <置き場>/crnn_egmd_v6.onnx --work data/results/model_report_v6 --egmd <E-GMD のフォルダ>
+  python analysis/model_report.py <置き場>/crnn_egmd_v7.onnx --work data/results/model_report_v7 --baseline data/results/model_report_v6 --egmd <E-GMD のフォルダ>
+  ```
+  v6 では、走らせてあり（クラウドの 4 コアで、17 分ほど。ほとんどが、製品の経路の 2 つ）、表の数は、この節と、これまでの記録の v6 の数と、合った（`結果/2026-12-27_採譜モデルの比べ_v6の表.md` ＝ 突き合わせと、v6 の表そのもの）。**v7 を測るときは、v6 も、そのときの標本と、そのときの E-GMD のフォルダで、走らせ直す**（作業フォルダは、コミットしない。標本や、E-GMD のフォルダの中身が、相手と違えば、表の頭に出る ＝ その行は、比べない）。表は、クラウドの標本での数で、区分 A の結果と、聞き比べの代わりには、ならない（上の最後の行の `run_eval.py data\stems …` と、聞き比べは、PC で）。
+  置き場に置いた後は、クラウドで、生音の標本（見ていないキットの曲、圧縮した音）と、分け直したステム（`analysis/make_separated_stems.py` で作った音。v6 と、同じ音で比べる）も測る。StemGMD の標本（`run_eval.py data/stemgmd_stems … --parts nmfd`）では、タムの余分（v6 は、12 曲で 36 打。正解のタムは 1 打）、キックの「強さの外れた打」（v6 は 36／19／729）、「キックと同じ位置のタム」（v6 は 34／36）を、v6 と比べる（同じ記録の 12）。分け直したステムでも、「強さの外れた打」を比べる（`python analysis/make_separated_stems.py data/stemgmd_stems data/sep/stemgmd_master --master --no-separate` で、本当のパート別の音を足してから、`run_eval.py data/sep/stemgmd_master … --parts nmfd`。v6 は、12 曲で、キック 75／23／723、スネア 26／15／483、ハイハット 480／284／911。スネアとハイハットは、比べた打の数も見る ＝ 当たりが増えると、弱い打が入って、割合は上がりうる。同じ記録の 17）。
+- **プラグインで v7 を使う前に、Python と C++ の解析の全体が、v7 でも一致することを確かめる**（2026-12-27。`analysis/pipeline_parity.py real`）: CI の一致の検査が通すのは、合成音で学習した小さいモデルと、合成のステムだけ。v6 は、クラウドの標本の 122 本で、Python と C++ の結果が、全部一致した（`結果/2026-12-27_本物のモデルでの一致と解析の時間.md`）。v7 は、対数メルの式の中の定数（json の `log_scale`）が変わるので、あらためて通す。**置き場に置いた後なら、クラウドで走らせる**（PC で打たなくてよい）。PC でやるなら（区分 A のステムで。手元でビルドした `AnalyzeStem.exe` が要る）:
+  ```
+  python analysis\pipeline_parity.py real data\results\parity_v7 --tool build\AnalyzeStem_artefacts\Release\AnalyzeStem.exe --model analysis\models\crnn_egmd_v7.onnx --stems-dir data\stems
+  ```
+  最後の行が「…: 一致」で、終了コードが 0 なら、よい（「不一致」のときは、食い違ったステムの分が、作業フォルダに残る ＝ 行ごとに、何が違ったかが出るので、貼ってください）。
+- **v7 のモデルは、2026-12-23 より前にビルドしたプラグインでは、正しく動かない**（古いプラグインは、json の `features.log_scale` を読まないので、対数メルが合わない。エラーにもならない）。DAW で v7 を選ぶ前に、`git pull` して、プラグインをビルドし直す。Python の道具は、`git pull` だけでよい。v6 は、新しいプラグインでも、今まで通りに動く。
+
 ### v6（製品に入れるモデル。2026-11-16 から）
 
 ```

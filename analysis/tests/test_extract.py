@@ -163,6 +163,72 @@ def test_segment_limit_is_longer_for_cymbals():
     assert np.sum(short[int(3.0 * sr) : int(4.9 * sr)] ** 2) < 0.2 * np.sum(cym[int(3.0 * sr) : int(4.9 * sr)] ** 2)
 
 
+def test_level_tail_hits_counts_hits_whose_level_comes_from_the_next_attack():
+    """`level_tail_hits`（正解の要らない数）: 打の大きさを測る区間の終わり（次の打の立ち上がりの頭）を切ると、大きさが 3 dB を超えて
+    下がる打を、種類ごとに数える。次の打で終わらない区間の打（最後の打、次の打が遠い打）は、下がらない。"""
+    from drumeval.extract import LEVEL_TAIL_DB, LEVEL_TAIL_TRIM_SEC, SAMPLE_LEAD_SEC, level_tail_hits
+
+    assert LEVEL_TAIL_TRIM_SEC == 2 * SAMPLE_LEAD_SEC and LEVEL_TAIL_DB == 3.0  # キットの音の切り出しの終わりと、同じ長さ
+    sr = 8000
+    x = np.zeros(sr * 4)
+
+    def burst(at_sec: float, amp: float, lead_sec: float = 0.0) -> None:  # `lead_sec` だけ、打点より前から鳴り始める音
+        a = int(round((at_sec - lead_sec) * sr))
+        n = int(0.05 * sr)
+        x[a : a + n] += amp * np.exp(-np.arange(n) / (0.01 * sr))
+
+    burst(0.5, 0.05)  # 弱い打（ゴーストノート）
+    burst(0.7, 1.0, 0.002)  # 強い打。音は、打点の 2 ms 前から立ち上がる ＝ 弱い打の区間の終わりに、頭が入る（26 dB 大きい）
+    burst(1.0, 0.8, 0.002)  # 前の打と、ほぼ同じ大きさの打（頭が入っても、3 dB を超えては、変わらない）
+    burst(3.0, 0.5)  # 離れた打
+    hits = [Hit(0.5, "snare", 30), Hit(0.7, "snare", 120), Hit(1.0, "snare", 110), Hit(3.0, "snare", 100), Hit(1.5, "kick", 100)]
+    parts = {"snare": (x, sr), "kick": (np.full(sr * 4, 0.3), sr)}
+    assert level_tail_hits(parts, hits) == {"snare": (1, 4), "kick": (0, 1)}
+    assert level_tail_hits(parts, hits, drop_db=30.0)["snare"] == (0, 4)  # 26 dB の差は、30 dB のしきい値では、数えない
+    assert level_tail_hits(parts, hits, trim_sec=0.001)["snare"] == (0, 4)  # 1 ms だけ切っても、2 ms 前からの頭は、残る
+    assert level_tail_hits({"snare": (x, sr)}, hits) == {"snare": (1, 4)}  # パートの音の無い種類は、数えない
+    assert level_tail_hits(parts, []) == {}
+
+
+def test_hit_segments_end_trim_keeps_the_next_attack_out_of_a_weak_hit():
+    """`end_trim_sec`（試し）: 次の打で終わる区間を、次の打点の手前で切る。次の強い打の立ち上がりが、弱い打の区間の終わりに
+    入って、弱い打が、強い打の頭の大きさで測られるのを防ぐ。既定（0）は、いまのまま。"""
+    from drumeval.extract import hit_segments_from_parts, max_len_for
+
+    sr = 8000
+    x = np.zeros(sr * 4)
+
+    def burst(at_sec: float, amp: float, lead_sec: float = 0.0) -> None:  # `lead_sec` だけ、打点より前から鳴り始める音
+        a = int(round((at_sec - lead_sec) * sr))
+        n = int(0.05 * sr)
+        x[a : a + n] += amp * np.exp(-np.arange(n) / (0.01 * sr))
+
+    burst(0.5, 0.05)  # 弱い打（ゴーストノート）
+    burst(0.7, 1.0, 0.002)  # 強い打。音は、打点の 2 ms 前から立ち上がる（打点が、音の立ち上がりより後ろにある）
+    burst(3.0, 0.5)  # 離れた打
+    hits = [Hit(0.5, "snare", 30), Hit(0.7, "snare", 120), Hit(3.0, "snare", 100)]
+    parts = {"snare": (x, sr)}
+
+    def peak(seg: np.ndarray) -> float:
+        return float(np.max(np.abs(seg)))
+
+    plain = hit_segments_from_parts(parts, hits)
+    assert peak(plain[0]) == 1.0  # いまの決め方: 弱い打の区間の終わりに、次の打の頭が入る ＝ 20 倍の大きさで測られる
+    same = hit_segments_from_parts(parts, hits, end_trim_sec=0.0)
+    assert all(np.array_equal(a, b) for a, b in zip(plain, same))
+    cut = hit_segments_from_parts(parts, hits, end_trim_sec=0.004)
+    assert abs(peak(cut[0]) - 0.05) < 1e-12  # 手前で切ると、弱い打の、自分の大きさ
+    assert plain[0].size - cut[0].size == int(round(0.004 * sr))
+    # 次の打が、区間の上限より先にある打と、最後の打は、切らない（次の打で終わる区間ではない）
+    assert cut[1].size == plain[1].size == int(max_len_for("snare") * sr) and peak(cut[1]) == peak(plain[1])
+    assert cut[2].size == plain[2].size and peak(cut[2]) == 0.5
+    # 打の間が短くても、区間は、5 ms より短くしない
+    close = [Hit(1.000, "kick", 100), Hit(1.006, "kick", 100)]
+    y = np.ones(sr * 2)
+    assert hit_segments_from_parts({"kick": (y, sr)}, close)[0].size == int(0.006 * sr)
+    assert hit_segments_from_parts({"kick": (y, sr)}, close, end_trim_sec=0.004)[0].size == int(0.005 * sr)
+
+
 
 # ---------------------------------------------------------------------------
 # キットと MIDI の約束（強さ ↔ 音量、立ち上がりの位置、MIDI だけで鳴らす）
@@ -355,6 +421,148 @@ def test_refine_onsets_does_not_pull_grace_notes_onto_the_next_hit():
     assert [h.time for h in out] == sorted(h.time for h in out)
 
 
+def _hat_part(sr: int, true: list[float], gains: list[float], ramp: float = 0.25, seed: int = 3) -> np.ndarray:
+    """鋭く立ち上がる雑音（ハイハット）。`ramp` > 0 なら、各打の 15 ms 手前から、打の大きさの `ramp` 倍まで、ゆっくり大きくなる雑音が付く
+    （打の手前から鳴っている、ほかの音のにじみや、分離の前ぶれ）。"""
+    rng = np.random.default_rng(seed)
+    x = np.zeros(int((max(true) + 1.0) * sr))
+    n, pre_n = int(0.12 * sr), int(0.015 * sr)
+    for tt, g in zip(true, gains):
+        a = int(round(tt * sr))
+        x[a : a + n] += rng.standard_normal(n) * np.exp(-np.arange(n) / (0.03 * sr)) * g
+        if ramp > 0:
+            x[a - pre_n : a] += rng.standard_normal(pre_n) * np.linspace(0, 1, pre_n) * ramp * g
+    return x
+
+
+def test_parse_onset_rule():
+    """立ち上がりの位置の決め方の書き方: valley、first-rise、first-rise:割合。知らない書き方は、黙って既定にしないで、止まる。"""
+    import pytest
+
+    from drumeval.extract import ONSET_RULES, parse_onset_rule
+
+    assert ONSET_RULES == ("valley", "first-rise")
+    assert parse_onset_rule("valley") == ("valley", None)
+    assert parse_onset_rule("first-rise") == ("first-rise", None)
+    assert parse_onset_rule("first-rise:0.2") == ("first-rise", 0.2)
+    assert parse_onset_rule("first-rise:1") == ("first-rise", 1.0)
+    for bad in ("", "rise", "valley:0.2", "first-rise:0", "first-rise:1.5", "first-rise:-0.1", "first-rise:x", "First-Rise"):
+        with pytest.raises(ValueError):
+            parse_onset_rule(bad)
+
+
+def test_first_rise_position_skips_a_slow_ramp_before_the_attack():
+    """最初の「はっきりした上がり」の位置: 打の手前の、ゆるい坂は、床に入れる（坂の途中を、立ち上がりとみなさない）。
+    床が平らなら、谷から山までの 10% と、同じ位置。上がりの無いひな形では、None。"""
+    from drumeval.extract import _first_rise_position
+
+    rate, rise = 4000.0, 0.1  # 0.25 ms 刻み
+    attack = np.array([0.25, 0.4375, 0.625, 0.8125, 1.0])  # 点 120〜124（1 ms で、山まで）
+    tail = np.linspace(1.0, 0.6, 76)[1:]
+    ramp = np.concatenate([np.zeros(60), np.linspace(0.0, 0.25, 61)[:-1], attack, tail])  # 点 60〜120 が、ゆるい坂（15 ms で 0.25 まで）
+    k, f = _first_rise_position(ramp, 4, 124, rate, rise, 0.25)
+    assert k == 121 and 120.0 < k + f < 120.5, (k, f)  # 坂の終わり（点 120）の、すぐ後 ＝ 鋭い上がりの頭
+    assert _first_rise_position(ramp, 4, 124, rate, rise, 0.15)[0] == 121
+    # 床が平ら: 0 から山までの 10% を、最初に超える位置（"valley" と同じ）
+    flat = np.concatenate([np.zeros(121), [0.25, 0.5, 0.75, 1.0], tail])
+    k, f = _first_rise_position(flat, 4, 124, rate, rise, 0.25)
+    assert k == 121 and abs((k + f) - 120.4) < 1e-9, (k, f)
+    # 割合が小さすぎると、坂を「はっきりした上がり」とみなす（坂の 2 ms の上がりは、鋭い上がりの 0.04 倍）
+    k, f = _first_rise_position(ramp, 4, 124, rate, rise, 0.03)
+    assert k + f < 100.0, (k, f)
+    # 上がりの無いひな形、短すぎる区間
+    assert _first_rise_position(np.linspace(1.0, 0.0, 200), 4, 124, rate, rise, 0.25) is None
+    assert _first_rise_position(np.ones(200), 4, 124, rate, rise, 0.25) is None
+    assert _first_rise_position(ramp, 120, 124, rate, rise, 0.25) is None
+
+
+def test_refine_onsets_first_rise_is_not_pulled_early_by_sound_before_the_hits():
+    """打の手前から音のあるパート（ライドの中のハイハット、曲から分けたステム）では、既定の決め方（"valley"）は、その種類の打を、
+    まとめて早く出す。試しの決め方（"first-rise"）は、鋭い上がりの頭に置く。変わるのは、種類ごとの一定の量だけ（打ごとの合わせ方は、同じ）。"""
+    from drumeval.extract import refine_onsets
+
+    sr = 44100
+    true = [0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00, 2.25, 2.50, 2.75, 3.00, 3.25]
+    gains = [1.0, 0.6, 0.9, 0.5, 1.0, 0.7, 0.8, 0.6, 1.0, 0.5, 0.9, 0.7]
+    jitter = np.random.default_rng(5).uniform(-0.008, 0.008, len(true))
+    hits = [Hit(t + j, "hihat", None) for t, j in zip(true, jitter)]
+    parts = {"hihat": (_hat_part(sr, true, gains), sr)}
+    stats_v, stats_f = {}, {}
+    valley = refine_onsets(parts, hits, stats=stats_v)
+    first = refine_onsets(parts, hits, stats=stats_f, onset_rule="first-rise")
+    err_v = np.array([h.time - t for h, t in zip(valley, true)]) * 1000
+    err_f = np.array([h.time - t for h, t in zip(first, true)]) * 1000
+    assert np.median(err_v) < -5.0, err_v  # 既定: 坂の途中（谷から山までの 10%）＝ 5 ms 以上、早い
+    assert abs(np.median(err_f)) < 1.0, err_f  # 試し: 鋭い上がりの頭
+    assert np.ptp(err_f - err_v) < 1e-6 and stats_v["corr"] == stats_f["corr"]  # 違いは、一定の量だけ
+    assert err_f.max() - err_f.min() < 1.5, err_f
+    # 既定は、"valley" と書いたときと、同じ結果（プラグインと同じ決め方）
+    assert refine_onsets(parts, hits, onset_rule="valley") == valley
+    # 全部の種類に同じ割合（"first-rise:0.2"）でも、同じ所
+    same = refine_onsets(parts, hits, onset_rule="first-rise:0.2")
+    assert abs(np.median([h.time - t for h, t in zip(same, true)])) < 0.001
+    # 打の手前に音の無いパートでは、2 つの決め方は、ほぼ同じ時刻
+    clean = {"hihat": (_hat_part(sr, true, gains, ramp=0.0), sr)}
+    d = np.array([a.time - b.time for a, b in zip(refine_onsets(clean, hits, onset_rule="first-rise"), refine_onsets(clean, hits))]) * 1000
+    assert np.max(np.abs(d)) < 0.5, d
+
+
+def test_refine_onsets_first_rise_keeps_the_kick_at_its_first_small_rise():
+    """キックは、頭の小さい立ち上がりの後に、低い音の大きい山が来る。試しの決め方でも、頭の方に置く（山の方へ、遅らせない）。"""
+    from drumeval.extract import FIRST_RISE_SHARE, FIRST_RISE_SHARE_DEFAULT, refine_onsets
+
+    sr = 44100
+    true = [0.50, 1.00, 1.22, 1.90, 2.35, 2.55, 3.20, 3.80, 4.05, 4.70, 5.30, 5.52]
+    gains = [1.0, 0.6, 0.9, 1.0, 0.5, 0.8, 1.0, 0.7, 0.9, 1.0, 0.6, 0.8]
+    x = _kick_part(sr, true, gains)
+    hits = [Hit(t, "kick", None) for t in true]
+    err_v = np.array([h.time - t for h, t in zip(refine_onsets({"kick": (x, sr)}, hits), true)]) * 1000
+    err_f = np.array([h.time - t for h, t in zip(refine_onsets({"kick": (x, sr)}, hits, onset_rule="first-rise"), true)]) * 1000
+    assert FIRST_RISE_SHARE["kick"] < FIRST_RISE_SHARE_DEFAULT
+    assert -0.5 < np.median(err_f) < 2.5 and abs(np.median(err_f) - np.median(err_v)) < 1.0, (err_v, err_f)
+
+
+def test_refine_onsets_reports_the_gap_between_the_two_onset_rules():
+    """`stats["rise_gap_ms"]`: 2 つの決め方の、立ち上がりの位置の差（first-rise − valley、ms）。正解が要らない目安。
+    打の手前から音のあるパートでは大きく、無いパートでは小さい。どちらの決め方で合わせた回でも同じ値で、2 つの回の時刻の差と同じ。
+    ひな形を作れない種類（打が 4 つ未満）と、パートの無い種類には、値が無い。"""
+    from drumeval.extract import refine_onsets
+
+    sr = 44100
+    true = [0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00, 2.25, 2.50, 2.75, 3.00, 3.25]
+    gains = [1.0, 0.6, 0.9, 0.5, 1.0, 0.7, 0.8, 0.6, 1.0, 0.5, 0.9, 0.7]
+    hits = [Hit(t + 0.004, "hihat", None) for t in true] + [Hit(t, "snare", None) for t in true[:3]] + [Hit(1.0, "tom", None)]
+    clean = _hat_part(sr, true, gains, ramp=0.0)
+    parts = {"hihat": (_hat_part(sr, true, gains), sr), "snare": (clean, sr)}
+    stats_v, stats_f, stats_s = {}, {}, {}
+    valley = refine_onsets(parts, hits, stats=stats_v)
+    first = refine_onsets(parts, hits, stats=stats_f, onset_rule="first-rise")
+    refine_onsets(parts, hits, stats=stats_s, onset_rule="first-rise:0.5")
+    assert set(stats_v["rise_gap_ms"]) == {"hihat"}  # スネアは 3 打（ひな形を作らない）、タムはパートが無い
+    gap = stats_v["rise_gap_ms"]["hihat"]
+    assert gap > 5.0, gap  # 手前の坂の分だけ、"valley" の方が手前
+    assert stats_f["rise_gap_ms"] == stats_v["rise_gap_ms"] == stats_s["rise_gap_ms"]  # どの決め方の回でも、既定の割合での差
+    moved = np.array([b.time - a.time for a, b in zip(valley, first) if a.cls == "hihat"]) * 1000
+    assert np.allclose(moved, gap, atol=1e-6), (moved, gap)  # 2 つの回の、合わせた打の時刻の差そのもの
+    # 打の手前に音の無いパートでは、差は小さい
+    stats_c = {}
+    refine_onsets({"hihat": (clean, sr)}, hits, stats=stats_c)
+    assert abs(stats_c["rise_gap_ms"]["hihat"]) < 0.5, stats_c["rise_gap_ms"]
+    # 合わせる種類が無ければ、空
+    stats_e = {}
+    refine_onsets({}, hits, stats=stats_e)
+    assert stats_e["rise_gap_ms"] == {} and stats_e["corr"] == [None] * len(hits)
+
+
+def test_refine_onsets_rejects_an_unknown_onset_rule():
+    import pytest
+
+    from drumeval.extract import refine_onsets
+
+    with pytest.raises(ValueError):
+        refine_onsets({}, [], onset_rule="steepest")
+
+
 def test_refine_onsets_with_few_hits_or_nothing_to_align():
     from drumeval.extract import refine_onsets
 
@@ -415,6 +623,159 @@ def test_level_kit_takes_one_ordinary_sample_per_level_band(tmp_path):
     assert min(kit2.parts["snare"][0].source_times) >= 0.5 * 24 and all(c == 0.95 for c in kit2.parts["snare"][0].confidences)
     save_kit(kit2, tmp_path / "kit")
     assert load_kit(tmp_path / "kit").parts["snare"][0].source_times == kit2.parts["snare"][0].source_times
+
+
+def test_level_kit_takes_the_longest_sample_when_every_sample_of_a_level_band_is_cut():
+    """MIDI 用のキット: 切れた音しか無い区分では、最も長い音を選ぶ（同じ長さがいくつもあれば、その中の普通の音）。
+
+    切れた音の長さは、次の同じ種類の打までの間隔。短い音を選ぶと、間隔の長い打で、余韻が途中で消える。
+    次の打で止める種類だけ。シンバル（止めない）は、長さでは選ばない。"""
+    from drumeval.extract import TAIL_CUT_DB, Segment, build_kit_by_level, tail_level_db
+
+    sr = 22050
+    rng = np.random.default_rng(1)
+
+    def hit(level_db: float, seconds: float, bright: float = 0.0) -> np.ndarray:
+        n = int(seconds * sr)
+        t = np.arange(n) / sr
+        body = np.sin(2 * np.pi * 110 * t) * np.exp(-t / 0.4) + (0.05 + bright) * rng.standard_normal(n) * np.exp(-t / 0.1)
+        a = body / np.max(np.abs(body)) * 10 ** (level_db / 20)
+        a[-int(0.01 * sr):] *= np.linspace(1.0, 0.0, int(0.01 * sr))  # 切り出しと同じフェード
+        return a
+
+    # 4 区分 × 6 打。余韻の長い音（0.4 秒で 1/e）を、打の間隔で切った形
+    lengths = [
+        [0.10, 0.12, 0.30, 0.11, 0.13, 0.12],  # 1 つだけ長い → その音
+        [0.20, 0.20, 0.20, 0.20, 0.20, 0.20],  # 全部同じ長さ → 普通の音（明るい音は選ばない）
+        [0.10, 0.25, 0.10, 0.25, 0.10, 0.25],  # 長い音が 3 つ → その中の普通の音
+        [0.10, 0.12, 0.11, 3.00, 0.13, 0.12],  # 切れていない音がある → その音（今まで通り）
+    ]
+    segs = []
+    levels = np.linspace(-30.0, -3.0, 24)
+    for g, row in enumerate(lengths):
+        for j, seconds in enumerate(row):
+            i = 6 * g + j
+            bright = 0.6 if (g, j) in ((1, 2), (2, 3)) else 0.0  # 音色の外れた音
+            segs.append(Segment("kick", 1.0 * i, hit(float(levels[i]), seconds, bright), float(levels[i])))
+    cut = [tail_level_db(s.audio, sr) > TAIL_CUT_DB for s in segs]
+    assert cut == [True] * 21 + [False] + [True] * 2
+
+    layer = build_kit_by_level(segs, sr, n_per_class=4).parts["kick"][0]
+    chosen = [int(round(t)) for t in layer.source_times]
+    assert len(chosen) == 4
+    assert chosen[0] == 2 and chosen[3] == 21
+    assert 6 <= chosen[1] < 12 and chosen[1] != 8  # 同じ長さなら、普通の音
+    assert chosen[2] in (13, 17)  # 長い 3 つ（13、15、17）の中の、普通の音（15 は明るい）
+    for g, k in enumerate(chosen[:3]):
+        assert segs[k].audio.size == max(s.audio.size for s in segs[6 * g: 6 * g + 6])
+
+    # シンバル（次の打で止めない種類）は、今まで通り、区分の全部から普通の音を選ぶ（長い音は、次の打の音と重なって、余韻が積み重なる）
+    cymbals = [Segment("cymbal", s.time, s.audio, s.peak_db) for s in segs]
+    chosen_c = [int(round(t)) for t in build_kit_by_level(cymbals, sr, n_per_class=4).parts["cymbal"][0].source_times]
+    assert len(chosen_c) == 4 and chosen_c[0] != 2 and chosen_c[3] == 21
+    assert chosen_c[1] == chosen[1]  # 全部が同じ長さの区分は、どちらの決まりでも同じ音
+
+
+def test_short_ringing_hits_counts_hits_whose_cut_sample_ends_before_the_next_hit():
+    """「短く鳴る打」: 余韻の途中で切れた音が当たり、次の同じ種類の打までの間隔が、その音より長い打だけを数える。"""
+    from drumeval.extract import Kit, Layer, TAIL_CUT_DB, short_ringing_hits, tail_level_db
+
+    sr = 22050
+
+    def sample(seconds: float, level_db: float, ringing: bool) -> np.ndarray:
+        t = np.arange(int(seconds * sr)) / sr
+        a = np.sin(2 * np.pi * 110 * t) * np.exp(-t / (1.0 if ringing else 0.02)) * 10 ** (level_db / 20)
+        a[-int(0.01 * sr):] *= np.linspace(1.0, 0.0, int(0.01 * sr))
+        return a
+
+    # 小さい音は、0.2 秒で切れた音（まだ鳴っている）。大きい音は、0.4 秒の、切れていない音
+    quiet, loud = sample(0.2, -20.0, True), sample(0.4, -6.0, False)
+    assert tail_level_db(quiet, sr) > TAIL_CUT_DB > tail_level_db(loud, sr)
+    layer = Layer(1, 127)
+    for a, peak, t in ((quiet, -20.0, 1.0), (loud, -6.0, 2.0)):
+        layer.samples.append(a)
+        layer.peaks_db.append(peak)
+        layer.source_times.append(t)
+    kit = Kit(sr, {"kick": [layer]}, {})
+    kit.level_range["kick"] = (-20.0, -6.0)
+    hits = [
+        Hit(0.00, "kick", 1),    # 小さい音。次の打まで 0.15 秒 ＝ 音（0.2 秒）より短い → 数えない
+        Hit(0.15, "kick", 1),    # 小さい音。次の打まで 0.85 秒 → 短く鳴る
+        Hit(1.00, "kick", 127),  # 大きい音（切れていない）。間隔が長くても、数えない
+        Hit(3.00, "kick", 1),    # 小さい音。最後の打 ＝ 音の終わり（3.21 秒）まで 0.21 秒 ＝ 音より、20 ms も長くない → 数えない
+        Hit(0.50, "snare", 100),  # キットに無い種類は、出さない
+    ]
+    assert short_ringing_hits(hits, kit, 3.21) == {"kick": (1, 4)}
+    assert short_ringing_hits(hits, kit, 4.0) == {"kick": (2, 4)}  # 音の終わりまでが長ければ、最後の打も短く鳴る
+    assert short_ringing_hits([h for h in hits if h.cls == "snare"], kit, 4.0) == {}
+
+
+def _noise_sample(sr: int, seconds: float, bursts: list[tuple[float, float]], seed: int = 0) -> np.ndarray:
+    """キットの音に似せた音: 打点（`SAMPLE_LEAD_SEC`）から、減衰する雑音。`bursts` は、足す音の（打点からの秒, 大きさ）。"""
+    from drumeval.extract import SAMPLE_LEAD_SEC
+
+    rng = np.random.default_rng(seed)
+    x = 1e-5 * rng.standard_normal(int(seconds * sr))
+    for t, gain in [(0.0, 1.0), *bursts]:
+        a = int(round((SAMPLE_LEAD_SEC + t) * sr))
+        n = min(int(0.24 * sr), x.size - a)
+        x[a : a + n] += gain * rng.standard_normal(n) * np.exp(-np.arange(n) / (0.03 * sr))
+    return x
+
+
+def test_second_onset_finds_an_audible_second_sound_in_a_kit_sample():
+    """キットの音の中の 2 つ目の音の立ち上がり: 聞こえる大きさで、打点から 60 ms より後、音の終わりの 20 ms より前のものだけ。"""
+    from drumeval.extract import second_onset_sec
+
+    sr = 22050
+    assert second_onset_sec(_noise_sample(sr, 0.4, []), sr) is None  # 打が 1 つだけ
+    pos = second_onset_sec(_noise_sample(sr, 0.4, [(0.2, 0.5)]), sr)
+    assert pos is not None and abs(pos - 0.2) < 0.01  # 打点から 0.2 秒の所の、半分の大きさの音。位置は、打点からの秒
+    assert second_onset_sec(_noise_sample(sr, 0.4, [(0.2, 0.03)]), sr) is None  # 小さい音（−30 dB）は、数えない
+    assert second_onset_sec(_noise_sample(sr, 0.4, [(0.2, 0.03)]), sr, floor_db=40.0) is not None  # 大きさの下限を下げれば、見つかる
+    assert second_onset_sec(_noise_sample(sr, 0.4, [(0.03, 0.8)]), sr) is None  # 打点から 60 ms 以内は、最初の打のうち
+    assert second_onset_sec(_noise_sample(sr, 0.4, [(0.39, 0.8)]), sr) is None  # 音の終わりの 20 ms は、見ない
+    first = second_onset_sec(_noise_sample(sr, 0.6, [(0.2, 0.5), (0.4, 0.9)]), sr)
+    assert first is not None and abs(first - 0.2) < 0.01  # いくつもあれば、最初のもの
+    assert second_onset_sec(_noise_sample(sr, 0.05, []), sr) is None  # 短い音
+    assert second_onset_sec(np.zeros(int(0.4 * sr)), sr) is None  # 無音
+
+
+def test_double_sounding_hits_counts_hits_that_play_a_sample_with_a_second_sound():
+    """「2 つ鳴る打」: 中に 2 つ目の音があるキットの音が当たり、次の同じ種類の打で止まる前に、それが鳴る打だけを数える（スネアとハイハット）。"""
+    from drumeval.extract import Kit, Layer, double_sounding_hits
+
+    sr = 22050
+    single, double = _noise_sample(sr, 0.4, []), _noise_sample(sr, 0.4, [(0.2, 0.5)])  # 2 つ目の音は、打点から 0.2 秒
+
+    def layer() -> Layer:  # 小さい音に、2 つ目の音がある。大きい音は、打が 1 つ
+        out = Layer(1, 127)
+        for a, peak, t in ((double, -20.0, 1.0), (single, -6.0, 2.0)):
+            out.samples.append(a)
+            out.peaks_db.append(peak)
+            out.source_times.append(t)
+        return out
+
+    kit = Kit(sr, {c: [layer()] for c in ("hihat", "snare", "kick", "cymbal")}, {})
+    for c in kit.parts:
+        kit.level_range[c] = (-20.0, -6.0)
+
+    def hits_of(cls: str) -> list[Hit]:
+        return [
+            Hit(0.00, cls, 1),    # 2 つ目のある音。次の打まで 0.15 秒 ＝ 2 つ目の音（0.2 秒）の前に止まる → 数えない
+            Hit(0.15, cls, 1),    # 同じ音。次の打まで 0.85 秒 → 2 つ鳴る
+            Hit(1.00, cls, 127),  # 打が 1 つの音 → 間隔が長くても、数えない
+            Hit(3.00, cls, 1),    # 最後の打。次の打の代わりに、音の終わりまでの長さで見る
+        ]
+
+    hits = hits_of("hihat_closed") + hits_of("kick")
+    assert double_sounding_hits(hits, kit, 3.15) == {"hihat": (1, 4)}  # キックは、数えない種類。スネアは、打が無い
+    assert double_sounding_hits(hits, kit, 4.0) == {"hihat": (2, 4)}  # 音の終わりまでが長ければ、最後の打も 2 つ鳴る
+    assert double_sounding_hits(hits_of("snare"), kit, 3.15) == {"snare": (1, 4)}
+    assert double_sounding_hits(hits, kit, 3.15, classes=("kick",)) == {"kick": (1, 4)}  # 種類は、頼めば変えられる
+    # 次の打で止めない種類（シンバル）は、間隔が短くても、2 つ目の音が鳴る
+    assert double_sounding_hits(hits_of("crash"), kit, 3.15, classes=("cymbal",)) == {"cymbal": (3, 4)}
+    assert double_sounding_hits([], kit, 3.15) == {}
 
 
 def test_onset_lag_margin_keeps_the_midi_position_unless_another_is_clearly_better():

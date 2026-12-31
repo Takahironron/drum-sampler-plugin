@@ -13,6 +13,10 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。変え�
     ...
     python transcribe_parity.py check 作業フォルダ      # 比べる（違えば終了コード 1）
     python transcribe_parity.py run   作業フォルダ --tool <TranscribeTest の実行ファイル>      # 上の 3 つを続けて行う
+    python transcribe_parity.py refused 作業フォルダ --tool <TranscribeTest> --preload-library <古い msvcp140.dll> --expect 14.34.31931
+        # Windows: 古い Visual C++ の実行時 DLL が先に読み込まれているとき、落ちずに、理由の文を出して断ること（下の cmd_refused）
+    python transcribe_parity.py refused 作業フォルダ --tool <TranscribeTest> --missing-dependency --expect "エラー 126"
+        # Windows: ONNX Runtime が頼る DLL が見つからないとき（再頒布可能パッケージが無い PC の代わり）も、同じ
 
 - 検査用のステムは 6 本: 44.1 kHz のモノラル（2 分の 1 に間引く）、48 kHz のステレオ（147/320。チャンネルの平均）、
   22.05 kHz（間引かない）、96 kHz（147/640）、32 kHz（441/640）、16 kHz（441/320 = 補間）。長さは 1 本ずつ変える。
@@ -20,6 +24,8 @@ CI（`.github/workflows/transcribe-parity.yml`）で毎回確かめる。変え�
 - 比べるもの: 対数メル（フレーム数と値）、モデルの出力の確率、打点（数・種類・時刻）。
 - 入力の音量をそろえる経路（モデルの json の `input_level`。2026-12-20）も比べる: 同じモデルの写しの json に `input_level` を足して
   （作業フォルダの `input_level/`）、音の大きいステム、小さいステム、そのままのステムの 3 本で、上と同じものと、掛けた倍率を比べる。
+- 対数メルの床の高さ（json の `features.log_scale`。2026-12-23）も比べる: 同じモデルの写しの json に `log_scale` を足して
+  （作業フォルダの `log_scale/`）、そのままのステムと、小さいステムの 2 本で、上と同じものを比べる。
 """
 
 from __future__ import annotations
@@ -41,7 +47,7 @@ from drumeval.synth import random_pattern, render  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
 DEFAULT_MODEL = Path(__file__).resolve().parent / "models" / "crnn_synth_v0.onnx"
-FEATURE_TOLERANCE = 1e-4  # 対数メル（log(1 + 1000·x)）の差の上限。倍精度で計算して float32 に丸めるので、丸めの分だけ違う
+FEATURE_TOLERANCE = 1e-4  # 対数メル（log(1 + log_scale·x)）の差の上限。倍精度で計算して float32 に丸めるので、丸めの分だけ違う
 PROBABILITY_TOLERANCE = 1e-3  # 確率の差の上限。同じ版の ONNX Runtime でも、スレッドの数や CPU の命令で丸めが変わる
 TIME_TOLERANCE = 1e-6  # 打点の時刻の差の上限（秒）
 STEMS = ("mono_44100", "stereo_48000", "mono_22050", "mono_96000", "mono_32000", "mono_16000")
@@ -51,6 +57,12 @@ LEVEL_STEMS = (("loud_44100", "mono_44100", 1.9), ("quiet_48000", "stereo_48000"
 LEVEL_DIR = "input_level"  # 作業フォルダの中の、この検査の置き場
 LEVEL_DBFS = -15.0  # モデルの写しの json に書く値
 GAIN_TOLERANCE = 1e-12  # 掛けた倍率の差（相対）の上限
+# 対数メルの床の高さ（json の features.log_scale）の検査に使うステム: (名前, 元にする形, 音量の倍率) と、モデルの写しの json に書く値。
+# 対数メルは log(1 + log_scale × パワー)。v6 までの 1000 では、小さい音が、ほぼパワーに比例する区間に入る。1e10 は、v7 の学習で使う値
+# （2026-12-23 に、クラウドの試しの学習で、1000・1e6・1e8・1e10 を比べて決めた。16 bit の丸めの誤差が入力に出始めるので、これより下げない）
+SCALE_STEMS = (("wide_44100", "mono_44100", 1.0), ("wide_quiet_48000", "stereo_48000", 0.02))
+SCALE_DIR = "log_scale"
+SCALE_VALUE = 1e10
 
 
 def make_stem(name: str, seconds: float, seed: int) -> tuple[np.ndarray, int]:
@@ -119,6 +131,19 @@ def level_model(work: Path, model: Path) -> Path:
     return out
 
 
+def scale_model(work: Path, model: Path, value: float = SCALE_VALUE, tag: str = "wide") -> Path:
+    """モデルの写し（json の features に `log_scale` を足したもの）を、作業フォルダの `log_scale/` に置いて、そのパスを返す。"""
+    import shutil
+
+    out = work / SCALE_DIR / f"{model.stem}_{tag}.onnx"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(model, out)
+    meta = json.loads(model.with_suffix(".json").read_text(encoding="utf-8"))
+    meta["features"] = {**meta["features"], "log_scale": value}
+    out.with_suffix(".json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return out
+
+
 def cmd_make(work: Path, model: Path, seconds: float, seed: int) -> int:
     work.mkdir(parents=True, exist_ok=True)
     for i, name in enumerate(STEMS):
@@ -132,6 +157,15 @@ def cmd_make(work: Path, model: Path, seconds: float, seed: int) -> int:
         plain = python_reference(work / LEVEL_DIR / f"{name}.wav", model)
         if not ref["levelled"] or (scale != 1.0 and float(np.max(np.abs(ref["features"] - plain["features"]))) < 0.1):
             print(f"{name}: 音量をそろえても、対数メルが変わっていない（検査になっていない）")
+            return 1
+    # 対数メルの床の高さ: json の features に log_scale を足したモデルの写しで採譜する
+    wide = scale_model(work, model)
+    for i, (name, base, scale) in enumerate(SCALE_STEMS):
+        x, sr = make_stem(base, seconds / 3.0, seed + 10 * i + 131)
+        ref = _write_reference(work / SCALE_DIR / f"{name}.wav", scale * x, sr, wide)
+        plain = python_reference(work / SCALE_DIR / f"{name}.wav", model)
+        if float(np.max(np.abs(ref["features"] - plain["features"]))) < 0.1:
+            print(f"{name}: log_scale を変えても、対数メルが変わっていない（検査になっていない）")
             return 1
     return 0
 
@@ -196,6 +230,11 @@ def cmd_check(work: Path) -> int:
         good, line = compare(work / LEVEL_DIR, name)
         print(line)
         ok &= good
+    print(f"対数メルの床の高さ（モデルの json の features.log_scale ＝ {SCALE_VALUE:g}）:")
+    for name, _, _ in SCALE_STEMS:
+        good, line = compare(work / SCALE_DIR, name)
+        print(line)
+        ok &= good
     print("一致" if ok else "不一致")
     return 0 if ok else 1
 
@@ -205,6 +244,8 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
 
     `preload` は、C++ のプログラムに先に読み込ませる別の ONNX Runtime のライブラリ（DAW の中で、他のプラグインや Windows が
     別の版を読み込んでいる場面を作る。それでも、プログラムの隣に置いたライブラリで同じ結果になることを確かめる）。
+    Visual C++ の実行時 DLL（MSVCP140.dll）も渡せる（`fetch_vc_runtime.py` が取ってくる、決まった版。ONNX Runtime は、先に
+    読み込まれているものを使う ＝ その版の DLL でも、同じ結果になることを確かめる。14.38 より前の版は、`refused` の方）。
     """
     import subprocess
 
@@ -212,7 +253,9 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
         return 1
     extra = ["--preload-library", preload] if preload else []
     levelled = work / LEVEL_DIR / f"{model.stem}_level.onnx"  # cmd_make が置いた、json に input_level のあるモデルの写し
-    runs = [(model, work, name) for name in STEMS] + [(levelled, work / LEVEL_DIR, name) for name, _, _ in LEVEL_STEMS]
+    wide = work / SCALE_DIR / f"{model.stem}_wide.onnx"  # 同じく、json の features に log_scale のあるモデルの写し
+    runs = ([(model, work, name) for name in STEMS] + [(levelled, work / LEVEL_DIR, name) for name, _, _ in LEVEL_STEMS]
+            + [(wide, work / SCALE_DIR, name) for name, _, _ in SCALE_STEMS])
     for m, folder, name in runs:
         r = subprocess.run([str(tool), str(m), str(folder / f"{name}.wav"), str(folder / f"cpp_{name}"), *extra])
         if r.returncode != 0:
@@ -235,21 +278,123 @@ def cmd_run(work: Path, model: Path, tool: Path, seconds: float, seed: int, prel
         print(f"json の input_level の書き方が違うのに、止まらない（C++ の終了コード {r.returncode}、Python は{'止まる' if python_stops else '止まらない'}）")
         return 1
     print("json の input_level の書き方が違うとき: Python も C++ も止まる")
+    # json の features.log_scale が 0 以下のとき: Python も C++ も止まる
+    bad = scale_model(work, model, value=0.0, tag="bad_scale")
+    name = SCALE_STEMS[0][0]
+    r = subprocess.run([str(tool), str(bad), str(work / SCALE_DIR / f"{name}.wav"), str(work / SCALE_DIR / "cpp_bad_scale"), *extra], capture_output=True)
+    try:
+        load_meta(bad)
+        python_stops = False
+    except ValueError:
+        python_stops = True
+    if r.returncode == 0 or not python_stops:
+        print(f"json の features.log_scale が 0 なのに、止まらない（C++ の終了コード {r.returncode}、Python は{'止まる' if python_stops else '止まらない'}）")
+        return 1
+    print("json の features.log_scale が 0 以下のとき: Python も C++ も止まる")
     return cmd_check(work)
+
+
+RUNTIME_IMPORT = b"MSVCP140.dll\x00"  # onnxruntime.dll（Windows の配布物）の、取り込みの表にある名前
+MISSING_IMPORT = b"MSVCP14X.dll\x00"  # 同じ長さの、無い名前
+
+
+def copy_tool_with_missing_dependency(tool: Path, folder: Path) -> Path | None:
+    """C++ のプログラムのフォルダを `folder` に写して、写しの onnxruntime.dll が取り込む DLL の名前 MSVCP140.dll を、無い名前に書き換える。
+
+    Windows の、「Microsoft Visual C++ 再頒布可能パッケージ」が無い PC（MSVCP140.dll が、どこにも無い）の代わり: ONNX Runtime の
+    読み込みが、「頼る DLL が見つからない」（Windows のエラー 126）で失敗する。CI の計算機には、再頒布可能パッケージが入っていて、
+    System32 の DLL は隠せないので、取り込む側の名前を、無い名前に変える（同じ長さの名前に、1 か所だけ。ONNX Runtime は MIT。
+    書き換えた写しは、検査にだけ使う）。写したプログラムの場所を返す。書き換えられなければ、理由を書いて None。
+    """
+    import shutil
+
+    shutil.copytree(tool.parent, folder, dirs_exist_ok=True)
+    dll = folder / "onnxruntime.dll"
+    if not dll.is_file():
+        print(f"{tool.parent} に onnxruntime.dll が無い（この場面は、Windows のビルドだけ）")
+        return None
+    data = dll.read_bytes()
+    found = data.count(RUNTIME_IMPORT)
+    if found != 1:
+        print(f"onnxruntime.dll の中の {RUNTIME_IMPORT[:-1].decode()} が、1 か所ではない（{found} か所）。書き換えない")
+        return None
+    dll.write_bytes(data.replace(RUNTIME_IMPORT, MISSING_IMPORT))
+    return folder / tool.name
+
+
+def cmd_refused(work: Path, model: Path, tool: Path, seconds: float, seed: int, preload: str | None, expect: list[str],
+                after_load_only: bool = False, missing_dependency: bool = False) -> int:
+    """C++ のプログラムが、ONNX Runtime の読み込みを、落ちずに断ることを確かめる（終了コード 1 と、理由の文）。
+
+    Windows で、古い Visual C++ の実行時 DLL（MSVCP140.dll。14.38 より前）を `preload` で先に読み込ませた場面。ONNX Runtime の
+    配布物は、プロセスが先に読み込んでいる MSVCP140.dll を使うので、そのまま読み込むと、採譜を始めた所で、アクセス違反で落ちる
+    （終了コード 3221225477。プラグインでは、DAW ごと落ちる）。読み込みの前に、版を確かめて断る（`OnnxRuntimeLoader.cpp` の
+    `vcRuntimeUsableBeforeLoad`）。`expect` の文字列が、全部、理由の文に入っていること（DLL の版など）。
+    `after_load_only` は、読み込む前の確かめを飛ばさせて（テスト用の指定）、読み込んだ後、ONNX Runtime の関数を呼ぶ前の確かめ
+    （`vcRuntimeUsableAfterLoad`）で断ることを見る。このときは、ONNX Runtime が、古い DLL につながったまま、プログラムが終わる
+    ＝ 終わりの片付けで落ちないこと（終了コードが、ちょうど 1）も、一緒に確かめることになる。
+    `missing_dependency` は、ONNX Runtime が頼る DLL が見つからない場面（再頒布可能パッケージが無い PC の代わり。
+    `copy_tool_with_missing_dependency`）: 読み込みが、エラー 126 で失敗して、直し方の文が出ること。
+    記録は `docs/phase0/結果/2026-12-26_Windowsの実行時ライブラリ.md`。
+    """
+    import subprocess
+
+    import soundfile as sf
+
+    work.mkdir(parents=True, exist_ok=True)
+    name = STEMS[0]
+    x, sr = make_stem(name, seconds, seed + 3)
+    wav = work / f"{name}.wav"
+    sf.write(wav, x.astype(np.float32), sr, subtype="FLOAT")
+    extra = ["--preload-library", preload] if preload else []
+    if after_load_only:
+        extra.append("--skip-vc-runtime-check-before-load")
+    if missing_dependency:
+        copied = copy_tool_with_missing_dependency(tool, work / "tool_missing_dependency")
+        if copied is None:
+            return 1
+        tool = copied
+    r = subprocess.run([str(tool), str(model), str(wav), str(work / f"cpp_{name}"), *extra], capture_output=True)
+    message = r.stderr.decode("utf-8", errors="replace").strip()
+    if after_load_only and "読み込む前の、実行時 DLL の確かめを飛ばす" not in r.stdout.decode("utf-8", errors="replace"):
+        print(f"{tool.name} が、読み込む前の確かめを飛ばしていない（指定が届いていない）")
+        return 1
+    print(f"{tool.name} の終了コード {r.returncode}、理由の文: {message}")
+    if r.returncode != 1:
+        print("断っていない（終了コードが 1 ではない。3221225477 は、アクセス違反で落ちた ＝ 守りが効いていない）")
+        return 1
+    missing = [text for text in expect if text not in message]
+    if missing:
+        print(f"理由の文に、あるはずの文字列が無い: {missing}")
+        return 1
+    print("落ちずに、理由の文を出して断った")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("make", "check", "run"))
+    ap.add_argument("command", choices=("make", "check", "run", "refused"))
     ap.add_argument("work_dir", help="検査用のステムと、Python・C++ の結果を置くフォルダ")
     ap.add_argument("--model", default=str(DEFAULT_MODEL), help="ONNX の採譜モデル（同じ名前の .json が要る）")
     ap.add_argument("--seconds", type=float, default=30.0, help="検査用のステムの長さ（make）")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tool", default=None, help="TranscribeTest の実行ファイル（run）")
     ap.add_argument("--preload-library", default=None,
-                    help="C++ のプログラムに先に読み込ませる、別の ONNX Runtime のライブラリ（run。別の版が読み込まれている場面の確認）")
+                    help="C++ のプログラムに先に読み込ませるライブラリ（run、refused）: 別の ONNX Runtime（別の版が読み込まれている場面）か、"
+                         "決まった版の Visual C++ の実行時 DLL（fetch_vc_runtime.py。DAW が古い版を読み込んでいる場面）")
+    ap.add_argument("--expect", action="append", default=[], help="refused: 理由の文に入っているはずの文字列（何度でも）")
+    ap.add_argument("--missing-dependency", action="store_true",
+                    help="refused: C++ のプログラムのフォルダを写して、写しの onnxruntime.dll が頼る DLL の名前を、無い名前に書き換えてから走らせる"
+                         "（Windows。再頒布可能パッケージが無い PC の代わり）")
+    ap.add_argument("--after-load-only", action="store_true",
+                    help="refused: C++ のプログラムに、読み込む前の確かめを飛ばさせる（読み込んだ後の確かめで断ることを見る。テスト用）")
     args = ap.parse_args(argv)
     work = Path(args.work_dir)
+    if args.command == "refused":
+        if not args.tool:
+            ap.error("refused には --tool が要る")
+        return cmd_refused(work, Path(args.model), Path(args.tool), min(args.seconds, 10.0), args.seed, args.preload_library, args.expect,
+                           args.after_load_only, args.missing_dependency)
     if args.command == "make":
         return cmd_make(work, Path(args.model), args.seconds, args.seed)
     if args.command == "run":

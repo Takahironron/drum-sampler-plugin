@@ -3,6 +3,8 @@
 #include "Analysis/AnalysisFile.h"
 #include "Analysis/Analyzer.h"
 #include "Analysis/OnnxRuntimeLoader.h"
+#include "AudioFileChecks.h"
+#include "JsonFile.h"
 #include "Text.h"
 
 #include <algorithm>
@@ -31,10 +33,13 @@ namespace drum
 
     bool readModelInfo (const juce::File& jsonFile, analysis::ModelInfo& info, juce::String& error)
     {
-        const auto root = juce::JSON::parse (jsonFile);
-        if (! root.isObject())
+        juce::var root;
+        const auto read = readJsonFile (jsonFile, root);
+        if (root.getDynamicObject() == nullptr) // isObject() は、配列でも true を返す
         {
             error = utf8 ("採譜モデルの json を読めない（.onnx と同じ名前の .json が隣に要る）: ") + jsonFile.getFullPathName();
+            if (read.failed())
+                error += utf8 ("（") + read.getErrorMessage() + utf8 ("）");
             return false;
         }
         const auto features = root["features"];
@@ -46,8 +51,17 @@ namespace drum
             info.features.numMels = static_cast<int> (features.getProperty ("n_mels", info.features.numMels));
             info.features.fMin = static_cast<double> (features.getProperty ("f_min", info.features.fMin));
             info.features.fMax = static_cast<double> (features.getProperty ("f_max", info.features.fMax));
+            info.features.logScale = static_cast<double> (features.getProperty ("log_scale", info.features.logScale));
         }
-        if (info.features.sampleRate <= 0 || info.features.fftSize <= 0 || info.features.hop <= 0 || info.features.numMels <= 0)
+        // 上限は、壊れた json を見分けるための、広い値（ふつうのモデルは、届かない: 22050 Hz、窓 1024、コマ 220、メル 64）。
+        // 桁外れの値を通すと、メモリが尽きるまで確保しに行くか、採譜の段が、何分も掛かる（2026-12-25 に測った: 16 秒のステムで、
+        // 窓が 2^20 だと 162 秒、コマが 1 サンプルだと 21 秒）。窓は 65,536（2^16）まで、メルは 1,024 まで（メルのフィルタの表は、
+        // メルの数 × 窓の半分。上限いっぱいで 270 MB）、コマの数は、1 秒に 1,000 まで（ふつうは 100。コマが細かいと、推論が、
+        // その分だけ長く掛かり、推論の間は、中止が効かない）
+        if (info.features.sampleRate <= 0 || info.features.fftSize <= 0 || info.features.hop <= 0 || info.features.numMels <= 0
+            || info.features.sampleRate > 768000 || info.features.fftSize > (1 << 16) || info.features.hop > (1 << 20) || info.features.numMels > 1024
+            || static_cast<juce::int64> (info.features.hop) * 1000 < info.features.sampleRate
+            || ! (info.features.logScale > 0.0))
         {
             error = utf8 ("採譜モデルの json の features がおかしい: ") + jsonFile.getFullPathName();
             return false;
@@ -99,27 +113,21 @@ namespace drum
 
     bool readMono (const juce::File& file, std::vector<double>& mono, int& sampleRate, juce::String& error, double maxSeconds)
     {
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
-        std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-        if (reader == nullptr)
+        // 音声ファイルは、ここを通して開く（付属の塊を読み手に読ませない、ビット数とヘッダーの言う形を、確保の前に確かめる。
+        // 長すぎるファイルも、ここで断る。ヘッダーの言う長さがファイルより長ければ、ファイルにある分だけ読む。AudioFileChecks.h の 2〜7）
+        auto opened = openAudioFile (file, maxSeconds);
+        if (opened.reader == nullptr)
         {
-            error = utf8 ("音声ファイルを読めない（WAV、AIFF、FLAC などに対応）: ") + file.getFullPathName();
+            error = (opened.problem.isNotEmpty() ? opened.problem : unreadableAudioMessage()) + file.getFullPathName();
             return false;
         }
+        const auto& reader = opened.reader;
         const int numChannels = static_cast<int> (reader->numChannels);
         const juce::int64 numSamples = reader->lengthInSamples;
         sampleRate = static_cast<int> (std::lround (reader->sampleRate));
         if (numChannels <= 0 || numSamples <= 0 || sampleRate <= 0)
         {
             error = utf8 ("音が入っていない: ") + file.getFullPathName();
-            return false;
-        }
-        const double seconds = static_cast<double> (numSamples) / sampleRate;
-        if (seconds > maxSeconds)
-        {
-            error = utf8 ("長すぎる（") + juce::String (seconds / 60.0, 1) + utf8 (" 分。") + juce::String (maxSeconds / 60.0, 0) + utf8 (" 分まで）: ")
-                    + file.getFullPathName();
             return false;
         }
 
@@ -132,6 +140,7 @@ namespace drum
         for (int ch = 0; ch < numChannels; ++ch)
             channels[static_cast<size_t> (ch)] = block.data() + static_cast<size_t> (ch) * blockSize;
         const bool isFloat = reader->usesFloatingPointData;
+        BadSamples bad; // 数でない値（NaN、無限大）と、桁外れに大きい値の数。浮動小数点の形式にだけ、ありうる（AudioFileChecks.h の 1）
         for (juce::int64 pos = 0; pos < numSamples; pos += blockSize)
         {
             const int n = static_cast<int> (std::min<juce::int64> (blockSize, numSamples - pos));
@@ -150,6 +159,7 @@ namespace drum
                     {
                         float value;
                         std::memcpy (&value, source + i, sizeof (value)); // 浮動小数点の形式は、同じ場所に float の bit の並びが入る
+                        bad.add (value);
                         dest[i] += static_cast<double> (value);
                     }
                 }
@@ -159,6 +169,13 @@ namespace drum
                         dest[i] += static_cast<double> (source[i]) / 2147483648.0;
                 }
             }
+        }
+        // 数でない値をそのまま解析すると、エラー無しで、全部の音が無音のキットになる。桁外れに大きい値は、打点なしか、ピークが
+        // +100 dB を超えるキットになる（Python の load_mono も、ここで、同じ数を数えて断る）
+        if (bad.any())
+        {
+            error = bad.message() + file.getFullPathName();
+            return false;
         }
         if (numChannels > 1)
             for (auto& v : mono) // チャンネルの平均（Python の load_mono と同じ）
@@ -244,7 +261,11 @@ namespace drum
             std::vector<analysis::Hit> hits;
             {
                 const analysis::Transcriber transcriber (modelBytes.getData(), modelBytes.getSize(), info, request.numThreads);
-                const auto transcription = transcriber.transcribe (mono, sampleRate);
+                // 間引きと対数メルの間も、進み具合の関数を呼ぶ（中止を見る。ふつうのモデルでは、この段は数秒だが、json の数字が
+                // 極端だと、何分も掛かる）
+                const auto transcription = transcriber.transcribe (mono, sampleRate, [&wanted] { return wanted (AnalysisStage::transcribing, readEnd); });
+                if (transcription.cancelled)
+                    return;
                 hits.reserve (transcription.hits.size());
                 for (const auto& onset : transcription.hits)
                 {
@@ -307,7 +328,8 @@ namespace drum
             std::string saveError;
             if (! analysis::saveAnalysis (analysed, toStdPath (request.outputDir), fileInfo, saveError))
             {
-                result.error = utf8 ("解析の結果を書けない: ") + utf8 (saveError);
+                // 書く先の場所も出す（書けない場所 ＝ 読み取り専用、保護されたフォルダ、などを、利用者が見分けられるように）
+                result.error = utf8 ("解析の結果を書けない: ") + utf8Lossy (saveError) + utf8 ("。書く先: ") + request.outputDir.getFullPathName();
                 return;
             }
             result.writeSeconds = secondsSince (start);
@@ -334,7 +356,8 @@ namespace drum
         catch (const std::exception& e)
         {
             result.ok = false;
-            result.error = utf8 ("解析の途中で失敗した: ") + utf8 (std::string (e.what()));
+            // 例外の文には、ONNX Runtime の文（モデルのファイルの中のバイト列が入ることがある）も来るので、正しくないバイトを置き換える
+            result.error = utf8 ("解析の途中で失敗した: ") + utf8Lossy (std::string (e.what()));
         }
         if (result.cancelled)
             result.ok = false;

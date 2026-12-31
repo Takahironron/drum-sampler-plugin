@@ -21,6 +21,9 @@ class FeatureConfig:
     n_mels: int = 64
     f_min: float = 30.0
     f_max: float = 11000.0
+    # 対数メルは log(1 + log_scale × メルのパワー)。メルのパワーが 1/log_scale より小さい所は、対数にならず、パワーに比例する（床）。
+    # v6 までは 1000: 床が高く、E-GMD の音量（最大値の中央が −15 dBFS）では、打の 7〜9 割が床の下にある（2026-12-23 の記録）
+    log_scale: float = 1000.0
 
     @property
     def frame_rate(self) -> float:
@@ -56,7 +59,7 @@ def log_mel(x: np.ndarray, cfg: FeatureConfig = FeatureConfig()) -> np.ndarray:
     _, _, z = stft(x, nperseg=cfg.n_fft, noverlap=cfg.n_fft - cfg.hop, window="hann", padded=True, boundary="zeros")
     power = np.abs(z) ** 2
     mel = mel_filterbank(cfg) @ power
-    return np.log1p(1000.0 * mel).T.astype(np.float32)
+    return np.log1p(cfg.log_scale * mel).T.astype(np.float32)
 
 
 def frame_targets(hits: list[Hit], n_frames: int, cfg: FeatureConfig, classes: tuple[str, ...]) -> np.ndarray:

@@ -1,11 +1,14 @@
 // ドラムのステム（WAV）を採譜して、途中の値と打点を書き出す確認用のプログラム（DAW 無しで解析の入口を通す）。
 //
 // 使い方:
-//   TranscribeTest <model.onnx> <in.wav> <出力フォルダ> [--threads N] [--preload-library <ファイル>]
+//   TranscribeTest <model.onnx> <in.wav> <出力フォルダ> [--threads N] [--preload-library <ファイル>] [--skip-vc-runtime-check-before-load]
 //
 // ONNX Runtime は、このプログラムの隣に置いた共有ライブラリを実行時に読み込む（ビルドが写す。Source/Analysis/OnnxRuntimeLoader.h）。
 // `--preload-library` は、先に別の ONNX Runtime を読み込んでおく（DAW の中で、他のプラグインや Windows が別の版を読み込んでいる
-// 場面を作る。それでも隣のライブラリを使うことの確認用）。
+// 場面を作る。それでも隣のライブラリを使うことの確認用）。決まった版の Visual C++ の実行時 DLL（MSVCP140.dll）を渡すと、
+// DAW が古い版を先に読み込んでいる場面になる（Windows。古ければ、ONNX Runtime を読み込まずに断る）。
+// `--skip-vc-runtime-check-before-load` は、テスト用: 読み込む前の、実行時 DLL の確かめを飛ばして、読み込んだ後の確かめ
+// だけにする（その枝を、CI で通すため。OnnxRuntimeLoader.h の skipVcRuntimeCheckBeforeLoadForTests）。
 //
 // 出力フォルダにできるもの:
 //   features.f32   対数メル（float32、行優先の [フレーム × メル]）
@@ -108,10 +111,17 @@ int main (int argc, char** argv)
         using GetApiBase = const ApiBaseHead* (*)();
         const auto getApiBase = reinterpret_cast<GetApiBase> (preloaded.getFunction ("OrtGetApiBase"));
         const auto* base = getApiBase != nullptr ? getApiBase() : nullptr;
-        std::cout << "先に読み込んだ別の ONNX Runtime: " << args[preloadAt + 1].toRawUTF8() << "（版 "
-                  << (base != nullptr ? base->getVersionString() : "不明") << "）" << std::endl;
+        if (base != nullptr)
+            std::cout << "先に読み込んだ別の ONNX Runtime: " << args[preloadAt + 1].toRawUTF8() << "（版 " << base->getVersionString() << "）" << std::endl;
+        else // ONNX Runtime ではないライブラリ（決まった版の Visual C++ の実行時 DLL など。analysis/fetch_vc_runtime.py）
+            std::cout << "先に読み込んだライブラリ: " << args[preloadAt + 1].toRawUTF8() << std::endl;
     }
 
+    if (args.contains ("--skip-vc-runtime-check-before-load"))
+    {
+        skipVcRuntimeCheckBeforeLoadForTests();
+        std::cout << "読み込む前の、実行時 DLL の確かめを飛ばす（テスト用。読み込んだ後の確かめだけ）" << std::endl;
+    }
     std::string loadError;
     if (! loadOnnxRuntime ({}, loadError)) // このプログラムの隣に置いた共有ライブラリを読み込む（ビルドが写す）
     {
@@ -119,6 +129,8 @@ int main (int argc, char** argv)
         return 1;
     }
     std::cout << "ONNX Runtime " << onnxRuntimeVersion() << "（" << pathToUtf8 (onnxRuntimeLocation()) << "）" << std::endl;
+    if (const auto note = onnxRuntimeVcRuntimeNote(); ! note.empty()) // Windows だけ
+        std::cout << "Visual C++ の実行時 DLL（MSVCP140.dll）: " << note << std::endl;
 
     try
     {

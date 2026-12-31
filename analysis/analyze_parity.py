@@ -12,8 +12,13 @@
     python analyze_parity.py check 作業フォルダ        # 比べる（違えば終了コード 1）
     python analyze_parity.py run   作業フォルダ --tool <AnalyzeTest の実行ファイル>     # 上の 3 つを続けて行う
 
-- 検査用のステムは合成音の 4 本: 44.1 kHz（タムのパートあり）、48 kHz（タムの打が 4 つ未満 = タムのパート無し）、22.05 kHz（窓 1024）、
-  音の端に打のあるもの（`EDGE_HITS`。音の外を無音として位置を合わせる所と、キットの音の候補の決まりを通す）。
+- 検査用のステムは合成音の 5 本: 44.1 kHz（タムのパートあり）、48 kHz（タムの打が 4 つ未満 = タムのパート無し）、22.05 kHz（窓 1024）、
+  音の端に打のあるもの（`EDGE_HITS`。音の外を無音として位置を合わせる所と、キットの音の候補の決まりを通す）、
+  キックが、余韻の消える前に次の打が来る間隔で並ぶもの（`CUT_GAPS`。キットの音の選び方の「切れた音しか無い区分では、最も長い音」を
+  通す。他の 4 本は、この分岐を 1 区分しか通らない）。最も長い音が、同じ長さ（サンプル数）でいくつもある区分（その中の普通の音を選ぶ）も、
+  このステムが通す（本物の録音では、ほとんど出来ない: クラウドの標本の 34 曲に、1 区分も無い。合わせ直した時刻が、打ごとに少しずつ違う
+  ため。このステムは、間隔を 2 通りにして、同じ長さの音が出来やすくしてある）。どちらの区分も、足りているかを、検査の中で数える
+  （`check_cut_groups`）。
   打点は、正解に時刻の揺れ・取りこぼし・誤検出を足したもの（採譜の結果に似せる）。32 bit float の WAV と CSV なので、
   Python と C++ は同じ値を読む。
 - `--stems-dir data/egmd_stems`（`drums.wav` と `hits.mid` のあるフォルダの集まり）を付けると、本物の録音でも比べる
@@ -41,6 +46,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit  # noqa: E402
 from drumeval.analyzer import analyze, save_analysis  # noqa: E402
+from drumeval.extract import TAIL_CUT_DB, confident_segments, segment_features, tail_level_db  # noqa: E402
 from drumeval.labels import COARSE_CLASSES, load_hits, load_hits_csv, to_coarse  # noqa: E402
 from drumeval.synth import random_pattern, render  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
@@ -50,7 +56,16 @@ STATS_TOLERANCE = 1e-8  # kept／claimed の差の上限（その曲の最大値
 TIME_TOLERANCE = 1e-9  # 打点の時刻の差の上限（秒）
 VALUE_TOLERANCE = 1e-8  # ピーク（dB）、分離の確からしさ、特徴、強さの範囲の差の上限
 MIDI_OFFSETS = {"fewtoms_48000": 1.25}  # hits.mid の時刻に足す秒数（解析した区間がファイルの途中から始まるとき）。書いていないステムは 0
-SYNTH_STEMS = (("toms_44100", 20.0), ("fewtoms_48000", 12.0), ("small_22050", 9.0), ("ends_44100", 8.0))  # (名前_サンプリング周波数, 秒)
+SYNTH_STEMS = (("toms_44100", 20.0), ("fewtoms_48000", 12.0), ("small_22050", 9.0), ("ends_44100", 8.0),
+               ("cuts_44100", 24.0))  # (名前_サンプリング周波数, 秒)
+# 「cuts」のステムの、キックの打の間隔（秒。この 2 つから乱数で選ぶ）。合成のキックの余韻（−35 dB まで下がるのに、0.3〜1.2 秒。打ごとに違う）
+# より短いものが多いので、切り出したキックの音は、ほとんどが、余韻の途中で切れる（＝ キットの音の候補が、切れた音しか無い区分ばかりになる）。
+# 間隔が 2 通りなので、同じ区分（音量が近い。3 打ほど）の中に、長い音と短い音が混ざり、長い音が同じ長さで 2 つ以上ある区分も出来る
+# （間隔を 3〜4 通りにすると、同じ長さの音のある区分が、種によっては 1 つも出来ない）
+CUT_GAPS = (0.2, 0.33)
+# 「cuts」のステムのキックの 24 区分のうち、これより少なければ、ステムの作りが悪い（検査が、選び方の分岐を通っていない）:
+MIN_CUT_GROUPS = 10  # 切れた音しか無く、長さの違う音のある区分（いまの種で 22）
+MIN_TIE_GROUPS = 2  # そのうち、最も長い音が、同じ長さで 2 つ以上ある区分（いまの種で 4）
 # 「ends」のステムの、音の端の打（秒。負の値は、終わりからの秒数）:
 #   頭のキック = 音の外を無音として位置を合わせ、切り出しの頭を無音で埋めて、キットの音にする打（合わせた時刻が、頭から 2 ms 以内に
 #     来る位置に置く。このステムのキックは、パート分けの前ぶれの分、立ち上がりの約 3 ms 前が打点になる）
@@ -81,6 +96,12 @@ def make_stem(name: str, seconds: float, seed: int) -> tuple[np.ndarray, int, li
     if kind == "ends":  # 音の端の打だけを端に置く（他の打は端から離す。シンバルは、終わりの間際の 1 打だけにする）
         truth = [h for h in truth if 0.3 < h.time < seconds - 0.5 and to_coarse(h.cls) != "cymbal"]
         truth += [Hit(t if t >= 0 else seconds + t, cls, 110) for t, cls in EDGE_HITS]
+    if kind == "cuts":  # キックを、余韻が消える前に次の打が来る間隔で並べ直す（間隔は何通りか）
+        truth = [h for h in truth if to_coarse(h.cls) != "kick"]
+        t = 0.4
+        while t < seconds - 1.0:
+            truth.append(Hit(t, "kick", int(rng.integers(50, 128))))
+            t = round(t + float(rng.choice(CUT_GAPS)), 2)
     truth.sort(key=lambda h: h.time)
     x = render(truth, sr=sr, duration=seconds, variation=0.6, seed=seed + 1)
     x = x + 1e-4 * rng.standard_normal(x.size)  # 録音と同じく、薄い雑音を足す
@@ -112,10 +133,60 @@ def _or_nan(values: list) -> np.ndarray:
     return np.array([np.nan if v is None else float(v) for v in values], dtype=np.float64)
 
 
+def analyze_keeping_candidates(x: np.ndarray, sr: int, hits: list[Hit]):
+    """`analyze` の結果と、そのときキットの音の候補になった区間（`build_kit_by_level` に渡ったもの）。検査用のステムの確かめに使う。"""
+    import drumeval.analyzer as analyzer
+
+    candidates: list = []
+    build = analyzer.build_kit_by_level
+
+    def keep(segments, *args, **kwargs):
+        candidates.extend(segments)
+        return build(segments, *args, **kwargs)
+
+    analyzer.build_kit_by_level = keep
+    try:
+        return analyze(x, sr, hits=hits), candidates
+    finally:
+        analyzer.build_kit_by_level = build
+
+
+def check_cut_groups(name: str, a, candidates: list) -> None:
+    """「cuts」のステムが、キットの音の選び方の「切れた音しか無い区分では、最も長い音を選ぶ」を通っていることを確かめる
+    （通っていなければ、検査用のステムの作りが悪い）。区分けは `build_kit_by_level` と同じ（音量の順に、同じ数ずつ）。"""
+    segs = confident_segments([s for s in candidates if s.cls == "kick"])
+    layers = a.kit.parts.get("kick", [])
+    chosen = set(layers[0].source_times) if layers else set()
+    problems = []
+    if not chosen or len(segs) <= len(chosen):
+        problems.append(f"キックの候補が、キットの音の数より多くない（候補 {len(segs)}、キットの音 {len(chosen)}）")
+    else:
+        peaks = np.array([segment_features(s.audio, a.sr)[0] for s in segs])
+        n_cut = n_mixed = n_ties = 0
+        for group in np.array_split(np.argsort(peaks, kind="stable"), len(chosen)):
+            if any(tail_level_db(segs[i].audio, a.sr) < TAIL_CUT_DB for i in group):
+                continue
+            sizes = sorted(segs[i].audio.size for i in group)
+            picked = [segs[i].audio.size for i in group if segs[i].time in chosen]
+            if picked != [sizes[-1]]:
+                problems.append(f"切れた音しか無い区分で、最も長い音が選ばれていない（長さ {sizes}、選ばれた音 {picked}）")
+            n_cut += 1
+            n_mixed += sizes[0] != sizes[-1]
+            n_ties += sizes[0] != sizes[-1] and sizes.count(sizes[-1]) > 1
+        if n_mixed < MIN_CUT_GROUPS:
+            problems.append(f"切れた音しか無く、長さの違う音のある区分が少ない（{n_mixed}。{MIN_CUT_GROUPS} 以上のはず）")
+        if n_ties < MIN_TIE_GROUPS:
+            problems.append(f"最も長い音が、同じ長さで 2 つ以上ある区分が少ない（{n_ties}。{MIN_TIE_GROUPS} 以上のはず）")
+        print(f"{name}: キックの {len(chosen)} 区分のうち、切れた音しか無い区分 {n_cut}（そのうち、長さの違う音のある区分 {n_mixed}、"
+              f"最も長い音が同じ長さで 2 つ以上ある区分 {n_ties}）")
+    if problems:
+        raise SystemExit(f"{name}: " + "／".join(problems))
+
+
 def python_reference(work: Path, name: str) -> dict:
     """C++ のプログラムと同じ入力（WAV と CSV）を読んで、Python の参照実装で解析する。結果を `python_<名前>.npz` などに書く。"""
     x, sr = load_mono(str(work / f"{name}.wav"), None)
-    a = analyze(x, sr, hits=load_hits_csv(work / f"{name}_hits.csv"))
+    a, candidates = analyze_keeping_candidates(x, sr, load_hits_csv(work / f"{name}_hits.csv"))
     parts = [n for n in a.parts if n != "residual"]
     names = parts + ["residual"]
     kit_samples = [s for layers in a.kit.parts.values() for layer in layers for s in layer.samples]
@@ -137,6 +208,8 @@ def python_reference(work: Path, name: str) -> dict:
     (work / f"python_{name}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     if name.startswith("ends_"):
         check_edge_hits(name, a)
+    if name.startswith("cuts_"):
+        check_cut_groups(name, a, candidates)
     return meta
 
 

@@ -1,10 +1,13 @@
 #include "KitModel.h"
 
 #include "BuiltInSounds.h"
+#include "AudioFileChecks.h"
+#include "JsonFile.h"
 #include "Text.h"
 
 #include <algorithm>
 #include <cmath>
+#include <new>
 
 namespace kit
 {
@@ -94,24 +97,50 @@ namespace kit
         part.choke = (part.cls != "cymbal");
     }
 
+    /** kit.json の dB の値（ピーク、強さの範囲）として使える数か: 数で、絶対値が maxDbMagnitude 以下。
+        JSON は、1e999 のように、読むと無限大になる数を書ける。±1e308 のような値も、引き算で無限大になる */
+    static bool readDb (const juce::var& v, double& out) noexcept
+    {
+        if (! (v.isDouble() || v.isInt() || v.isInt64()))
+            return false;
+        out = (double) v;
+        return std::abs (out) <= KitModel::maxDbMagnitude; // 数でない値も、ここで外れる
+    }
+
     bool KitModel::loadFromJson (const juce::File& kitJson, juce::String& error)
     {
-        const auto parsed = juce::JSON::parse (kitJson);
-        if (! parsed.isObject())
+        // 確保に失敗したら、断る（受け止めないと、DAW ごと落ちる。AudioFileChecks.h の 3）
+        try
         {
-            error = drum::utf8 ("kit.json を読めない: ") + kitJson.getFullPathName();
+            return loadFromJsonOrThrow (kitJson, error);
+        }
+        catch (const std::bad_alloc&)
+        {
+            error = drum::outOfMemoryMessage() + kitJson.getFullPathName();
             return false;
         }
+    }
+
+    bool KitModel::loadFromJsonOrThrow (const juce::File& kitJson, juce::String& error)
+    {
+        juce::var parsed;
+        const auto read = drum::readJsonFile (kitJson, parsed);
+        // isObject() は、配列でも true を返す。項目の表（DynamicObject）であることを確かめる
         const auto* obj = parsed.getDynamicObject();
+        if (obj == nullptr)
+        {
+            error = drum::utf8 ("kit.json を読めない: ") + kitJson.getFullPathName();
+            if (read.failed())
+                error += drum::utf8 ("（") + read.getErrorMessage() + drum::utf8 ("）");
+            return false;
+        }
         const auto partsVar = obj->getProperty ("parts");
-        if (! partsVar.isObject())
+        if (partsVar.getDynamicObject() == nullptr)
         {
             error = drum::utf8 ("kit.json に parts が無い");
             return false;
         }
 
-        juce::AudioFormatManager formats;
-        formats.registerBasicFormats();
         const auto dir = kitJson.getParentDirectory();
         const auto ranges = obj->getProperty ("level_range_db");
         std::vector<Part> parts;
@@ -135,25 +164,40 @@ namespace kit
                 {
                     const auto rel = files[i].toString();
                     const auto file = dir.getChildFile (rel);
-                    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-                    if (reader == nullptr)
+                    // 音声ファイルは、ここを通して開く（付属の塊を読み手に読ませない、ビット数とヘッダーの言う形を、確保の前に確かめる。
+                    // ヘッダーの言う長さがファイルより長ければ、ファイルにある分だけ読む。AudioFileChecks.h の 2〜7）
+                    auto opened = drum::openAudioFile (file, maxSoundSeconds);
+                    if (opened.reader == nullptr || opened.reader->numChannels == 0)
                     {
-                        error = drum::utf8 ("WAV を読めない: ") + file.getFullPathName();
+                        error = (opened.problem.isNotEmpty() ? opened.problem : drum::utf8 ("WAV を読めない: ")) + file.getFullPathName();
                         return false;
                     }
+                    const auto& reader = opened.reader;
                     Sample s;
                     s.file = rel;
                     s.sampleRate = reader->sampleRate;
                     const int n = (int) reader->lengthInSamples;
                     juce::AudioBuffer<float> tmp ((int) reader->numChannels, n);
-                    reader->read (&tmp, 0, n, 0, true, true);
+                    tmp.clear(); // 読み手が写さなかった所が、確保しただけのメモリのまま、音にならないように（AudioFileChecks.h の 3）
+                    if (! reader->read (&tmp, 0, n, 0, true, true))
+                    {
+                        error = drum::utf8 ("音声ファイルを途中までしか読めない: ") + file.getFullPathName();
+                        return false;
+                    }
+                    // キットの音は、サンプルをそのまま鳴らすので、数でない値・桁外れに大きい値が 1 つでもあれば断る（AudioFileChecks.h の 1）
+                    drum::BadSamples bad;
+                    for (int ch = 0; ch < tmp.getNumChannels(); ++ch)
+                        bad.add (tmp.getReadPointer (ch), n);
+                    if (bad.any())
+                    {
+                        error = bad.message() + file.getFullPathName();
+                        return false;
+                    }
                     s.buffer.setSize (1, n);
                     s.buffer.clear();
                     for (int ch = 0; ch < tmp.getNumChannels(); ++ch)
                         s.buffer.addFrom (0, 0, tmp, ch, 0, n, 1.0f / (float) tmp.getNumChannels());
-                    if (peaks.isArray() && i < peaks.getArray()->size())
-                        s.peakDb = (double) peaks[i];
-                    else
+                    if (! (peaks.isArray() && i < peaks.getArray()->size() && readDb (peaks[i], s.peakDb)))
                         s.peakDb = 20.0 * std::log10 ((double) s.buffer.getMagnitude (0, n) + 1.0e-9);
                     part.samples.push_back (std::move (s));
                 }
@@ -163,10 +207,11 @@ namespace kit
                 finishPart (part);
                 // 強さ 1〜127 が対応する打のピークの範囲 [下限, 上限]（解析が、元の曲の打の音量から決めたもの）
                 const auto range = ranges.isObject() ? ranges.getProperty (kv.name, juce::var()) : juce::var();
-                if (range.isArray() && range.getArray()->size() == 2 && (double) range[1] > (double) range[0])
+                double lo = 0.0, hi = 0.0;
+                if (range.isArray() && range.getArray()->size() == 2 && readDb (range[0], lo) && readDb (range[1], hi) && hi > lo)
                 {
-                    part.levelLoDb = (double) range[0];
-                    part.levelHiDb = (double) range[1];
+                    part.levelLoDb = lo;
+                    part.levelHiDb = hi;
                 }
                 parts.push_back (std::move (part));
             }

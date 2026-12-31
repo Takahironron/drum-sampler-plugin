@@ -17,6 +17,20 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 
+# Windows（MSVC）: C++ の実行時ライブラリを、実行ファイルと VST3 の中に入れる（/MT。2026-12-26）。
+# 入れない形（/MD。CMake の既定）だと、PC に入っている Visual C++ の実行時 DLL（MSVCP140.dll、VCRUNTIME140.dll、
+# VCRUNTIME140_1.dll ＝ 「Visual C++ 再頒布可能パッケージ」）に頼る:
+#   - 無い PC では、Standalone が起動せず、VST3 が DAW に読み込まれない
+#   - プラグインは DAW のプロセスの中で動くので、DAW が先に読み込んだ版を使うことになる。Visual Studio 2022 17.10 からの
+#     コンパイラで作ったものは、14.38 より前の MSVCP140.dll では、鍵（std::mutex）を最初に使う所で落ちる
+#     （2026-12-26 の CI の成果物は、この形だった: MSVC 19.44。_Mtx_lock を取り込み、_Mtx_init_in_situ を取り込まない。
+#     境目の版は、同じ形の onnxruntime.dll で確かめた: docs/phase0/結果/2026-12-26_Windowsの実行時ライブラリ.md）
+# ここより後で作るターゲットの全部に効く（/MT と /MD を混ぜると、リンクできない）。CI の Windows のジョブが、
+# 実行ファイルと VST3 が、この DLL を取り込んでいないことを確かめる。
+# onnxruntime.dll は別（配布物のまま ＝ プロセスが先に読み込んだ実行時 DLL か、PC のものに頼る。無ければ、解析だけが、読み込みの
+# 所で失敗する。古ければ（14.38 より前）、落ちるので、読み込む前に断る ＝ Source/Analysis/OnnxRuntimeLoader.cpp）
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+
 # 検査を付けてビルドする（確認用。GCC と Clang）。確認用のプログラムを通して、誤りをその場で止めて見つける。
 #   -DDRUM_SANITIZE=ON      メモリ検査（AddressSanitizer と UndefinedBehaviorSanitizer）: 解放した後のメモリを読む、配列の外を
 #                           読み書きする、解放し忘れる、など。CI の Linux で PluginMixTest と PluginJobTest を通す
@@ -105,11 +119,13 @@ set(DRUM_PLUGIN_SOURCES
     Source/AnalysisJob.h
     Source/AnalysisPage.cpp
     Source/AnalysisPage.h
+    Source/AudioFileChecks.h
     Source/BuiltInSounds.cpp
     Source/BuiltInSounds.h
     Source/Handoff.h
     Source/HitLaneView.cpp
     Source/HitLaneView.h
+    Source/JsonFile.h
     Source/KitModel.cpp
     Source/KitModel.h
     Source/KitPage.cpp
@@ -126,6 +142,7 @@ set(DRUM_PLUGIN_SOURCES
     Source/Preview.h
     Source/SampleEngine.cpp
     Source/SampleEngine.h
+    Source/StateXml.h
     Source/StemAnalysis.cpp
     Source/StemAnalysis.h
     Source/StemAudio.cpp
@@ -190,6 +207,41 @@ target_compile_definitions(AnalyzeStem PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=
 target_link_libraries(AnalyzeStem PRIVATE juce::juce_audio_utils drum_analysis drum_transcriber PUBLIC juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
 drum_use_utf8(AnalyzeStem)
 drum_copy_onnxruntime(AnalyzeStem)
+
+# プラグインが DAW の中で動く形（ホストの実行ファイルとは別のフォルダの DLL の中で、解析する）を、DAW 無しで通す確認用の 2 つ:
+#   AnalyzeStemModule  解析の全体（AnalyzeStem と同じ処理）を、共有ライブラリにしたもの。ONNX Runtime を、隣に写す
+#   ModuleHostTest     それを、別のフォルダから、絶対パスで読み込んで、解析を呼ぶ小さいホスト（解析 → 外す → 読み込み直す → 解析）
+# ほかの確認用のプログラムは、どれも実行ファイルで、ONNX Runtime が隣にある ＝ 「DLL の中から、自分の隣の ONNX Runtime を探して
+# 読み込む」形を通すのは、この 2 つだけ（pluginval は、プラグインを読み込むが、解析は動かさない）。検査は
+# analysis/pipeline_parity.py module（CI: transcribe-parity.yml の Windows）。製品には入れない。
+#   cmake --build build --target AnalyzeStemModule ModuleHostTest
+# 出力の場所は、設定（Release など）に依らず、build/ModuleHostTest/module と build/ModuleHostTest/host（別々のフォルダ）。
+add_library(AnalyzeStemModule SHARED Tools/AnalyzeStemModule.cpp Source/StemAnalysis.cpp)
+target_compile_definitions(AnalyzeStemModule PRIVATE JUCE_STANDALONE_APPLICATION=1 JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_MODAL_LOOPS_PERMITTED=0)
+target_link_libraries(AnalyzeStemModule PRIVATE juce::juce_audio_formats drum_analysis drum_transcriber juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+set_target_properties(AnalyzeStemModule PROPERTIES
+    PREFIX ""
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/ModuleHostTest/module>"
+    LIBRARY_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/ModuleHostTest/module>")
+drum_use_utf8(AnalyzeStemModule)
+drum_copy_onnxruntime(AnalyzeStemModule)
+
+add_executable(ModuleHostTest Tools/ModuleHostTest.cpp)
+target_link_libraries(ModuleHostTest PRIVATE ${CMAKE_DL_LIBS})
+set_target_properties(ModuleHostTest PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}/ModuleHostTest/host>"
+    # このホストだけ、C++ の実行時ライブラリを DLL から使う（/MD）: 多くの DAW と同じく、MSVCP140.dll を PC から読み込んでいる形にする
+    # （ONNX Runtime は、それにつながる）。ほかのターゲットは、上の CMAKE_MSVC_RUNTIME_LIBRARY の通り、中に入れる（/MT）。
+    # ホストとモジュールは、C の関数 1 つだけでつながるので、実行時ライブラリが別々でも、リンクの上の問題は無い
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+if(MSVC)
+    target_compile_options(ModuleHostTest PRIVATE /W4)
+else()
+    target_compile_options(ModuleHostTest PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+drum_use_utf8(ModuleHostTest)
 
 # プラグインのプロセッサーを画面なしで動かして、裏の解析（AnalysisJob）を通す確認用のコンソールプログラム:
 # 解析 → キットの差し替え、途中で中止、解析の途中でプラグインを閉じる、失敗の知らせ。

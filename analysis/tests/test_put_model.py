@@ -100,6 +100,13 @@ def test_put_model_refuses(tmp_path, remote, capsys):
     _fake_model(src, "crnn_egmd_v10", {"kick": 0.5})  # v1 で始まるが、v1 ではない
     assert not put_model.EVAL_ONLY.match("crnn_egmd_v10") and not put_model.EVAL_ONLY.match("crnn_egmd_v6")
 
+    # 評価用に限るモデルの重みから学習したモデルも、置かない（json の init_from）
+    _fake_model(src, "crnn_egmd_v11", {"kick": 0.5})
+    meta = json.loads((src / "crnn_egmd_v11.json").read_text(encoding="utf-8"))
+    (src / "crnn_egmd_v11.json").write_text(json.dumps({**meta, "init_from": "crnn_egmd_v5.best.pt"}), encoding="utf-8")
+    assert put_model.main(["crnn_egmd_v11", *args]) == 2
+    assert "重みから学習してある" in capsys.readouterr().err and not repo.exists()
+
     assert put_model.main(["crnn_egmd_v9", *args]) == 2  # ファイルが無い
     assert "無い" in capsys.readouterr().err and not repo.exists()
 
@@ -117,3 +124,15 @@ def test_put_model_refuses(tmp_path, remote, capsys):
     _git(public, "remote", "set-url", "origin", "https://github.com/Takahironron/drum-sampler-plugin.git")
     assert put_model.main(["crnn_egmd_v10", "--from", str(src), "--models-repo", str(public), "--url", str(remote)]) == 2
     assert "公開のリポジトリ" in capsys.readouterr().err and not (public / "crnn_egmd_v10.onnx").exists()
+
+
+def test_describe_shows_the_v7_recipe():
+    """v7 からの項目（増強の版、対数メルの床、生音のキット、初期値）も、置く前に画面に出す。無い項目（v6 まで）は、出さない。"""
+    old = "\n".join(put_model.describe({"trained_on": "E-GMD (CC BY 4.0)", "thresholds": {"kick": 0.8}}))
+    assert "学習の条件" not in old and "初期値" not in old
+    new = "\n".join(put_model.describe({
+        "trained_on": "E-GMD (CC BY 4.0) + synthetic 0.15 + StemGMD single hits (CC BY 4.0) 0.3", "augment": "v7",
+        "features": {"sr": 22050, "log_scale": 1000000.0}, "sample_kits": ["heavy", "roots"], "sample_kit_ratio": 0.3,
+        "init_from": "crnn_egmd_v6.best.pt", "thresholds": {"kick": 0.8}}))
+    assert "学習の条件: 増強 v7、対数メルの log_scale 1e+06、生音のキット 2 種（heavy、roots）を、区間の 0.3 に" in new
+    assert "初期値: crnn_egmd_v6.best.pt" in new and "StemGMD single hits" in new
