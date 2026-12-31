@@ -3,11 +3,13 @@
 
 作る:  python analysis/frontier/blind_page.py make data/stems v6 v6n --out data/listen/v6_v6n
 聞く:  できたフォルダの `index.html` をブラウザで開く（インターネットは要らない）。終わったら「答えを保存」で answers.json が落ちてくる
-読む:  python analysis/frontier/blind_page.py read data/listen/v6_v6n ~/Downloads/answers.json
-       （ファイルの代わりに、終わりの画面に出る「答えの文字」を、そのまま "…" で渡してもよい）
+読む:  python analysis/frontier/blind_page.py read "答えの文字"
+       （終わりの画面に出る文字。答え合わせに要る分も入っているので、これだけで数えられる。answers.json で読むときは、
+       read data/listen/v6_v6n ~/Downloads/answers.json）
 
 - 各曲から、2 つの再現の違いが大きい所を 8 秒ずつ選ぶ（違いの無い所を聞いても、何も分からないため）。
 - X と Y のどちらがどちらかは、くじで決める（組ごとに、半々）。ページにも、ファイルの名前にも出ない（答え合わせは `key.json`。聞き終わるまで開かない）。
+  終わりの画面の「答えの文字」にだけ、`#` の後に、どちらがどちらだったかが入る（`seal`。別の所で数えられるように）。
 - 音の大きさは、元に合わせてそろえてある（大きい方が良く聞こえるのを防ぐ）。
 - `--single` を付けると、音を埋め込んだ 1 つのファイル（index.html だけ）にする。人に渡すとき用（音は FLAC）。`--mp3` で、音の大きさが 4 分の 1 ほどになる。
 - `--reveal` を付けると、答え終わった後に、その場で答え合わせ（組ごとの数）を見られる。`--label fr0=いまの製品と同じ` の形で、見せる名前を付ける。
@@ -23,6 +25,7 @@ import base64
 import html
 import io
 import json
+import re
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
@@ -66,11 +69,12 @@ button:disabled{opacity:.45;cursor:default}.src button{flex:1;min-width:96px;fon
 <div class="card" id="done" hidden><h1>終わり</h1><p><span id="sum"></span>下の文字をコピーして、そのまま渡してください（ファイルで渡すなら「答えを保存」）。</p><textarea id="code" readonly rows="4" aria-label="答えの文字"></textarea><div class="row"><button id="copy">コピー</button><button id="save">答えを保存</button><button id="back">見直す</button><button id="reveal" hidden>答え合わせを見る</button></div><div id="result" aria-live="polite"></div></div>
 __CREDIT__
 </main><script>
-const N=__N__,WHY=__WHY__,ID=__ID__,KEY="blind:"+ID,CLIPS=__CLIPS__,HID=__REVEAL__;
+const N=__N__,WHY=__WHY__,ID=__ID__,KEY="blind:"+ID,CLIPS=__CLIPS__,HID=__REVEAL__,SEAL=__SEAL__;
 let st;try{st=JSON.parse(localStorage.getItem(KEY))}catch(e){}if(!st)st={i:0,a:{}};
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 let src="r",au={},playing=false;
-const code=()=>ID+":"+[...Array(N).keys()].map(i=>{const q=st.a[i]||{};return q.pick?q.pick+(q.sure??"")+(q.why||[]).map(w=>"abcdefghi"[w]).join(""):"-"}).join(",");
+const dec=t=>new TextDecoder().decode(Uint8Array.from(atob(t),c=>c.charCodeAt(0)));
+const code=()=>ID+":"+[...Array(N).keys()].map(i=>{const q=st.a[i]||{};return q.pick?q.pick+(q.sure??"")+(q.why||[]).map(w=>"abcdefghi"[w]).join(""):"-"}).join(",")+"#"+dec(SEAL);
 const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(st))}catch(e){}};
 $("#why").innerHTML=WHY.map((w,i)=>`<button data-w="${i}">${w}</button>`).join("");
 // 音は、先に全部読んでから鳴らす（途中から読めない配り方のサーバーでは、切り替えたときに頭へ戻ってしまうため）。手元のファイルは、そのまま読む
@@ -97,7 +101,7 @@ $("#stop").onclick=end;$("#next").onclick=()=>{if(st.i===N-1)end();else{st.i++;s
 $("#copy").onclick=async()=>{const t=$("#code");t.select();try{await navigator.clipboard.writeText(t.value)}catch(e){document.execCommand("copy")}$("#copy").textContent="コピーした"};
 $("#reveal").hidden=!HID;
 const chance=(w,n)=>{let c=1,t=0;const k=Math.max(w,n-w);for(let i=0;i<=n;i++){if(i>=k||i<=n-k)t+=c;c=c*(n-i)/(i+1)}return Math.min(1,t/2**n)};
-$("#reveal").onclick=()=>{const k=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(HID),c=>c.charCodeAt(0)))),box=$("#result");box.textContent="";
+$("#reveal").onclick=()=>{const k=JSON.parse(dec(HID)),box=$("#result");box.textContent="";
   k.pairs.forEach(([a,b],j)=>{let n=[0,0],m=[0,0];k.t.forEach(([p,first],i)=>{const q=st.a[i];if(p!==j||!q||!q.pick)return;const w=(q.pick==="x")===first?0:1;n[w]++;if(q.sure)m[w]++});
     const h=document.createElement("h2"),e=document.createElement("p"),t=n[0]+n[1];h.textContent=`「${k.labels[a]||a}」と「${k.labels[b]||b}」`;
     e.textContent=t?`元に近いと答えた数: 「${k.labels[a]||a}」 ${n[0]}、「${k.labels[b]||b}」 ${n[1]}（違いが分かった問だけなら ${m[0]} と ${m[1]}）。偶然でも、これだけかたよる確率は ${Math.round(100*chance(n[0],t))}%。`:"答えた問が無い。";box.append(h,e)});
@@ -197,10 +201,40 @@ def song_trials(job: tuple) -> list[tuple]:
     return out
 
 
+def seal(key: list[dict], pairs: list[tuple[str, str]]) -> str:
+    """答え合わせに要る分を、短い文字にする（答えの文字の、`#` の後ろ）: `組,組/問,問,…`。
+
+    問は `<組の番号><組の 1 つ目がある側 x か y>.<曲>.<始まりの秒>.<1 つ目の「耳」×1000>.<2 つ目の「耳」×1000>.<物差しごとに、1 つ目の方が良いか（16 進）>`。
+    """
+    out = []
+    for t in key:
+        A, B = t["pair"]
+        m = t["measures"]
+        bits = sum(1 << i for i, (k, _) in enumerate(MEASURES) if m[A][k] < m[B][k])
+        song = re.sub(r"[.,/#:\s]", "_", t["song"])
+        out.append(f"{pairs.index((A, B))}{'x' if t['x'] == A else 'y'}.{song}.{t['start']:.0f}.{m[A]['ear'] * 1000:.0f}.{m[B]['ear'] * 1000:.0f}.{bits:x}")
+    return ",".join(f"{A}~{B}" for A, B in pairs) + "/" + ",".join(out)
+
+
+def unseal(name: str, text: str) -> dict:
+    """`seal` の逆: key.json と同じ形（物差しは、どちらが良いかだけが元と同じ。「耳」の値は `ear` に入れる）。"""
+    head, _, body = text.partition("/")
+    pairs, trials = [tuple(p.split("~")) for p in head.split(",")], []
+    for q in body.split(","):
+        side, song, start, ea, eb, bits = q.split(".")
+        A, B = pairs[int(side[:-1])]
+        x, y = (A, B) if side[-1] == "x" else (B, A)
+        better = [bool(int(bits, 16) >> i & 1) for i in range(len(MEASURES))]
+        trials.append({"song": song, "start": float(start), "x": x, "y": y, "pair": [A, B], "ear": {A: int(ea) / 1000, B: int(eb) / 1000},
+                       "measures": {A: {k: 1.0 - b for (k, _), b in zip(MEASURES, better)}, B: {k: float(b) for (k, _), b in zip(MEASURES, better)}}})
+    return {"id": name, "tags": list(pairs[0]), "trials": trials}
+
+
 def make(a) -> int:
     rng = np.random.default_rng(a.seed)
     pairs = [(a.first, a.second)] + [tuple(p.split(":")) for p in a.also]
-    jobs = [(d, pairs, a.original, a.per_song, a.seconds) for d in sorted(p for p in a.stems.iterdir() if p.is_dir())]
+    want = {s for s in a.songs.split(",") if s}
+    jobs = [(d, pairs, a.original, a.per_song, a.seconds) for d in sorted(p for p in a.stems.iterdir() if p.is_dir()) if not want or d.name in want]
     with ProcessPoolExecutor(a.jobs) if a.jobs > 1 else nullcontext() as ex:
         trials = [t for part in (ex.map(song_trials, jobs) if ex else map(song_trials, jobs)) for t in part]
     if a.questions:  # 組ごとに、くじで減らす
@@ -240,21 +274,23 @@ def make(a) -> int:
                 (a.out / "clips" / f"{k + 1:03d}_{name}.{ext}").write_bytes(encode(v, sr, ext))
         clips.append(uri)
         key.append({"song": song, "start": round(t0, 2), "x": order[0], "y": order[1], "pair": [A, B], "measures": {t: measure(line(x, sr), line(v, sr), sr) for t, v in y.items()}})
-    name = f"{a.out.name}-{len(key)}-{a.seed}"
+    name = re.sub(r"[#:,]", "_", f"{a.out.name}-{len(key)}-{a.seed}")
     (a.out / "key.json").write_text(json.dumps({"id": name, "tags": [a.first, a.second], "trials": key}, ensure_ascii=False, indent=1), encoding="utf-8")
     page = PAGE.replace("__N__", str(len(key))).replace("__WHY__", json.dumps(REASONS, ensure_ascii=False)).replace("__ID__", json.dumps(name, ensure_ascii=False))
     page = page.replace("__CREDIT__", f"<p><small>{html.escape(a.credit)}</small></p>" if a.credit else "").replace("__CLIPS__", json.dumps(clips) if a.single else "null").replace("__EXT__", ext)
     labels = dict(v.split("=", 1) for v in a.label)
     hidden = json.dumps({"labels": labels, "pairs": pairs, "t": [[pairs.index(tuple(t["pair"])), t["x"] == t["pair"][0]] for t in key]}, ensure_ascii=False)
     page = page.replace("__REVEAL__", json.dumps(base64.b64encode(hidden.encode("utf-8")).decode("ascii")) if a.reveal else "null")
+    page = page.replace("__SEAL__", json.dumps(base64.b64encode(seal(key, pairs).encode("utf-8")).decode("ascii")))
     (a.out / "index.html").write_text(page, encoding="utf-8")
     print(f"{len(key)} 問（1 問 {a.seconds:g} 秒）。ブラウザで開く: {a.out / 'index.html'}（{(a.out / 'index.html').stat().st_size / 1e6:.1f} MB）")
     return 0
 
 
 def parse_code(text: str) -> dict:
-    """終わりの画面の「答えの文字」→ answers.json と同じ形。"""
-    name, _, body = text.strip().rpartition(":")
+    """終わりの画面の「答えの文字」→ answers.json と同じ形。`#` の後ろがあれば、key.json と同じ形にして `key` に入れる。"""
+    text, _, sealed = "".join(text.split()).partition("#")  # 途中で折り返された文字でも読めるように、空白と改行は捨てる
+    name, _, body = text.rpartition(":")
     out = {}
     for i, q in enumerate(body.split(",")):
         if q and q[0] in "xy":
@@ -262,7 +298,7 @@ def parse_code(text: str) -> dict:
             out[str(i)] = {"pick": q[0], "why": ["abcdefghi".index(c) for c in q[1:] if c in "abcdefghi"]}
             if sure.isdigit():
                 out[str(i)]["sure"] = int(sure)
-    return {"id": name, "answers": out}
+    return {"id": name, "answers": out, **({"key": unseal(name, sealed)} if sealed else {})}
 
 
 def sign_test(wins: int, n: int) -> float:
@@ -307,7 +343,7 @@ def report_pair(key: dict, ans: dict, pair: tuple[str, str]) -> str:
     return "\n".join(out) + "\n"
 
 
-def main() -> int:
+def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     m = sub.add_parser("make")
@@ -316,6 +352,7 @@ def main() -> int:
     m.add_argument("second")
     m.add_argument("--out", type=Path, required=True)
     m.add_argument("--original", default="original_cut", help="元の WAV の名前（拡張子なし）")
+    m.add_argument("--songs", default="", help="a01,a03 のように、曲を絞る")
     m.add_argument("--per-song", type=int, default=4)
     m.add_argument("--seconds", type=float, default=8.0)
     m.add_argument("--seed", type=int, default=0)
@@ -328,13 +365,20 @@ def main() -> int:
     m.add_argument("--label", action="append", default=[], help="答え合わせで見せる名前（fr0=いまの製品と同じ の形）")
     m.add_argument("--credit", default="", help="ページの下に出す、音の出典")
     r = sub.add_parser("read")
-    r.add_argument("folder", type=Path)
-    r.add_argument("answers", help="answers.json か、答えの文字")
+    r.add_argument("folder", nargs="?", type=Path, default=None, help="ページのフォルダ（答えの文字に # の後ろがあれば、要らない）")
+    r.add_argument("answers", help="答えの文字か、answers.json")
+    return ap
+
+
+def main() -> int:
+    ap = parser()
     a = ap.parse_args()
     if a.cmd == "make":
         return make(a)
-    key = json.loads((a.folder / "key.json").read_text(encoding="utf-8"))
-    ans = parse_code(a.answers) if ":" in a.answers and not Path(a.answers).exists() else json.loads(Path(a.answers).read_text(encoding="utf-8"))
+    ans = json.loads(Path(a.answers).read_text(encoding="utf-8")) if a.answers.endswith(".json") else parse_code(a.answers)
+    if a.folder is None and "key" not in ans:
+        ap.error("答えの文字に、# の後ろ（答え合わせに要る分）が無い。ページのフォルダも渡す")
+    key = ans["key"] if a.folder is None else json.loads((a.folder / "key.json").read_text(encoding="utf-8"))
     if key["id"] != ans.get("id"):
         print(f"答えが、このフォルダのものではない（{ans.get('id')} と {key['id']}）", file=sys.stderr)
         return 1

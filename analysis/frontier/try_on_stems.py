@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """研究で効いた直しを、手元のステムで試して、聞き比べの WAV を書く（製品のコードは変えない）。
 
-    python analysis/frontier/try_on_stems.py data/stems --model analysis/models/crnn_egmd_v6.onnx
+    python analysis/frontier/try_on_stems.py data/stems --model analysis/models/crnn_egmd_v7.onnx --whole --page data/results/kiki_a
 
-各曲のフォルダの `original_cut.wav`（`run_eval.py --render` が書いた、60 秒ほどの元の音）を解析し、MIDI だけで鳴らした音を、同じフォルダに書く:
+上の形は、曲のドラムの最初から最後までで作り（`--whole`）、目隠しの聞き比べのページまで書く（`--page`）。どちらも付けないと、各曲のフォルダの `original_cut.wav`
+（`run_eval.py --render` が書いた、60 秒ほどの元の音）を解析し、MIDI だけで鳴らした音を、同じフォルダに書く:
 
 - `rerender_midi_fr0.wav`  いまの製品と同じ（比べる相手）
 - `rerender_midi_fr1.wav`  **強さだけ**を直したもの。キットの音も形も、いまのまま。打ごとの MIDI の強さを、「鳴らした音」と「元の音」の聞こえの差が
@@ -25,12 +26,20 @@
 実際より良く聞こえる。製品と同じ条件で聞くのは、こちら。`fw1t` の音の数は、曲の長さに合わせて増やす（4 分で 96）。強さは、`fr` の形より動かしにくくしてある（製品に入れるときの形。
 `docs/research/フロンティア研究/実験/5_鳴らした音で直す.md` の 5 の (b2)）。
 
-60 秒なら 1 曲 1〜2 分。`--whole` なら、4 分の曲で 5〜8 分と、メモリ 3.3 GB ほど（3 分の音で測った 203 秒・2.5 GB からの見込み）。`--jobs 2` で、2 曲ずつ同時に走る。上書きするのは、ここに挙げた名前のファイルだけ。音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
+`--page <フォルダ>` を付けると、終わった後に、目隠しの聞き比べのページ（`blind_page.py`）まで作る: いま（`fw0`）と ①②③（`fw1t`）、いま（`fw0`）と ①（`fw1`）を、
+12 問ずつ。ページに使わないステレオの形は、作らない（その分、速い）。
+
+60 秒なら 1 曲 1〜2 分。`--whole` なら、ページまで入れて、曲の長さとほぼ同じ時間（クラウドの 4 コアで、412 秒の曲が 412 秒）と、その曲でメモリ 5.2 GB。
+`--jobs 2` で、2 曲ずつ同時に走る（メモリも 2 倍）。途中で止まったら、同じコマンドをもう一度走らせる（できている曲は飛ばす。採譜モデル・ドラムの WAV・
+道具のコードのどれかが変わっていれば、作り直す）。上書きするのは、ここに挙げた名前のファイルと、`rerender_fw.json`（`fr` なら `rerender_fr.json`。できた曲の印）だけ。
+音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import sys
 import time
@@ -49,6 +58,7 @@ from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 from drumeval.labels import Hit  # noqa: E402
 from drumeval.stems import find_stem  # noqa: E402
+from frontier import blind_page  # noqa: E402
 from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.exp6_refit import KEEP, STAY  # noqa: E402
@@ -60,6 +70,7 @@ from frontier.stereo import joined, split, stereo_kits  # noqa: E402
 
 SOUNDS = 48  # 段の表を持たせるときの、種類ごとの音の数（表が無いと、増やした分の多くは、どの強さでも鳴らない）
 SOUNDS_PER_SEC = 96 / 240  # `--whole` のときの、曲の長さに合わせた音の数（4 分で 96。段は 127 なので、それが上限）
+QUESTIONS = 12  # `--page` の、組ごとの問の数（12 問中 10 問が片方なら、差があると言える目安）
 COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
 
@@ -128,11 +139,38 @@ def level_to(x: np.ndarray, y: np.ndarray, sr: int) -> np.ndarray:
     return (y * min(gain_to(x, y.reshape(len(y), -1).mean(axis=1), sr), 0.99 / (np.max(np.abs(y)) + 1e-9))).astype(np.float32)
 
 
+def made_from(job: tuple) -> dict:
+    """その曲の結果が、何から作られるか（採譜モデル、元の音、選んだ形、道具のコード）。同じなら、作り直さない。"""
+    d, model, adapt, more, whole, stereo = job
+    code = hashlib.sha1()
+    for p in sorted([*Path(__file__).parent.glob("*.py"), *(Path(__file__).parents[1] / "drumeval").glob("*.py")]):
+        code.update(p.read_bytes())
+    src = (find_stem(d) if whole else d / "original_cut.wav").stat()
+    return {"model": [model.name, model.stat().st_size], "source": [src.st_size, src.st_mtime_ns], "forms": [adapt, more, stereo], "code": code.hexdigest()}
+
+
+def one_song_or_why(job: tuple) -> tuple[str, dict | None, dict, float | str]:
+    """`one_song` と同じ。前に作ってあれば、その値を返す（秒は 0）。失敗したら (曲, None, {}, 理由)（1 曲の失敗で、残りの曲を止めない）。"""
+    d, whole = job[0], job[4]
+    note, made = d / f"rerender_{'fw' if whole else 'fr'}.json", made_from(job)
+    if note.exists():
+        old = json.loads(note.read_text(encoding="utf-8"))
+        if old.get("made") == made and all((d / f"rerender_midi_{n}.wav").exists() for n in old["rows"]):
+            return d.name, old["rows"], old["sides"], 0.0
+        note.unlink()
+    try:
+        name, rows, sides, sec = one_song(job)
+    except Exception as e:  # noqa: BLE001（メモリ不足、読めない WAV など。理由を出して、次の曲へ）
+        return d.name, None, {}, f"{type(e).__name__}: {e}"
+    note.write_text(json.dumps({"made": made, "rows": rows, "sides": sides}, ensure_ascii=False), encoding="utf-8")
+    return name, rows, sides, sec
+
+
 def one_song(job: tuple) -> tuple[str, dict, dict, float]:
     """1 曲分の WAV を書き、(曲, 種類ごとの距離, 左右を別々に測った「耳」, 秒) を返す。"""
     import soundfile as sf
 
-    d, model, adapt, more, whole = job
+    d, model, adapt, more, whole, stereo = job
     t0, name0 = time.time(), "original_cut_whole" if whole else "original_cut"
     os.environ["FRONTIER_MODEL"] = str(model)
     if whole:
@@ -140,7 +178,9 @@ def one_song(job: tuple) -> tuple[str, dict, dict, float]:
         sf.write(d / f"{name0}.wav", x.astype(np.float32), sr)
     else:
         x, sr = read(d / "original_cut.wav")
-        X = stereo_cut(d, x, sr)
+        X = stereo_cut(d, x, sr) if stereo else None
+    if not stereo:
+        X = None
     if X is not None:
         sf.write(d / f"{name0}_stereo.wav", X.astype(np.float32), sr)
     rows: dict[str, dict[str, float]] = {}
@@ -167,13 +207,16 @@ def main() -> int:
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--songs", default="", help="a01,a03 のように、曲を絞る")
     ap.add_argument("--whole", action="store_true", help="60 秒の切り出しではなく、曲の最初から最後までで作る（fw0・fw1・fw1t …）")
-    ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる曲の数（`--whole` の 4 分の曲で、1 曲あたりメモリ 3.3 GB ほど）")
+    ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる曲の数（`--whole` の 7 分の曲で、1 曲あたりメモリ 5.2 GB）")
     ap.add_argument("--more", action="store_true", help="段の表を使わない形（fr2）と、ノートを増やした形（fr3）も書く")
     ap.add_argument("--adapt", action="store_true")
     ap.add_argument("--out", type=Path, default=None, help="表を書く Markdown")
+    ap.add_argument("--page", type=Path, default=None, help="終わったら、目隠しの聞き比べのページを、このフォルダに作る（ステレオの形は作らない）")
     a = ap.parse_args()
     if not a.model.exists():
         ap.error(f"採譜モデルが無い: {a.model}")
+    if a.page and (a.page / "index.html").exists():
+        ap.error(f"ページが、もうある: {a.page}（別の名前にする）")
     want = {s for s in a.songs.split(",") if s}
     ready = (lambda d: find_stem(d) is not None) if a.whole else (lambda d: (d / "original_cut.wav").exists())
     dirs = [d for d in sorted(p for p in a.stems.iterdir() if p.is_dir()) if (not want or d.name in want) and ready(d)]
@@ -181,13 +224,21 @@ def main() -> int:
         ap.error(f"{a.stems} の下に、" + ("ドラムの WAV のある曲のフォルダが無い" if a.whole else "original_cut.wav のある曲のフォルダが無い（先に run_eval.py --render）"))
     table: dict[str, dict[str, dict[str, float]]] = {}
     stereo: dict[str, dict[str, float]] = {}
-    jobs = [(d, a.model, a.adapt, a.more, a.whole) for d in dirs]
+    jobs, failed = [(d, a.model, a.adapt, a.more, a.whole, a.page is None) for d in dirs], []
+    print(f"{len(jobs)} 曲を処理する（1 曲終わるごとに、1 行出る）", flush=True)
     with ProcessPoolExecutor(max(a.jobs, 1)) if a.jobs > 1 else nullcontext() as ex:
-        for name, rows, sides, sec in (ex.map(one_song, jobs) if ex else map(one_song, jobs)):
+        for name, rows, sides, sec in (ex.map(one_song_or_why, jobs) if ex else map(one_song_or_why, jobs)):
+            if rows is None:
+                failed.append(name)
+                print(f"{name}: 失敗した（{sec}）。残りの曲を続ける", flush=True)
+                continue
             table[name] = rows
             if sides:
                 stereo[name] = sides
-            print(f"{name}: " + "  ".join(f"{n} {r['ear']:.3f}" for n, r in rows.items()) + f"（耳 ＝ 聞こえ＋抜け＋余分。{sec:.0f} 秒）", flush=True)
+            print(f"{name}: " + "  ".join(f"{n} {r['ear']:.3f}" for n, r in rows.items()) + f"（耳 ＝ 聞こえ＋抜け＋余分。{f'{sec:.0f} 秒' if sec else '前に作ったもの'}）", flush=True)
+    if not table:
+        print("できた曲が無い", file=sys.stderr)
+        return 1
     names = list(next(iter(table.values())))
     lines = ["| 曲 | " + " | ".join(f"{n} {label}" for _, label in COLUMNS[:2] for n in names) + " |", "|---" * (1 + 2 * len(names)) + "|"]
     for s, r in table.items():
@@ -206,6 +257,14 @@ def main() -> int:
     if a.out:
         a.out.parent.mkdir(parents=True, exist_ok=True)
         a.out.write_text(md, encoding="utf-8")
+    if failed:
+        print(f"できなかった曲: {'、'.join(failed)}（同じコマンドをもう一度走らせると、この曲だけをやり直す。メモリ不足なら `--jobs 1`）", flush=True)
+    if a.page:
+        w = "fw" if a.whole else "fr"
+        return blind_page.make(blind_page.parser().parse_args([
+            "make", str(a.stems), f"{w}0", f"{w}1t", "--also", f"{w}0:{w}1", "--original", "original_cut_whole" if a.whole else "original_cut",
+            "--questions", str(QUESTIONS), "--songs", ",".join(table), "--jobs", str(max(a.jobs, 1)), "--reveal",
+            "--label", f"{w}0=いまの製品と同じ", "--label", f"{w}1t=直した形（全部）", "--label", f"{w}1=直した形（強さだけ）", "--out", str(a.page)]))
     return 0
 
 

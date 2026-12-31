@@ -171,7 +171,9 @@ def test_build_is_the_same_procedure_as_the_product():
 
 def test_blind_page_hides_the_answer_and_reads_it_back(tmp_path, song):
     """目隠しのページ: どちらがどちらかはページに書かれず、鍵のファイルで答え合わせができる。答えは、そのフォルダのものだけを受け取る。"""
+    import base64
     import json
+    import re
     import subprocess
 
     import soundfile as sf
@@ -210,6 +212,11 @@ def test_blind_page_hides_the_answer_and_reads_it_back(tmp_path, song):
     r = run("read", one, code)
     assert r.returncode == 0 and "good が近い 1、bad が近い 0" in r.stdout and "best が近い 1、bad が近い 0" in r.stdout
     assert "| 打が抜けている | 0 | 1 |" in r.stdout  # best を選んだ問で、選ばなかった bad に付けた印
+    # 終わりの画面の文字には、`#` の後に、答え合わせに要る分が入る。フォルダが無くても、同じ数え方ができる（途中で折り返されていても）
+    sealed = base64.b64decode(re.search(r'SEAL="([^"]+)"', page).group(1)).decode("utf-8")
+    alone = run("read", (code + "#" + sealed)[:40] + "\n " + (code + "#" + sealed)[40:])
+    assert alone.returncode == 0 and alone.stdout == r.stdout
+    assert run("read", code).returncode == 2  # `#` の後ろが無い文字だけでは、数えられない
 
 
 def test_notes_unsplit_is_the_same_sound_as_the_product(song):
@@ -490,12 +497,73 @@ def test_whole_song_mode_uses_the_stem_from_start_to_end(tmp_path):
     song = tmp_path / "a01"
     song.mkdir()
     sf.write(song / "mix_drums_take1.wav", np.stack([x + side, x - side], axis=1).astype(np.float32), SR, subtype="FLOAT")
-    name, rows, sides, _ = one_song((song, model, False, False, True))
+    name, rows, sides, _ = one_song((song, model, False, False, True, True))
     assert name == "a01" and list(rows) == ["fw0", "fw1", "fw1t"] and {"fw1s", "fw1ts"} <= set(sides)
     for f in ("original_cut_whole", "original_cut_whole_stereo", *(f"rerender_midi_{t}" for t in ("fw0", "fw1", "fw1t", "fw1s", "fw1ts"))):
         assert abs(sf.info(str(song / f"{f}.wav")).frames - x.size) <= 1
     assert not list(song.glob("*_fr*.wav")) and find_stem(song).name == "mix_drums_take1.wav"
     assert rows["fw1"]["ear"] <= rows["fw0"]["ear"] + 0.02
+
+
+def test_one_command_makes_the_page_and_picks_up_where_it_stopped(tmp_path):
+    """`try_on_stems.py --whole --page`: 2 曲同時（Windows では spawn で起きる）に作って、ページまで書く。読めない曲があっても残りを続け、もう一度走らせると、できた曲は飛ばす。"""
+    import subprocess
+
+    sf = pytest.importorskip("soundfile")
+    pytest.importorskip("onnxruntime")
+    root = Path(__file__).resolve().parents[1]
+    x = render([Hit(0.3 + 0.25 * k, ("kick", "hihat", "snare", "hihat")[k % 4], 100 - 3 * (k % 5)) for k in range(40)], sr=SR, duration=10.8)
+    x = 0.5 * x / np.max(np.abs(x))
+    for name, v in (("a01", x), ("a02", x[SR // 2 :])):
+        (tmp_path / "stems" / name).mkdir(parents=True)
+        sf.write(tmp_path / "stems" / name / "drum.wav", np.stack([v, 0.8 * v], axis=1), SR, subtype="FLOAT")
+    (tmp_path / "stems" / "a03").mkdir()
+    (tmp_path / "stems" / "a03" / "drum.wav").write_bytes(b"not a wav")
+    run = lambda page: subprocess.run([sys.executable, str(root / "frontier" / "try_on_stems.py"), str(tmp_path / "stems"), "--model", str(root / "models" / "crnn_synth_v0.onnx"),  # noqa: E731
+                                       "--whole", "--jobs", "2", "--page", str(tmp_path / page)], capture_output=True, text=True, encoding="utf-8")
+    r = run("page1")
+    assert r.returncode == 0, r.stderr
+    assert "a03: 失敗した" in r.stdout and "できなかった曲: a03" in r.stdout and "前に作ったもの" not in r.stdout
+    text = (tmp_path / "page1" / "index.html").read_text(encoding="utf-8")
+    assert "a01" not in text and "fw1t" not in text and len(list((tmp_path / "page1" / "clips").glob("*_r.wav"))) >= 4
+    assert not list((tmp_path / "stems" / "a01").glob("*_fw1s.wav"))  # ページに使わない形は、作らない
+    r = run("page2")
+    assert r.returncode == 0 and r.stdout.count("前に作ったもの") == 2 and (tmp_path / "page2" / "index.html").exists()
+    assert run("page2").returncode == 2  # もうあるページは、上書きしない
+
+
+def test_commands_in_the_readme_match_the_tools(monkeypatch, capsys):
+    """研究の README のコマンド（Takahiro が、そのまま PowerShell に貼る）の引数が、いまの道具に合っているか。見るのは、引数を読む所まで。"""
+    import argparse
+    import re
+    import runpy
+    import shlex
+
+    root = Path(__file__).resolve().parents[2]
+    text = (root / "docs" / "research" / "フロンティア研究" / "README.md").read_text(encoding="utf-8")
+    commands = [c for c in re.findall(r"^ *python \.\./drum-frontier/(analysis/frontier/\w+\.py) (.*)$", text, re.M) if "<" not in c[1]]  # 「<…>」で省いた書き方は、そのままでは走らない
+    assert len(commands) >= 6  # 拾い方が壊れて、何も見ていない、を防ぐ
+    real = argparse.ArgumentParser.parse_args
+
+    class Parsed(Exception):
+        pass
+
+    def stop_after_parsing(self, args=None, namespace=None):
+        real(self, args, namespace)
+        raise Parsed
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", stop_after_parsing)
+    bad = []
+    for script, args in commands:
+        monkeypatch.setattr(sys, "argv", [script, *shlex.split(args)])
+        try:
+            runpy.run_path(str(root / script), run_name="__main__")
+            bad.append((script, args, "引数を読まずに終わった"))
+        except Parsed:
+            pass
+        except SystemExit:
+            bad.append((script, args, capsys.readouterr().err[-300:]))
+    assert not bad, bad
 
 
 def test_level_errors_count_only_matched_hits_and_ignore_a_common_offset():
