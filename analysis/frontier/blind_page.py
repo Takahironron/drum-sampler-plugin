@@ -202,7 +202,7 @@ def song_trials(job: tuple) -> list[tuple]:
 
 
 def seal(key: list[dict], pairs: list[tuple[str, str]]) -> str:
-    """答え合わせに要る分を、短い文字にする（答えの文字の、`#` の後ろ）: `組,組/問,問,…`。
+    """答え合わせに要る分を、短い文字にする（答えの文字の、`#` の後ろ）: `組,組/問,問,…;`（終わりの `;` は、途中で切れていない印）。
 
     問は `<組の番号><組の 1 つ目がある側 x か y>.<曲>.<始まりの秒>.<1 つ目の「耳」×1000>.<2 つ目の「耳」×1000>.<物差しごとに、1 つ目の方が良いか（16 進）>`。
     """
@@ -213,13 +213,15 @@ def seal(key: list[dict], pairs: list[tuple[str, str]]) -> str:
         bits = sum(1 << i for i, (k, _) in enumerate(MEASURES) if m[A][k] < m[B][k])
         song = re.sub(r"[.,/#:\s]", "_", t["song"])
         out.append(f"{pairs.index((A, B))}{'x' if t['x'] == A else 'y'}.{song}.{t['start']:.0f}.{m[A]['ear'] * 1000:.0f}.{m[B]['ear'] * 1000:.0f}.{bits:x}")
-    return ",".join(f"{A}~{B}" for A, B in pairs) + "/" + ",".join(out)
+    return ",".join(f"{A}+{B}" for A, B in pairs) + "/" + ",".join(out) + ";"
 
 
 def unseal(name: str, text: str) -> dict:
-    """`seal` の逆: key.json と同じ形（物差しは、どちらが良いかだけが元と同じ。「耳」の値は `ear` に入れる）。"""
-    head, _, body = text.partition("/")
-    pairs, trials = [tuple(p.split("~")) for p in head.split(",")], []
+    """`seal` の逆: key.json と同じ形（物差しは、どちらが良いかだけが元と同じ。「耳」の値は `ear` に入れる）。途中で切れていれば ValueError。"""
+    if not text.endswith(";"):
+        raise ValueError("終わりの印が無い")
+    head, _, body = text[:-1].partition("/")
+    pairs, trials = [tuple(p.split("+")) for p in head.split(",")], []
     for q in body.split(","):
         side, song, start, ea, eb, bits = q.split(".")
         A, B = pairs[int(side[:-1])]
@@ -298,7 +300,12 @@ def parse_code(text: str) -> dict:
             out[str(i)] = {"pick": q[0], "why": ["abcdefghi".index(c) for c in q[1:] if c in "abcdefghi"]}
             if sure.isdigit():
                 out[str(i)]["sure"] = int(sure)
-    return {"id": name, "answers": out, **({"key": unseal(name, sealed)} if sealed else {})}
+    ans = {"id": name, "answers": out}
+    try:
+        ans["key"] = unseal(name, sealed)
+    except (ValueError, IndexError):  # `#` の後ろが無いか、途中で切れている（答えの分だけなら、ページのフォルダと合わせて数えられる）
+        pass
+    return ans
 
 
 def sign_test(wins: int, n: int) -> float:
@@ -377,7 +384,7 @@ def main() -> int:
         return make(a)
     ans = json.loads(Path(a.answers).read_text(encoding="utf-8")) if a.answers.endswith(".json") else parse_code(a.answers)
     if a.folder is None and "key" not in ans:
-        ap.error("答えの文字に、# の後ろ（答え合わせに要る分）が無い。ページのフォルダも渡す")
+        ap.error("答えの文字の、# の後ろ（答え合わせに要る分）が、無いか、途中で切れている。ページの「コピー」で写し直すか、ページのフォルダも渡す")
     key = ans["key"] if a.folder is None else json.loads((a.folder / "key.json").read_text(encoding="utf-8"))
     if key["id"] != ans.get("id"):
         print(f"答えが、このフォルダのものではない（{ans.get('id')} と {key['id']}）", file=sys.stderr)

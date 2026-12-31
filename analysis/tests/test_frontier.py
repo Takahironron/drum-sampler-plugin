@@ -216,7 +216,11 @@ def test_blind_page_hides_the_answer_and_reads_it_back(tmp_path, song):
     sealed = base64.b64decode(re.search(r'SEAL="([^"]+)"', page).group(1)).decode("utf-8")
     alone = run("read", (code + "#" + sealed)[:40] + "\n " + (code + "#" + sealed)[40:])
     assert alone.returncode == 0 and alone.stdout == r.stdout
-    assert run("read", code).returncode == 2  # `#` の後ろが無い文字だけでは、数えられない
+    for cut in (code, code + "#" + sealed[:-1], code + "#" + sealed[:20]):  # `#` の後ろが無いか、途中で切れていれば、文字だけでは数えない
+        bad = run("read", cut)
+        assert bad.returncode == 2 and "Traceback" not in bad.stderr
+    kept = run("read", one, code + "#" + sealed[:20])  # ページのフォルダがあれば、答えの分だけで数えられる
+    assert kept.returncode == 0 and kept.stdout == r.stdout
 
 
 def test_notes_unsplit_is_the_same_sound_as_the_product(song):
