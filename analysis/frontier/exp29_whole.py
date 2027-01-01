@@ -13,10 +13,10 @@
 - ①             24 音のまま、打の強さを、鳴らした音の聞こえの差で選び直す
 - 72＋①         72 音で、① だけ（段の表は無し）
 - ①②③          曲の長さに合わせた音の数（4 分で 96）と、段の表
-- …＋守り        「1 回叩くと 2 つ鳴る音」を避ける守り（`guard.py`）を足した形
+- …＋守り        「1 回叩くと 2 つ鳴る音」と「短く鳴る音」を避ける守り（`guard.py`）を足した形（「2 つ目だけ」は、前の方だけ）
 - 代表＋…        キットの音を、曲の打をひととおり代表するように選ぶ（`cover.py`）。`代表＋①②③＋守り` が、`try_on_stems.py --whole` の `fw1t`
 
-いつも測るのは `FORMS` の 5 つ。残り（`MORE`）は、`--all-forms` のときだけ。
+いつも測るのは `FORMS` の 4 つ。残り（`MORE`）は、`--all-forms` のときだけ（`--table --all-forms` で、残りもそろった曲だけの表）。
 
 `--sections 秒` を付けると、パート分けだけを区切りごとに行った形（`区切り・…`）も測る。採譜とパート分けは、曲ごとに 1 回だけ計算して、`FRONTIER_WORK` の
 `exp29/` に置く（1 曲 200 MB ほど）。形ごとに書き足していくので、途中で止めても、続きから走る。
@@ -60,9 +60,9 @@ from whole_song_check import hit_diffs, summarize_diffs, view_energy  # noqa: E4
 
 CUT_SEC = 60.0
 OUT, KEEP_PARTS = WORK / "results" / "exp29", WORK / "exp29"
-FORMS = ("いま", "72＋音色", "①＋守り", "①②③＋守り", "代表＋①②③＋守り")
-MORE = ("①", "72＋①", "①②③")
-IN_SECTIONS = ("いま", "72＋音色", "①②③＋守り")
+FORMS = ("いま", "72＋音色", "①＋守り", "代表＋①②③＋守り")
+MORE = ("①②③＋守り", "代表＋①②③＋守り（2 つ目だけ）", "①②③＋守り（2 つ目だけ）", "①＋守り（2 つ目だけ）", "①②③", "72＋①", "①")
+IN_SECTIONS = ("いま", "72＋音色", "①②③＋守り（2 つ目だけ）")
 HEADS = (("キックの頭の高域", "kick", "頭", "high"), ("スネアの頭の高域", "snare", "頭", "high"), ("スネアの尾", "snare", "尾", "all"), ("キックの尾", "kick", "尾", "all"))
 
 
@@ -96,13 +96,13 @@ def numbers(x, sr, hits, kit, energy, window) -> dict:
 
 
 def form(name, x, sr, hits, parts, stats):
-    """(打, キット, 秒, 守りに触れる打の数)。"""
+    """(打, キット, 秒, 「2 つ目の音」の守りに触れる打の数)。守りは 2 つ（`guard.py`）。「2 つ目だけ」は、「短く鳴る音」の守りを外したもの。"""
     dur, audio = x.size / sr, {c: v for c, v in parts.items() if c != "residual"}
     size = 72 if name.startswith("72") else int(np.clip(round(SOUNDS_PER_SEC * dur), SOUNDS, 127)) if "②③" in name else 24
     b24 = build(parts, stats, hits, sr)
     b = b24 if size == 24 else build(parts, stats, hits, sr, kit_size=size)
     t, kit = time.time(), ordered(cover_kit(b, x, sr, size) if name.startswith("代表") else b.kit)
-    guard = (lambda *q, **kw: Guarded(*q, audio, **kw)) if "守り" in name else None
+    guard = (lambda *q, **kw: Guarded(*q, audio, short="2 つ目だけ" not in name, **kw)) if "守り" in name else None
     if "①" not in name:
         hs = match_timbre(b.hits, b.levels_db, b.kit, {c: (v, sr) for c, v in audio.items()}, 2.0) if "音色" in name else b.hits
         out = hs, b.kit
@@ -120,7 +120,7 @@ def form(name, x, sr, hits, parts, stats):
         R = Spread(x, ordered(k), sr)
         R.load(items_of(hs, k))
     sec = time.time() - t
-    g = Guarded(x, R.kit, sr, audio)
+    g = Guarded(x, R.kit, sr, audio, short=False)
     g.load([Item(i.cls, i.time, i.level) for i in R.every()])
     return *out, sec, count_second(R, g)
 
@@ -181,10 +181,11 @@ def one(arg):
     return d.name, res
 
 
-def table(res: list[tuple[str, dict]]) -> None:
-    order = [*FORMS, *MORE, "切り出し", *(f"区切り・{n}" for n in IN_SECTIONS)]
-    res = [(s, r) for s, r in res if all(n in r["forms"] for n in FORMS)]
+def table(res: list[tuple[str, dict]], more: bool = False) -> None:
+    order = [*FORMS, *(MORE if more else ()), "切り出し", *(f"区切り・{n}" for n in IN_SECTIONS)]
+    res = [(s, r) for s, r in res if all(n in r["forms"] for n in (*FORMS, *(MORE if more else ())))]
     if not res:
+        print("全部の形がそろった曲が、まだ無い")
         return
     names = [n for n in order if all(n in r["forms"] for _, r in res)]
     full = [n for n in names if "ear" in res[0][1]["forms"][n]]
@@ -230,8 +231,7 @@ def main() -> int:
         res = [(d.name, json.loads(p.read_text(encoding="utf-8"))) for d in dirs if (p := OUT / f"{tag}_{d.name}.json").exists()]
     else:
         res = pmap(one, [(d, str(a.model), tag, a.sections, a.all_forms) for d in dirs], workers=a.workers)
-    if res:
-        table(res)
+    table(res, a.all_forms)
     return 0
 
 

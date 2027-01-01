@@ -8,6 +8,9 @@
 採点は、打をまとめた F（正解と ±50 ms）と、MIDI だけで鳴らした音の距離（強さだけ選び直した形）。
 
     python frontier/exp13_hits.py [stemgmd,egmdci,egmd] [1e-4,3e-4,1e-3]
+    python frontier/exp13_hits.py mdb 3e-4                                  本物の録音に、人が打点を付けたもの（`exp30_mdb.py`。採点にだけ使う ＝ λ を、これで選ばない）
+    python frontier/exp13_hits.py mdb:<分離し直したステムの所> 3e-4              同じ曲を、分離し直したもの
+どれも、採譜モデルは `FRONTIER_MODEL`。環境変数 `FRONTIER_WORKERS` で、同時に走らせる数。
 """
 import json
 import os
@@ -16,7 +19,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from frontier.common import WORK, base_analysis, list_song_dirs, load_song, pmap  # noqa: E402
+from frontier.common import WORK, Song, base_analysis, list_song_dirs, load_song, pmap  # noqa: E402
 from frontier.earrender import EarRenderer, Item  # noqa: E402
 from frontier.exp4_threshold import match, probabilities  # noqa: E402
 from frontier.exp6_refit import STAY, agreement, pairs, refit_levels  # noqa: E402
@@ -27,7 +30,7 @@ import numpy as np  # noqa: E402
 from drumeval.analyzer import analyze  # noqa: E402
 from drumeval.extract import level_for_velocity, render_midi  # noqa: E402
 from drumeval.features import pick_hits  # noqa: E402
-from drumeval.labels import COARSE_CLASSES, Hit  # noqa: E402
+from drumeval.labels import COARSE_CLASSES, Hit, to_coarse  # noqa: E402
 
 LEVELS = (-6.0, -3.0, -1.5, 0.0, 1.5, 3.0, 6.0)
 RESPLIT = os.environ.get("FRONTIER_RESPLIT", "1") == "1"
@@ -119,10 +122,29 @@ def revise(x, sr, a, model, lam: float = 3e-4) -> list[Hit]:
     return [Hit(h.time, h.cls, None) for h in R.result()[0]]
 
 
+def mdb_dirs(where: str) -> list[tuple[str, Path]]:
+    """MDB Drums++ の曲。`where` が空なら配られた録音、そうでなければ `<where>/<曲>/drums.wav`。"""
+    from frontier.exp30_mdb import songs
+
+    F = [(n, Path(where) / n / "drums.wav" if where else w) for n, w, _ in songs()]
+    return [(f"mdb{'sep' if where else ''}", w) for _, w in F if w.exists()]
+
+
+def load(corpus: str, d: Path) -> Song:
+    if not corpus.startswith("mdb"):
+        return load_song(corpus, d)
+    from frontier.compare_renders import read
+    from frontier.exp30_mdb import songs
+
+    name, ref = next((n, r) for n, w, r in songs() if d in (w, d.parent.parent / n / "drums.wav"))
+    x, sr = read(d)
+    return Song(f"{corpus}_{name}", corpus, d.parent, x, sr, sorted((Hit(h.time, to_coarse(h.cls), h.velocity) for h in ref if 0 <= h.time < x.size / sr), key=lambda h: h.time))
+
+
 def one(arg):
     corpus, d, lams = arg
-    s = load_song(corpus, d)
-    a = base_analysis(s, "v6")
+    s = load(corpus, d)
+    a = base_analysis(s, Path(os.environ["FRONTIER_MODEL"]).stem.split("_")[-1])  # 「v6」「v7」
     prob, cfg, classes, thr = probabilities(s.x, s.sr, os.environ["FRONTIER_MODEL"])
     rows = {}
 
@@ -189,9 +211,11 @@ def table(res) -> None:
 
 if __name__ == "__main__":
     t0 = time.time()
-    corpora = tuple(sys.argv[1].split(",")) if len(sys.argv) > 1 else ("stemgmd", "egmdci", "egmd")
+    want = (sys.argv[1] if len(sys.argv) > 1 else "stemgmd,egmdci,egmd").split(",")
     lams = tuple(float(v) for v in sys.argv[2].split(",")) if len(sys.argv) > 2 else (1e-4, 3e-4, 1e-3)
-    res = pmap(one, [(c, d, lams) for c, d in list_song_dirs(corpora)][: int(sys.argv[3]) if len(sys.argv) > 3 else None])
-    (WORK / "results" / "exp13_hits.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+    dirs = [q for c in want for q in (mdb_dirs(c.partition(":")[2]) if c.startswith("mdb") else list_song_dirs((c,)))][: int(sys.argv[3]) if len(sys.argv) > 3 else None]
+    res = pmap(one, [(c, d, lams) for c, d in dirs], int(os.environ.get("FRONTIER_WORKERS", 4)))
+    tag = "" if want[0] in ("stemgmd", "egmdci", "egmd") else f"_{dirs[0][0]}"
+    (WORK / "results" / f"exp13_hits{tag}_{Path(os.environ['FRONTIER_MODEL']).stem.split('_')[-1]}.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
     print(f"{time.time() - t0:.0f} 秒")
     table(res)

@@ -1,4 +1,4 @@
-// 「2 つ目の音」の守り（analysis/frontier/guard.py と、extract.second_onset_sec・timbre.own_segments）を C++ で書いた下書き。製品のコードではない。
+// 「2 つ目の音」と「短く鳴る音」の守り（analysis/frontier/guard.py と、extract.second_onset_sec・timbre.own_segments）を C++ で書いた下書き。製品のコードではない。
 // 中に 2 つ目の音の立ち上がりがあるキットの音を、その打の自分の音と位置が合わないときは、その打では使わない（スネアとハイハットだけ）。
 #pragma once
 
@@ -37,34 +37,52 @@ inline double secondOnset(const double* x, long size, int sr) {
     return kNoSecond;
 }
 
-struct Part { double maxLen = 0; std::vector<double> audio; };  // 分けたパートの音（空なら、その種類は守らない）と、1 打の長さの上限（秒）
+// 音の終わり（フェードの前の 20 ms）の大きさ ÷ ピーク（dB）。extract.tail_level_db。製品の Extract.cpp の tailLevelDb と同じ
+inline double tailLevelDb(const std::vector<double>& a, int sr) {
+    const size_t n1 = (size_t) (0.03 * sr), n0 = (size_t) (0.01 * sr);
+    if (a.size() < n1 + 8) return 0.0;
+    double sum = 0, peak = 0;
+    for (size_t i = a.size() - n1; i < a.size() - n0; ++i) sum += a[i] * a[i];
+    for (double v : a) peak = std::max(peak, std::abs(v));
+    return 20.0 * std::log10(std::sqrt(sum / (double) (n1 - n0)) / (peak + 1e-12) + 1e-12);
+}
+
+struct Part { double maxLen = 0; std::vector<double> audio; };  // 1 打の長さの上限（秒）と、分けたパートの音（空なら、「2 つ目の音」は守らない種類）
 
 // 打ごとに「使わない音」を決めて R.bar に入れる。kit の並びは R.cls の pool と同じ（ピークの小さい順）。duration は、音の全体の長さ（秒）
+// - 2 つ目の音: 中に、後から鳴ったほかの打が入っている音
+// - 短く鳴る音: 余韻の途中で切れていて、その打が鳴っていられる長さより短い音（次の打で止める種類だけ）
 inline void setBars(Renderer& R, const std::vector<std::vector<Sample>>& kit, const std::vector<Part>& parts, int sr, double duration) {
-    constexpr double nearSec = 0.015, roomSec = 0.02;
+    constexpr double nearSec = 0.015, roomSec = 0.02, shortSec = 0.02, tailCutDb = -35.0, whole = 1e9;
     R.bar.assign(R.items.size(), {});
     const long lead = std::lrint(kLeadSec * sr);
     for (size_t c = 0; c < kit.size(); ++c) {
         const Part& part = parts[c];
-        if (part.audio.empty()) continue;
-        std::vector<double> second;
-        bool any = false;
-        for (const Sample& s : kit[c]) { second.push_back(secondOnset(s.audio.data(), (long) s.audio.size(), sr)); any |= second.back() < kNoSecond; }
-        if (!any) continue;
+        std::vector<double> second, ends;
+        bool anySecond = false, anyShort = false;
+        for (const Sample& s : kit[c]) {
+            second.push_back(part.audio.empty() ? kNoSecond : secondOnset(s.audio.data(), (long) s.audio.size(), sr));
+            ends.push_back(R.cls[c].choked && tailLevelDb(s.audio, sr) >= tailCutDb ? (double) s.audio.size() / sr - kLeadSec : whole);
+            anySecond |= second.back() < kNoSecond; anyShort |= ends.back() < whole;
+        }
+        if (!anySecond && !anyShort) continue;
         const auto& list = R.byClass[c];
         const long size = (long) part.audio.size();
         for (size_t k = 0; k < list.size(); ++k) {
             const double t = R.items[(size_t) list[k]].time, next = k + 1 < list.size() ? R.items[(size_t) list[k + 1]].time : duration;
-            const long p = std::lrint(t * sr), from = std::max(p - lead, 0L);
-            long to = p - lead + (long) (part.maxLen * sr);
-            if (k + 1 < list.size()) to = std::min(to, std::lrint(next * sr) - 2 * lead);
-            to = std::max(std::min(to, size), 0L);
-            const double own = to > from ? secondOnset(part.audio.data() + from, to - from, sr) : kNoSecond;
+            double own = kNoSecond;
+            if (anySecond) {
+                const long p = std::lrint(t * sr), from = std::max(p - lead, 0L);
+                long to = p - lead + (long) (part.maxLen * sr);
+                if (k + 1 < list.size()) to = std::min(to, std::lrint(next * sr) - 2 * lead);
+                to = std::max(std::min(to, size), 0L);
+                if (to > from) own = secondOnset(part.audio.data() + from, to - from, sr);
+            }
             std::vector<char> bar(second.size(), 0);
             bool some = false;
             for (size_t j = 0; j < second.size(); ++j) {
                 const bool heard = second[j] < next - t - roomSec, fits = own < kNoSecond && std::abs(second[j] - own) <= nearSec;
-                bar[j] = heard && !fits; some |= bar[j] != 0;
+                bar[j] = (heard && !fits) || std::min(next - t, part.maxLen) > ends[j] + shortSec; some |= bar[j] != 0;
             }
             if (some) R.bar[(size_t) list[k]] = std::move(bar);
         }

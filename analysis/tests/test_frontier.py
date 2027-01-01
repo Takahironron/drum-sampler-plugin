@@ -528,6 +528,30 @@ def test_guard_keeps_a_sound_that_plays_twice_away_from_single_hits():
     assert G.n_barred() == 0 and all(G.seat(i)[0] == two for i in G.every() if i.time in (0.8, 3.3))
 
 
+def test_guard_keeps_a_cut_sound_away_from_hits_that_can_ring_longer():
+    """「短く鳴る音」の守り（実験 32）: 余韻の途中で切れたキックは、すぐ次の打が来る打には使ってよく、長く鳴っていられる打には使わない。数え方は、本作業の「短く鳴る打」と同じ。"""
+    from drumeval.extract import short_ringing_hits
+    from frontier.guard import Guarded
+
+    whole = _tone(60, 0.06, 0.6, amp=0.50)
+    cut = 1.01 * whole[: int(0.14 * SR)]  # 切った所で、まだ −25 dB ほど
+    kit = _kit({"kick": [whole, cut]})
+    times = [0.2, 0.33, 1.0]  # 1 打目だけ、0.13 秒後に次の打が来る
+    x = np.zeros(int(2.0 * SR))
+    for t, a in zip(times, (cut, whole, whole)):
+        n = int(round((t - 0.002) * SR))
+        x[n : n + a.size] += a
+    near_cut = float(20 * np.log10(np.max(np.abs(cut))))
+    free, held = (Guarded(x, ordered(kit), SR, {"kick": x}, short=v, onset=1.0) for v in (False, True))
+    for R in (free, held):
+        R.load([Item("kick", t, near_cut) for t in times])  # どの打も、はじめは、切れた音に当たる
+    short = lambda R: short_ringing_hits(R.result()[0], R.expanded(), 2.0)["kick"]  # noqa: E731
+    assert not free.bar and [i.time for i in held.every() if id(i) in held.bar] == [0.33, 1.0]
+    assert short(free) == (2, 3) and held.n_barred() == 2
+    held.sweep(1e-3)
+    assert short(held) == (0, 3) and held.n_barred() == 0
+
+
 def test_cover_keeps_a_rare_sound_that_the_level_strata_drop():
     """代表を選ぶキット（実験 35）: 同じ大きさで、鳴り方だけが違う打が少しあるとき、音量の順の区分は「普通の音」ばかりを選ぶ。代表を選ぶ形は、違う鳴り方も 1 つ持つ。"""
     from drumeval.extract import build_kit_by_level
@@ -552,7 +576,8 @@ def test_cover_keeps_a_rare_sound_that_the_level_strata_drop():
     assert not long & set(kit.parts["hihat"][0].source_times)
     assert len(long & set(got.parts["hihat"][0].source_times)) == 1 and got.n_samples("hihat") == 2
     assert got.level_range == kit.level_range and got.parts["hihat"][0].peaks_db == sorted(got.parts["hihat"][0].peaks_db)
-    assert cover_kit(b, x, SR, 16).parts["hihat"] is kit.parts["hihat"]  # 候補が足りる種類は、そのまま
+    every = cover_kit(b, x, SR, 16).parts["hihat"][0]  # 候補が足りる種類は、2 音で作ったキットから始めても、候補の全部（製品の選び方と同じ並び）
+    assert every.source_times == build_kit_by_level(segs, SR, 16).parts["hihat"][0].source_times and len(every.samples) == 16
 
 
 def test_whole_song_mode_uses_the_stem_from_start_to_end(tmp_path):

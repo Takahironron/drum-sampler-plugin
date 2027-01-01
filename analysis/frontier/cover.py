@@ -72,15 +72,12 @@ def choose(D: np.ndarray, n: int, sweeps: int = 2) -> list[int]:
 
 
 def cover_kit(b: Built, x: np.ndarray, sr: int, n: int) -> Kit:
-    """`b`（`kits.build` の結果）の候補から、種類ごとに `n` 音を選び直したキット。強さの範囲は `b.kit` のまま。候補が `n` 以下の種類は、変わらない。"""
+    """`b`（`kits.build` の結果）の候補から、種類ごとに `n` 音を選び直したキット。候補が `n` 以下の種類は、その全部。強さの範囲は `b.kit` のまま。"""
     parts = {}
     for c in b.kit.parts:
         every = [s for s in b.segments if s.cls == c]
         cand = confident_segments(every)
-        if len(cand) <= n:
-            parts[c] = b.kit.parts[c]
-            continue
-        S = [cand[j] for j in choose(swap_costs(every, cand, x, sr), n)]
+        S = [cand[j] for j in choose(swap_costs(every, cand, x, sr), n)] if len(cand) > n else list(cand)
         F = {id(s): [float(v) for v in segment_features(s.audio, sr)] for s in S}
         S.sort(key=lambda s: F[id(s)][0])
         parts[c] = [Layer(1, 127, [s.audio for s in S], [s.time for s in S], [F[id(s)][0] for s in S], [F[id(s)] for s in S], [s.confidence for s in S])]

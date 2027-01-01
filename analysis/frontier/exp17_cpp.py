@@ -170,7 +170,7 @@ def main() -> int:
     ap.add_argument("--long", type=float, default=0.0)
     ap.add_argument("--whole", action="store_true")
     ap.add_argument("--table", action="store_true", help="--whole で、強さの段ごとの表も作る")
-    ap.add_argument("--guard", action="store_true", help="--table で、「1 回叩くと 2 つ鳴る音」を避ける守り（`guard.py`）も")
+    ap.add_argument("--guard", action="store_true", help="--table で、「1 回叩くと 2 つ鳴る音」と「短く鳴る音」を避ける守り（`guard.py`）も")
     ap.add_argument("--cover", action="store_true", help="--table で、キットの音も、曲の打を代表するように選び直す（`cover.py`）")
     ap.add_argument("--size", type=int, default=24, help="キットの音の数（種類ごと）")
     ap.add_argument("--stay", type=float, default=STAY, help="--whole で、強さが、測った大きさから離れる罰")

@@ -5,6 +5,7 @@
 
 #include <ctime>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 
@@ -56,6 +57,10 @@ int main(int argc, char** argv) try {
         std::vector<Part> parts(kit.size());
         for (auto& p : parts) { p.maxLen = r.one<double>(); p.audio = r.many<double>((size_t) r.one<int64_t>()); }
         setBars(R, kit, parts, sr, (double) x.size() / sr);
+        if (const char* to = std::getenv("REFIT_DUMP_BARS")) {  // 確かめ用: 打ごとの「使わない」印
+            std::ofstream f(to);
+            for (const auto& b : R.bar) { for (char v : b) f << (v ? '1' : '0'); f << '\n'; }
+        }
     }
     R.rebuild();
     R.onset = 1; const double first = R.distance(0, R.T, R.E.data(), 0, R.T);
