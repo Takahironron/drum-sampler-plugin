@@ -46,7 +46,7 @@
 - `fw1w` と、キットの音をステレオにした形（`fw1ts`）: キットをステレオにする作りかえが、それよりはっきり良いか
 ページに使わない形（① だけの `fw1`・`fw1s`）は、作らない（その分、速い）。
 
-60 秒なら 1 曲 1〜2 分。`--whole` なら、ページまで入れて、曲の長さとほぼ同じ時間（クラウドの 4 コアで、412 秒の曲が 412 秒）と、その曲でメモリ 5.2 GB。
+60 秒なら 1 曲 1〜2 分。`--whole` なら、ページまで入れて、曲の長さの 2.6 倍の時間（クラウドの CPU で、120 秒の曲が 311 秒）と、412 秒の曲でメモリ 6 GB。
 `--jobs 2` で、2 曲ずつ同時に走る（メモリも 2 倍）。途中で止まったら、同じコマンドをもう一度走らせる（できている曲は飛ばす。採譜モデル・ドラムの WAV・
 道具のコードのどれかが変わっていれば、作り直す）。上書きするのは、ここに挙げた名前のファイルと、`rerender_fw.json`（`fr` なら `rerender_fr.json`。できた曲の印）だけ。
 音量は、どれも元の音の大きさにそろえてある（音割れしない範囲で）。
@@ -68,6 +68,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+for _k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):  # numpy を読む前に決める
+    os.environ.setdefault(_k, "1")  # 小さい計算のくり返しなので、何本にも分けても速くならず、CPU を 2 倍あまり使うだけ（`--jobs` の方が速い）
 
 import numpy as np  # noqa: E402
 
@@ -135,13 +137,14 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
         a = analyze(x, sr, hits=raw)
         return a, build(a.parts, a.sep_stats, raw, sr)
 
+    if page and before is not None:  # 先に済ませて捨てる（いまのモデルの解析を持ったままだと、7 分の曲で、メモリが 2 GB ほど余計に要る）
+        m = steps(transcribe_onnx(x, sr, before))[1]
+        yield "frb", render_midi(m.hits, m.kit, duration=dur)
+        del m
     raw = transcribe_onnx(x, sr, model)
     a, b = steps(raw)
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
     if page:
-        if before is not None:
-            m = steps(transcribe_onnx(x, sr, before))[1]
-            yield "frb", render_midi(m.hits, m.kit, duration=dur)
         m = build(a.parts, a.sep_stats, raw, sr, kit_size=TRIAL_SOUNDS)
         yield "frm", render_midi(match_timbre(m.hits, m.levels_db, m.kit, {c: (v, sr) for c, v in a.parts.items() if c != "residual"}, TRIAL_DB), m.kit, duration=dur)
         del m  # 長い曲では、切り出した音だけで 1 GB 近い
@@ -236,6 +239,7 @@ def one_song(job: tuple) -> tuple[str, dict, dict, float]:
             continue
         mono[name] = y
         rows[name] = measure(x, y, sr)
+    rows = dict(sorted(rows.items(), key=lambda r: not r[0].endswith("0")))  # いまの鳴らし方（fw0）を、表の先頭に
     return d.name, rows, sides, time.time() - t0
 
 
@@ -245,7 +249,7 @@ def main() -> int:
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--songs", default="", help="a01,a03 のように、曲を絞る")
     ap.add_argument("--whole", action="store_true", help="60 秒の切り出しではなく、曲の最初から最後までで作る（fw0・fw1・fw1t …）")
-    ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる曲の数（`--whole` の 7 分の曲で、1 曲あたりメモリ 5.2 GB）")
+    ap.add_argument("--jobs", type=int, default=1, help="同時に走らせる曲の数（`--whole` の 7 分の曲で、1 曲あたりメモリ 6 GB）")
     ap.add_argument("--more", action="store_true", help="段の表を使わない形（fr2）と、ノートを増やした形（fr3）も書く")
     ap.add_argument("--adapt", action="store_true")
     ap.add_argument("--out", type=Path, default=None, help="表を書く Markdown")
