@@ -20,6 +20,8 @@
 - `--match-timbre 2` は、打の強さを ±2 dB の中で動かして、その打の音色に近いキットの音に当てる試し（`drumeval/timbre.py`）。**プラグインの
   解析には無い**（付けなければ、プラグインの「ステムを解析」と同じ結果）。できたフォルダを、プラグインの「kit.json を読む」で開けば、
   試しの音を、プラグインの中で「元のステム／再現」で聞ける。変わるのは `hits.mid` の強さだけで、キットの音は同じ。
+- `--input-floor -50` は、採譜の入力に、ごく小さい一定の床を足す試し（`drumeval.infer.input_floor_mel`。v7 が、分離で残ったごく小さい音を、打として
+  拾うのを抑える）。これも**プラグインの解析には無い**。できたフォルダは、同じように、プラグインの「kit.json を読む」で聞ける。
 - 評価（正解との比較、方式ごとの距離、聞き比べ用の WAV 一式）は `run_eval.py`。
 """
 
@@ -36,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from drumeval import Hit, load_hits, multi_resolution_stft_distance  # noqa: E402
 from drumeval.analyzer import analyze, preview, save_analysis  # noqa: E402
+from drumeval.infer import check_input_floor  # noqa: E402
 from drumeval.timbre import match_timbre  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -47,6 +50,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default=None, help="ONNX の採譜モデル（--hits を渡さないときは必須）")
     ap.add_argument("--hits", default=None, help="打点（CSV か MIDI）。渡すと採譜モデルの代わりに使う。時刻はステムの先頭から")
     ap.add_argument("--threshold", type=float, default=None, help="採譜のしきい値（省略するとモデルの設定）")
+    ap.add_argument("--input-floor", type=float, default=None, metavar="dB",
+                    help="採譜の入力の床（試し）: 音の最大値から、この dB だけ小さい白色雑音と同じ、一定の床を足してから採譜する（例: -50。プラグインの解析には無い）")
     ap.add_argument("--start", type=float, default=0.0, help="解析を始める位置（秒）")
     ap.add_argument("--seconds", type=float, default=0.0, help="解析する長さ（秒。0 で最後まで）")
     ap.add_argument("--kit-size", type=int, default=24, help="種類ごとに残す代表の音の数")
@@ -59,6 +64,13 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("--model（採譜モデル）か --hits（打点）のどちらかが要る")
     if not 0.0 <= args.match_timbre <= 6.0:
         ap.error(f"--match-timbre は、0〜6（dB）: {args.match_timbre}")
+    if args.input_floor is not None:
+        if not args.model:
+            ap.error("--input-floor は --model と一緒に使う")
+        try:
+            check_input_floor(args.input_floor)
+        except ValueError as e:
+            ap.error(str(e))
 
     try:
         x, sr = load_mono(args.wav, None)
@@ -72,7 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.hits:
         dur = x.size / sr
         hits = [Hit(h.time - args.start, h.cls, h.velocity) for h in load_hits(args.hits) if 0.0 <= h.time - args.start < dur]
-    a = analyze(x, sr, model=args.model, hits=hits, threshold=args.threshold, kit_size=args.kit_size)
+    a = analyze(x, sr, model=args.model, hits=hits, threshold=args.threshold, kit_size=args.kit_size, input_floor=args.input_floor)
     moved = 0
     if args.match_timbre > 0.0:
         before = a.hits
@@ -80,8 +92,12 @@ def main(argv: list[str] | None = None) -> int:
         moved = sum(1 for h, g in zip(before, a.hits) if h.velocity != g.velocity)
     meta = save_analysis(a, args.out_dir, offset_sec=args.start)
     out = Path(args.out_dir)
-    if args.match_timbre > 0.0:  # プラグインの解析とは違う結果 ＝ 後から見て分かるように書いておく
-        meta |= {"match_timbre_db": args.match_timbre, "match_timbre_moved_hits": moved}
+    # 試しを付けた回は、プラグインの解析とは違う結果 ＝ 後から見て分かるように書いておく
+    trial = {"match_timbre_db": args.match_timbre, "match_timbre_moved_hits": moved} if args.match_timbre > 0.0 else {}
+    if args.input_floor is not None:
+        trial["input_floor_db"] = args.input_floor
+    if trial:
+        meta |= trial
         (out / "analysis.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     (out / "source.json").write_text(json.dumps({"stem": str(Path(args.wav).resolve())}, ensure_ascii=False), encoding="utf-8")
     total = sum(a.timings.values())
@@ -89,6 +105,8 @@ def main(argv: list[str] | None = None) -> int:
     print("打の数: " + " ".join(f"{c} {n}" for c, n in meta["hits"].items()) + " ／ キットの音の数: " + " ".join(f"{c} {n}" for c, n in meta["kit"].items()))
     if args.match_timbre > 0.0:
         print(f"音色の合う音に当てるために、強さを動かした打: {moved}/{len(a.hits)}（±{args.match_timbre:g} dB の中。試し ＝ プラグインの解析には無い）")
+    if args.input_floor is not None:
+        print(f"採譜の入力の床: 音の最大値の {args.input_floor:g} dB（試し ＝ プラグインの解析には無い）")
     if args.preview:
         import soundfile as sf
 

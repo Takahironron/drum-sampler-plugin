@@ -53,13 +53,27 @@ def mel_filterbank(cfg: FeatureConfig) -> np.ndarray:
     return fb
 
 
-def log_mel(x: np.ndarray, cfg: FeatureConfig = FeatureConfig()) -> np.ndarray:
-    """返り値: [frames, n_mels]（float32）。入力は cfg.sr のモノラル。"""
+def log_mel(x: np.ndarray, cfg: FeatureConfig = FeatureConfig(), floor: np.ndarray | None = None) -> np.ndarray:
+    """返り値: [frames, n_mels]（float32）。入力は cfg.sr のモノラル。
+
+    `floor`（[n_mels]）は、対数にする前のメルのパワーに足す、一定の値（`noise_floor_mel`）。評価の道具だけの試しで、既定（None ＝ 足さない）が、
+    C++（`plugin/Source/Analysis/Features.cpp`）と一致する。
+    """
     x = np.asarray(x, dtype=np.float64).ravel()
     _, _, z = stft(x, nperseg=cfg.n_fft, noverlap=cfg.n_fft - cfg.hop, window="hann", padded=True, boundary="zeros")
     power = np.abs(z) ** 2
     mel = mel_filterbank(cfg) @ power
+    if floor is not None:
+        mel = mel + np.asarray(floor, dtype=np.float64)[:, None]
     return np.log1p(cfg.log_scale * mel).T.astype(np.float32)
+
+
+def noise_floor_mel(rms: float, cfg: FeatureConfig = FeatureConfig()) -> np.ndarray:
+    """RMS が `rms` の白色雑音を足したときの、メルのパワーの増え方の期待値 [n_mels]。
+
+    ハン窓の STFT（`log_mel` と同じ、窓の和で割る形）では、白色雑音のパワーは、どの周波数でも rms² × Σw² ÷ (Σw)² ＝ rms² × 1.5 ÷ n_fft。
+    """
+    return float(rms) ** 2 * 1.5 / cfg.n_fft * mel_filterbank(cfg).sum(axis=1)
 
 
 def frame_targets(hits: list[Hit], n_frames: int, cfg: FeatureConfig, classes: tuple[str, ...]) -> np.ndarray:

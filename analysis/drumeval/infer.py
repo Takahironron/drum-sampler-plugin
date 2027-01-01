@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .features import FeatureConfig, log_mel, pick_hits
+from .features import FeatureConfig, log_mel, noise_floor_mel, pick_hits
 from .labels import Hit
 
 
@@ -138,6 +138,29 @@ def resolve_input_level(onnx_path: str | Path, override: str | None = None) -> s
     return override
 
 
+# 入力の床（試し。2026-12-31。評価の道具の `--input-floor` だけ。モデルの json にも、プラグイン・C++ にも、無い）。
+# v7 は、対数メルの床（`log_scale`）を 1e10 まで下げたので、とても小さい音まで見る。曲から分けたステムには、ほかの楽器の漏れや、分離の跡が、
+# ごく小さく残っていて、それをハイハットやスネアとして拾う。メルのパワーに、「音の最大値より何 dB か小さい白色雑音」と同じだけの一定の値を
+# 足すと、それより小さい音は、床に埋まる。乱数を使わないので、同じ入力なら、同じ答え。
+# `docs/phase0/結果/2026-12-31_採譜v7_区分Aでの結果と入力の床.md`
+FLOOR_RANGE_DB = (-120.0, -10.0)
+
+
+def check_input_floor(floor_db: float) -> float:
+    """床の高さ（音の最大値から何 dB か。例: −50）。範囲の外と、数でない値は ValueError。"""
+    v = float(floor_db)
+    if not math.isfinite(v) or not FLOOR_RANGE_DB[0] <= v <= FLOOR_RANGE_DB[1]:
+        raise ValueError(f"入力の床は、音の最大値から何 dB か（{FLOOR_RANGE_DB[0]:g}〜{FLOOR_RANGE_DB[1]:g}。例: -50）: {floor_db}")
+    return v
+
+
+def input_floor_mel(x: np.ndarray, cfg: FeatureConfig, floor_db: float | None) -> np.ndarray | None:
+    """`x`（cfg.sr のモノラル。音量をそろえた後）の最大値より `floor_db` dB の所に置く床を、メルのパワーで返す。None なら、足さない。"""
+    if floor_db is None:
+        return None
+    return noise_floor_mel(level_linear(x, cfg.hop, "peak") * 10.0 ** (check_input_floor(floor_db) / 20.0), cfg)
+
+
 def resolve_thresholds(onnx_path: str | Path, override: float | dict[str, float] | None = None) -> float | dict[str, float]:
     """打点を拾うしきい値。`override` が None ならモデルの json の値、数なら全部の種類にその値、
     辞書（例 `{"hihat": 0.7}`）なら、その種類だけを替えて、ほかはモデルの json の値。"""
@@ -154,12 +177,13 @@ def resolve_thresholds(onnx_path: str | Path, override: float | dict[str, float]
 
 
 def transcribe_onnx(x: np.ndarray, sr: int, onnx_path: str | Path, threshold: float | dict[str, float] | None = None,
-                    input_level: str | None = None) -> list[Hit]:
+                    input_level: str | None = None, input_floor: float | None = None) -> list[Hit]:
     """ステム（モノラル）→ 打点。間引き → 入力の音量をそろえる（モデルの json に `input_level` があれば）→ 対数メル → 推論 → 打点を拾う。
 
-    既定（`threshold` も `input_level` も None）は、モデルの json の通りで、C++（`plugin/Source/Analysis/` の `Transcriber::transcribe`）と
-    一致する。`threshold`（数か、種類ごとの辞書）と `input_level`（`"none"`、`"peak:-15"`、`"p95:-30"`）は、評価の道具が条件を変えて
-    比べるためのもの（`resolve_thresholds`、`resolve_input_level`）。
+    既定（`threshold` も `input_level` も `input_floor` も None）は、モデルの json の通りで、C++（`plugin/Source/Analysis/` の
+    `Transcriber::transcribe`）と一致する。`threshold`（数か、種類ごとの辞書）、`input_level`（`"none"`、`"peak:-15"`、`"p95:-30"`）、
+    `input_floor`（音の最大値から何 dB か。例: −50）は、評価の道具が条件を変えて比べるためのもの（`resolve_thresholds`、
+    `resolve_input_level`、`input_floor_mel`）。
     """
     ort = import_onnxruntime()
 
@@ -170,7 +194,7 @@ def transcribe_onnx(x: np.ndarray, sr: int, onnx_path: str | Path, threshold: fl
         x = resample_to(x, sr, cfg.sr)
     if level is not None:
         x = np.asarray(x, dtype=np.float64) * input_gain(x, cfg.hop, level)
-    feat = log_mel(x, cfg)[None]  # [1, T, M]
+    feat = log_mel(x, cfg, input_floor_mel(x, cfg, input_floor))[None]  # [1, T, M]
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     out = sess.run(None, {sess.get_inputs()[0].name: feat})[0]
     # 出力は、単精度の [1, コマ, 種類]。C++（`Transcriber::run`）と同じ所で、同じ理由の文で止まる（2026-12-25。C++ は、出力を単精度の数として

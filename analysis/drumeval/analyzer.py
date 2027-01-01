@@ -51,8 +51,11 @@ class Analysis:
 
 
 def analyze(x: np.ndarray, sr: int, model: str | Path | None = None, hits: list[Hit] | None = None, threshold: float | None = None,
-            kit_size: int = 24, nmfd_options: dict | None = None) -> Analysis:
-    """ドラムのステム（モノラル）を解析する。`model`（ONNX の採譜モデル）か `hits`（打点）のどちらかを渡す。"""
+            kit_size: int = 24, nmfd_options: dict | None = None, input_floor: float | None = None) -> Analysis:
+    """ドラムのステム（モノラル）を解析する。`model`（ONNX の採譜モデル）か `hits`（打点）のどちらかを渡す。
+
+    `input_floor`（採譜の入力の床。`infer.input_floor_mel`）は、評価の道具だけの試し。既定（None）が、C++ と一致する。
+    """
     x = np.asarray(x, dtype=np.float64).ravel()
     timings: dict[str, float] = {}
     t0 = time.perf_counter()
@@ -61,7 +64,7 @@ def analyze(x: np.ndarray, sr: int, model: str | Path | None = None, hits: list[
             raise ValueError("model（ONNX の採譜モデル）か hits（打点）のどちらかが要る")
         from .infer import transcribe_onnx
 
-        hits = transcribe_onnx(x, sr, model, threshold)
+        hits = transcribe_onnx(x, sr, model, threshold, input_floor=input_floor)
     hits = sorted((Hit(h.time, to_coarse(h.cls), None) for h in hits if 0.0 <= h.time < x.size / sr and to_coarse(h.cls) in COARSE_CLASSES),
                   key=lambda h: h.time)
     timings["採譜"] = time.perf_counter() - t0

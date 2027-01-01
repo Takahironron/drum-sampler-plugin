@@ -23,6 +23,8 @@ E-GMD の正解の MIDI は、ファイルごとに音とずれていること�
 - `--write-thresholds`（検証の分割でだけ）: 種類ごとに、打をまとめた F が最も高いしきい値（0.3〜0.95）を選び、モデルの `.json` の
   `thresholds` に書く（2026-12-18 から。学習が選ぶ値は曲ごとの平均で選ぶので、適合率の側に寄る）。学習で選んだ値は `thresholds_trained` に
   残す（何度書いても、最初の値を残す。戻すときは、その値を `thresholds` に書き戻す）。Python も C++ も `thresholds` だけを読む。
+- `--input-floor dB`（試し。2026-12-31）: 音の最大値から何 dB か（例: -50）の所に、一定の床を足してから採譜する（`drumeval.infer.input_floor_mel`。
+  プラグインには無い）。
 - `--input-level 物差し:dBFS`（試し。2026-12-19）: 採点する区間の音量をそろえてから採譜する（`peak:-15` = 最大値を −15 dBFS に）。
   モデルは音量をそろえずに対数メルを見るので、学習した音量から外れた音で、答えが変わる。プラグインには、まだ無い。
 - `--sample-kit キット[,キット…]`（2026-12-23）: E-GMD の音の代わりに、その演奏（MIDI）を、StemGMD の「1 打ずつの音」のキット
@@ -51,7 +53,8 @@ from drumeval.align import MIN_SHARPNESS  # noqa: E402
 from drumeval.augment import set_peak, squash  # noqa: E402
 from drumeval.egmd import EGMD_NOTE_MAP, estimate_offset, find_index_csv, load_audio, read_index, read_offsets, track_hits  # noqa: E402
 from drumeval.features import THRESHOLD_GRID, log_mel, pick_hits  # noqa: E402
-from drumeval.infer import import_onnxruntime, input_gain, load_meta, model_input_level, parse_input_level, resolve_input_level  # noqa: E402
+from drumeval.infer import (check_input_floor, import_onnxruntime, input_floor_mel, input_gain, load_meta, model_input_level,  # noqa: E402
+                            parse_input_level, resolve_input_level)
 from drumeval.labels import M0_CLASSES, load_hits_midi  # noqa: E402
 
 
@@ -152,6 +155,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--input-level", default=None, metavar="物差し:dBFS",
                     help="音量をそろえてから採譜する（例: peak:-15 = 採点する区間の最大値を −15 dBFS に。p95:-30 = 約 10 ms ごとの RMS の上から 5%% の値を"
                          " −30 dBFS に。none = そろえない）。既定は、モデルの json の input_level の通り（無ければ、そろえない）＝ プラグインと同じ")
+    ap.add_argument("--input-floor", type=float, default=None, metavar="dB",
+                    help="採譜の入力の床（試し。プラグインには無い）: 音の最大値から、この dB だけ小さい白色雑音と同じ、一定の床を足してから採譜する（例: -50）")
     ap.add_argument("--sample-kit", default=None, metavar="キット[,キット…]",
                     help="E-GMD の音の代わりに、演奏（MIDI）を、1 打ずつの音のキットで鳴らして採点する（生音のキットでの採譜。例: bluebird,brooklyn）")
     ap.add_argument("--sample-kits-dir", default=str(Path(__file__).resolve().parents[1] / "data" / "stemgmd_single_hits"),
@@ -166,12 +171,19 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(e, file=sys.stderr)
             return 2
+    if args.input_floor is not None:
+        try:
+            check_input_floor(args.input_floor)
+        except ValueError as e:
+            print(e, file=sys.stderr)
+            return 2
     if args.write_thresholds:
         # しきい値は検証の分割で選ぶ（test で選ぶと、test の数字が良く見えるだけで、本当の良さが分からなくなる）。
         # ゴーストノートを外した採点や、ずれを直さない正解では選ばない。入力の音量は、モデルの json の通りで選ぶ（プラグインと同じ条件。
         # --input-level で替えた条件では選ばない）
-        if args.split != "validation" or args.min_velocity > 0 or args.no_label_offsets or args.input_level or args.sample_kit or args.squash:
-            print("--write-thresholds は --split validation で使う（--min-velocity、--no-label-offsets、--input-level、--sample-kit、--squash とは一緒に使わない）",
+        if (args.split != "validation" or args.min_velocity > 0 or args.no_label_offsets or args.input_level or args.sample_kit or args.squash
+                or args.input_floor is not None):
+            print("--write-thresholds は --split validation で使う（--min-velocity、--no-label-offsets、--input-level、--input-floor、--sample-kit、--squash とは一緒に使わない）",
                   file=sys.stderr)
             return 2
         args.sweep = True
@@ -256,7 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             x = x * input_gain(x, cfg.hop, level)
         # 正解: E-GMD の音なら、ずれの一覧で直した時刻。キットで鳴らした音なら、MIDI の時刻そのもの
         hits_all = [h for h in (kit_hits[tr.key] if kits else track_hits(tr)) if h.time < x.size / cfg.sr]
-        prob = sess.run(None, {sess.get_inputs()[0].name: log_mel(x, cfg)[None]})[0][0]
+        prob = sess.run(None, {sess.get_inputs()[0].name: log_mel(x, cfg, input_floor_mel(x, cfg, args.input_floor))[None]})[0][0]
         est_all = pick_hits(prob, cfg, classes, thr)
         hits, est = _drop_quiet(hits_all, est_all, args.min_velocity)
         if args.sweep:
@@ -311,7 +323,8 @@ def main(argv: list[str] | None = None) -> int:
           + (f"、velocity {args.min_velocity} 未満の打を除く" if args.min_velocity > 0 else "")
           + ("、圧縮して最大値を 0 dBFS に（--squash）" if args.squash else "")
           + (f"、入力の音量を {level} にそろえた（{'--input-level' if args.input_level else 'モデルの json'}）" if level
-             else "、入力の音量はそろえない（--input-level none。モデルの json は " + level_from_model + "）" if level_from_model else ""))
+             else "、入力の音量はそろえない（--input-level none。モデルの json は " + level_from_model + "）" if level_from_model else "")
+          + (f"、入力の床 {args.input_floor:g} dB（--input-floor）" if args.input_floor is not None else ""))
     print(f"{'種類':8s} {'P':>6s} {'R':>6s} {'F':>6s}")
     for c in classes:
         print(f"{c:8s} {np.mean(per_class[c]['p']):6.3f} {np.mean(per_class[c]['r']):6.3f} {np.mean(per_class[c]['f']):6.3f}")
@@ -334,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
         # モデルどうしを比べる道具（`model_report.py`）が読む。数は、上の「打をまとめた値」の表と同じ
         summary = {"model": Path(args.model).stem, "split": args.split, "n_tracks": len(tracks), "seconds": args.seconds,
                    "sample_kit": [k.name for k in kits], "squash": bool(args.squash), "input_level": str(level) if level else None,
+                   "input_floor_db": args.input_floor,
                    "pooled": {c: {"ref": int(pooled[c]["ref"]), "est": int(pooled[c]["est"]), "hit": int(pooled[c]["hit"]),
                                   "tracks": int(pooled[c]["tracks"])} for c in classes},
                    "f_pooled": {c: float(pooled_f[c]) for c in classes}, "m0_pooled": m0_pooled, "m0_per_track_mean": m0}
