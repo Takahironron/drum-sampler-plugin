@@ -19,6 +19,10 @@
     up = keep_energy (parts, sr)        # 曲の全体で（試しの道具。`nmfd.separate` の返り値から）
     y = louder (part, x, sr, lo, hi)    # 切り出す 1 か所だけ（製品に入れるなら、こちら。そのパートの音と、元の音だけで計算できる）
 
+**ステレオのステムなら、広がりの分も**（`side` に、左右の差の半分を渡す。実験 39）。解析は、左右の平均 M から始まるので、左右で違う音（オーバーヘッド、残響）は、M の中で打ち消し合って、
+小さくなる。低い音は左右が同じなので減らず、高い音だけが減る ＝ 「元のステム」と押し比べると、再現がくもる。左右の平均のエネルギーは |M|² ＋ |差の半分|² なので、時間と帯域ごとに
+√(1 ＋ |差の半分|² ／ |M|²) 倍（`WIDEST` まで）すれば、真ん中から鳴らすまま、音色のつり合いが元に戻る。キットをステレオにする（`stereo.py`）なら、要らない。
+
 2 つは同じ音になる（差は −34〜−88 dB、大きさの差は 0.1 dB より小さい。本物の 2 曲のキットの音の全部で）。製品に入れるなら、NMFD は変えず、選び終えたキットの音を切り出す所で `louder` を通す。
 """
 from __future__ import annotations
@@ -35,6 +39,7 @@ from .kits import Built
 
 BLOCK = 512  # 1 度に計算するコマの数（長い曲でも、メモリが増えない）
 FLOOR = 0.25  # 取り分がこれより小さい所（ほとんど、ほかの太鼓の音）は、持ち上げ方をこれ以上大きくしない（2 倍 ＝ 6 dB まで）
+WIDEST = 4.0  # 左右の差の分で持ち上げるのは、4 倍 ＝ 12 dB まで（左右の平均が、ほとんど 0 の所。倍率を掛けた後の大きさは、元のステレオの大きさを超えない）
 BAND = (400.0, 2000.0)  # Hz。1 つ目より下は持ち上げない、2 つ目より上は全部。間は、対数の目盛りで少しずつ
 
 
@@ -47,7 +52,12 @@ def lift(share: np.ndarray, sr: int, n_fft: int, floor: float = FLOOR, band: tup
     return np.maximum(share, max(floor, 1e-9)) ** -power.reshape(shape).astype(share.dtype)
 
 
-def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, band: tuple[float, float] | None = BAND) -> dict[str, np.ndarray]:
+def widen(mid: np.ndarray, side: np.ndarray) -> np.ndarray:
+    """左右の平均と、左右の差の半分（どちらも大きさ）から、真ん中から鳴らしたときに消える分を戻す倍率。"""
+    return np.minimum(np.sqrt(1.0 + (side / np.maximum(mid, 1e-12)) ** 2), WIDEST)
+
+
+def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, band: tuple[float, float] | None = BAND, side: np.ndarray | None = None) -> dict[str, np.ndarray]:
     """パートを、m 倍ではなく m / √max(m, `floor`) 倍で配り直す（高い帯域だけ。`floor` ＝ 0 なら √m、1 なら、そのまま）。残差は、そのまま返す。"""
     cfg, names = config_for(sr), list(parts)
     n_fft, hop, n = cfg.n_fft, cfg.hop, len(next(iter(parts.values())))
@@ -58,6 +68,9 @@ def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, ban
     for c in names:
         pad[c] = np.zeros(size, np.float32)
         pad[c][n_fft // 2 : n_fft // 2 + n] = parts[c]
+    if side is not None:
+        half = np.zeros(size, np.float32)
+        half[n_fft // 2 : n_fft // 2 + n] = side
     out = {c: np.zeros(size, np.float32) for c in names if c != "residual" and np.any(parts[c])}
     norm = np.zeros(size, np.float32)
     for first in range(0, frames, BLOCK):
@@ -65,8 +78,9 @@ def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, ban
         pick = at[:, None] + np.arange(n_fft)
         Z = {c: rfft(pad[c][pick] * w, axis=1) for c in names}
         total = sum(np.abs(z) for z in Z.values())
+        wide = 1.0 if side is None else widen(total, np.abs(rfft(half[pick] * w, axis=1)))
         for c, y in out.items():
-            gain = lift(np.abs(Z[c]) / np.maximum(total, 1e-20), sr, n_fft, floor, band)
+            gain = lift(np.abs(Z[c]) / np.maximum(total, 1e-20), sr, n_fft, floor, band) * wide
             for a, frame in zip(at, irfft(Z[c] * gain, n=n_fft, axis=1) * w):
                 y[a : a + n_fft] += frame
         for a in at:
@@ -75,7 +89,7 @@ def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, ban
     return {c: parts[c] if c not in out else (out[c][lo:hi] / np.maximum(norm[lo:hi], 1e-6)).astype(np.asarray(parts[c]).dtype) for c in names}
 
 
-def louder(part: np.ndarray, x: np.ndarray, sr: int, lo: int, hi: int, floor: float = FLOOR) -> np.ndarray:
+def louder(part: np.ndarray, x: np.ndarray, sr: int, lo: int, hi: int, floor: float = FLOOR, side: np.ndarray | None = None) -> np.ndarray:
     """パートの音の `lo`〜`hi` サンプル目だけを、`keep_energy` と同じ倍率で。割合 m は、そのパートと元の音 `x` の比から出す（パートの和は元の音なので）。"""
     cfg = config_for(sr)
     n_fft, hop = cfg.n_fft, cfg.hop
@@ -88,9 +102,11 @@ def louder(part: np.ndarray, x: np.ndarray, sr: int, lo: int, hi: int, floor: fl
         return np.stack([out[k : k + n_fft] * w for k in range(0, size - n_fft + 1, hop)])
 
     P, X = rfft(cut(part), axis=1), rfft(cut(x), axis=1)
-    share = np.minimum(np.abs(P) / np.maximum(np.abs(X), 1e-12), 1.0)
+    gain = lift(np.minimum(np.abs(P) / np.maximum(np.abs(X), 1e-12), 1.0), sr, n_fft, floor)
+    if side is not None:
+        gain = gain * widen(np.abs(X), np.abs(rfft(cut(side), axis=1)))
     y, norm = np.zeros(size), np.zeros(size)
-    for k, frame in enumerate(irfft(P * lift(share, sr, n_fft, floor), n=n_fft, axis=1) * w):
+    for k, frame in enumerate(irfft(P * gain, n=n_fft, axis=1) * w):
         y[k * hop : k * hop + n_fft] += frame
         norm[k * hop : k * hop + n_fft] += w * w
     return (y / np.maximum(norm, 1e-6))[n_fft : n_fft + hi - lo]

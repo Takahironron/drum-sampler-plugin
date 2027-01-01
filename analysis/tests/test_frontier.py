@@ -642,6 +642,32 @@ def test_louder_sounds_leave_the_midi_and_the_choice_of_sounds_alone(song):
     assert all(pk in {s.peak_db for s in b.segments} for c in again.parts for pk in again.parts[c][0].peaks_db)
 
 
+def test_clean_removes_what_only_one_hit_has_and_leaves_rare_sounds_alone():
+    """実験 38: 似た打の中央値より大きい所だけを下げる。1 回だけ付いてきたベースは消え、キックはそのまま。似た打の無い音（1 回だけの長い音）は、変えない。"""
+    from drumeval.extract import Segment
+    from frontier.clean import clean_kit
+
+    rng = np.random.default_rng(2)
+    kick = lambda amp, k: _tone(60, 0.07, 0.6, amp, k)  # noqa: E731
+    n = int(0.6 * SR)
+    bass = 0.12 * np.sin(2 * np.pi * 330 * np.arange(n) / SR) * np.minimum(np.arange(n) / (0.01 * SR), 1.0)
+    db = lambda v: float(20 * np.log10(np.max(np.abs(v)) + 1e-12))  # noqa: E731
+    plain = [kick(10 ** (rng.uniform(-14, -6) / 20), k) for k in range(14)]
+    sounds = [plain[0][:n] + bass[: plain[0][:n].size], *plain[1:], _tone(60, 0.5, 1.4, 0.4, 50)]  # はじめの音にベース、最後は、1 つだけ長く伸びる音
+    segs = [Segment("kick", 0.5 * k, v, db(v)) for k, v in enumerate(sounds)]
+    use = [0, 3, len(sounds) - 1]
+    kit = Kit(SR, {"kick": [Layer(0, 127, [segs[k].audio for k in use], [segs[k].time for k in use], [segs[k].peak_db for k in use], [[] for _ in use], [None] * 3)]}, {}, {"kick": (-20.0, 0.0)})
+    got, note = clean_kit(kit, segs)
+    layer = got.parts["kick"][0]
+    assert layer.source_times == kit.parts["kick"][0].source_times and layer.peaks_db == kit.parts["kick"][0].peaks_db and got.level_range == kit.level_range
+    power = lambda v: float(np.sum(np.asarray(v) ** 2))  # noqa: E731
+    true = plain[0][:n]
+    assert power(layer.samples[0] - true) < 0.1 * power(sounds[0] - true)  # ベースは 10 dB より多く減る
+    assert abs(10 * np.log10(power(layer.samples[1]) / power(plain[3]))) < 0.1 and power(layer.samples[1] - plain[3]) < 0.01 * power(plain[3])  # きれいなキックは、そのまま
+    assert note["kick"][round(segs[-1].time, 6)] is None and np.array_equal(layer.samples[2], sounds[-1])
+    assert all(v.size == segs[k].audio.size for v, k in zip(layer.samples, use))
+
+
 def test_cover_keeps_a_rare_sound_that_the_level_strata_drop():
     """代表を選ぶキット（実験 35）: 同じ大きさで、鳴り方だけが違う打が少しあるとき、音量の順の区分は「普通の音」ばかりを選ぶ。代表を選ぶ形は、違う鳴り方も 1 つ持つ。"""
     from drumeval.extract import build_kit_by_level
