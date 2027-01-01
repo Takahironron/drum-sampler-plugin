@@ -36,8 +36,9 @@ import numpy as np  # noqa: E402
 from drumeval.analyzer import analyze  # noqa: E402
 from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
+from drumeval.timbre import match_timbre  # noqa: E402
 
-FORMS = ("いま", "いま → くり返し", "直した形", "直した形 → くり返し")
+FORMS = ("いま", "いま → くり返し", "本作業の試し", "直した形", "直した形 → くり返し")  # 本作業の試し ＝ 72 音 ＋ 音色 ±2 dB（`fwm`）
 
 
 def same_tone(t: np.ndarray, x: np.ndarray, sr: int) -> np.ndarray:
@@ -58,28 +59,40 @@ def same_tone(t: np.ndarray, x: np.ndarray, sr: int) -> np.ndarray:
     return np.fft.irfft(np.fft.rfft(t) * 10 ** (np.interp(np.log2(np.maximum(F, 1.0)), np.log2(c), g) / 20), t.size)
 
 
+def played(x: np.ndarray, sr: int, raw, forms) -> dict:
+    """{形: (打, キット)}"""
+    a = analyze(x, sr, hits=raw)
+    now, out = build(a.parts, a.sep_stats, raw, sr), {}
+    out["いま"] = now.hits, now.kit
+    out["いま → くり返し"] = now.hits, clean_kit(now.kit, now.segments)[0]
+    if "本作業の試し" in forms:
+        m = build(a.parts, a.sep_stats, raw, sr, kit_size=72)
+        out["本作業の試し"] = match_timbre(m.hits, m.levels_db, m.kit, {c: (v, sr) for c, v in a.parts.items() if c != "residual"}, 2.0), m.kit
+    if any(f.startswith("直した形") for f in forms):
+        parts, size = keep_energy(a.parts, sr), int(np.clip(round(0.4 * x.size / sr), 48, 127))
+        b = with_sounds(build(a.parts, a.sep_stats, raw, sr, kit_size=size), parts, sr)
+        k = ordered(cover_kit(b, x, sr, size))
+        R = fit_guarded(x, sr, k, items_of(now.hits, k), {c: v for c, v in parts.items() if c != "residual"}, stay=KEEP)
+        out["直した形"] = R.result()[0], R.expanded()
+        out["直した形 → くり返し"] = R.result()[0], R.expanded(clean_kit(R.kit, b.segments)[0])
+    return {f: out[f] for f in forms}
+
+
 def one(arg):
-    d, truth, seconds, model = arg
+    d, truth, seconds, model, forms = arg
     x, sr = read(d / "drums.wav")
     t, st = read(truth)
     if st != sr:
         raise ValueError(f"{d.name}: サンプリング周波数が違う")
     n = min(x.size, t.size, int(seconds * sr))
     x, t = x[:n], same_tone(t[:n], x[:n], sr)
-    raw = transcribe_onnx(x, sr, model)
-    a = analyze(x, sr, hits=raw)
-    parts, size = keep_energy(a.parts, sr), int(np.clip(round(0.4 * n / sr), 48, 127))
-    now = build(a.parts, a.sep_stats, raw, sr)
-    b = with_sounds(build(a.parts, a.sep_stats, raw, sr, kit_size=size), parts, sr)
-    k = ordered(cover_kit(b, x, sr, size))
-    R = fit_guarded(x, sr, k, items_of(now.hits, k), {c: v for c, v in parts.items() if c != "residual"}, stay=KEEP)
-    played = (now.hits, now.kit), (now.hits, clean_kit(now.kit, now.segments)[0]), (R.result()[0], R.expanded()), (R.result()[0], R.expanded(clean_kit(R.kit, b.segments)[0]))
-    out = {"ステムそのもの": {"本当": {q: v for q, v in measure(t, x, sr).items() if isinstance(v, float)}}}
-    for f, (h, q) in zip(FORMS, played):
+    num = lambda r, y: {q: v for q, v in measure(r, y, sr).items() if isinstance(v, float)}  # noqa: E731
+    out = {"ステムそのもの": {"本当": num(t, x)}}
+    for f, (h, q) in played(x, sr, transcribe_onnx(x, sr, model), forms).items():
         y = render_midi(h, q, duration=n / sr)
         y = y[:n] if y.size >= n else np.concatenate([y, np.zeros(n - y.size)])
-        out[f] = {lab: {q: v for q, v in measure(r, y, sr).items() if isinstance(v, float)} for lab, r in (("ステム", x), ("本当", t))}
-    print(d.name, " ".join(f"{f} {out[f]['ステム']['ear']:.3f}／{out[f]['本当']['ear']:.3f}" for f in FORMS), f"ステムそのもの {out['ステムそのもの']['本当']['ear']:.3f}", flush=True)
+        out[f] = {"ステム": num(x, y), "本当": num(t, y)}
+    print(d.name, " ".join(f"{f} {out[f]['ステム']['ear']:.3f}／{out[f]['本当']['ear']:.3f}" for f in forms), f"ステムそのもの {out['ステムそのもの']['本当']['ear']:.3f}", flush=True)
     return d.name, out
 
 
@@ -89,11 +102,14 @@ def main() -> int:
     ap.add_argument("truth", type=Path)
     ap.add_argument("--seconds", type=float, default=60.0)
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--add", help="この形だけを測って、前の結果に足す（,で区切る）")
     a = ap.parse_args()
-    jobs = [(d, a.truth / f"MusicDelta_{d.name}_Drum.wav", a.seconds, os.environ["FRONTIER_MODEL"]) for d in sorted(a.separated.iterdir()) if (d / "drums.wav").exists()]
-    res = pmap(one, [j for j in jobs if j[1].exists()], a.workers)
-    (WORK / "results").mkdir(parents=True, exist_ok=True)
-    (WORK / "results" / "exp40_truth.json").write_text(json.dumps(res, ensure_ascii=False, default=float), encoding="utf-8")
+    forms, to = tuple(a.add.split(",")) if a.add else FORMS, WORK / "results" / "exp40_truth.json"
+    jobs = [(d, a.truth / f"MusicDelta_{d.name}_Drum.wav", a.seconds, os.environ["FRONTIER_MODEL"], forms) for d in sorted(a.separated.iterdir()) if (d / "drums.wav").exists()]
+    old = dict(json.loads(to.read_text(encoding="utf-8"))) if a.add else {}
+    res = [(n, {**old.get(n, {}), **r}) for n, r in pmap(one, [j for j in jobs if j[1].exists()], a.workers)]
+    to.parent.mkdir(parents=True, exist_ok=True)
+    to.write_text(json.dumps(res, ensure_ascii=False, default=float), encoding="utf-8")
     print(f"\n{len(res)} 曲。「耳」と STFT。解析したステムと／本当のドラムと\n\n| 形 | 耳 | STFT | 本当のドラムに、いまより近い曲（耳／STFT） |\n|---|---|---|---|")
     for f in FORMS:
         v = lambda r, k: np.mean([q[f][r][k] for _, q in res])  # noqa: E731, B023
