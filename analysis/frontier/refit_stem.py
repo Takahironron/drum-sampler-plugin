@@ -6,8 +6,8 @@
 出力フォルダの中:
     now/    いまの解析のまま（analyze_stem.py と同じもの）
     refit/  打の強さを、「鳴らした音」と「元の音」の聞こえの差が減るように選び直し、強さの段ごとに「どの音を鳴らすか」の表を持たせたもの
-            （`try_on_stems.py --whole` の fw1t と同じ直し方。キットの音は種類ごとに 48 で、曲の打をひととおり代表するように選ぶ。分けた音は、ほかの太鼓と
-            重なった所でも大きさが保たれるように配る）
+            （`try_on_stems.py --whole` の fw1t と同じ直し方。キットの音は種類ごとに 48 で、曲の打をひととおり代表するように選び、ほかの太鼓と重なった所でも
+            大きさが保たれるように切り出す）
 どれも kit.json・hits.mid・analysis.json・preview_midi.wav。プラグインの「kit.json を読む」で開き、「再現」を聞き比べる。
 キットと MIDI の約束（1 種類に 1 ノート、強さに一番近い大きさの音が鳴る）は変わらない。打点の時刻と種類も同じ。段の表は、大きさを合わせた音の写しとして
 書くので、WAV の数は増える（種類ごとに 24 → 100 前後）。
@@ -33,7 +33,7 @@ from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 from frontier.compare_renders import measure  # noqa: E402
 from frontier.cover import cover_kit  # noqa: E402
-from frontier.energy import keep_energy  # noqa: E402
+from frontier.energy import keep_energy, with_sounds  # noqa: E402
 from frontier.exp6_refit import KEEP  # noqa: E402
 from frontier.final import ordered  # noqa: E402
 from frontier.guard import fit_guarded  # noqa: E402
@@ -66,7 +66,7 @@ def main() -> int:
     now.model = str(a.model)
     t1 = time.time()
     parts = keep_energy(now.parts, sr)
-    b = build(parts, now.sep_stats, raw, sr)
+    b = with_sounds(build(now.parts, now.sep_stats, raw, sr), parts, sr)
     k = ordered(b.kit if a.only_levels else cover_kit(b, x, sr, a.sounds))
     R = fit_guarded(x, sr, k, items_of(b.hits, k), parts, a.stay, rounds=0 if a.only_levels else 2)
     hs, kit = R.result()[0], R.expanded()

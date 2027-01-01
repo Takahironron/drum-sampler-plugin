@@ -571,6 +571,26 @@ def test_keep_energy_restores_the_level_lost_when_parts_of_different_hits_are_mi
     assert np.allclose(keep_energy(small, SR)["hihat"], small["hihat"] * FLOOR**-0.5, atol=1e-4)  # 取り分の小さい所は、6 dB まで
 
 
+def test_louder_sounds_leave_the_midi_and_the_choice_of_sounds_alone(song):
+    """実験 36: 替えるのは、キットの音の中身だけ。打点・強さ・どの打の音か・大きさの目盛りは、そのまま（配り直した音で強さを測ると、漏れた音に引かれる）。"""
+    from frontier.cover import cover_kit
+    from frontier.energy import keep_energy, with_sounds
+
+    _, hits, x = song
+    half = {"kick": 0.5 * x, "snare": 0.5 * x, "residual": np.zeros(x.size)}  # どこも半分ずつ重なっている分け方
+    b = build(half, None, hits, SR)
+    e = with_sounds(b, keep_energy(half, SR), SR)
+    assert e.hits == b.hits and e.levels_db == b.levels_db and e.kit.level_range == b.kit.level_range
+    for c, layers in b.kit.parts.items():
+        for old, new in zip(layers, e.kit.parts[c]):
+            assert new.source_times == old.source_times and new.peaks_db == old.peaks_db
+            assert all(u.size == v.size and np.allclose(u, v * 2**0.5, atol=2e-3) for u, v in zip(new.samples, old.samples))
+    for old, new in zip(b.segments, e.segments):
+        assert (old.cls, old.time, old.peak_db, old.confidence) == (new.cls, new.time, new.peak_db, new.confidence)
+    again = cover_kit(e, x, SR, 3)
+    assert all(pk in {s.peak_db for s in b.segments} for c in again.parts for pk in again.parts[c][0].peaks_db)
+
+
 def test_cover_keeps_a_rare_sound_that_the_level_strata_drop():
     """代表を選ぶキット（実験 35）: 同じ大きさで、鳴り方だけが違う打が少しあるとき、音量の順の区分は「普通の音」ばかりを選ぶ。代表を選ぶ形は、違う鳴り方も 1 つ持つ。"""
     from drumeval.extract import build_kit_by_level

@@ -5,7 +5,8 @@
     FRONTIER_MODEL=…/crnn_egmd_v7.onnx python frontier/exp36_energy.py solo [--seconds 60]     # StemGMD の 12 曲。単独の録音がある
 
 - loss: 打の頭（0〜30 ms）と尾（50〜200 ms）で、パートごとのエネルギーの和 ÷ 全部を足した音のエネルギー（dB。打ごとの中央値）。0 なら、重なりが無い
-- solo: 混ざった音の近さ（耳、STFT）と、楽器を 1 つだけ鳴らしたときの、単独の録音との差（大きさの誤差、聞こえの距離、元に無い音 ＝「多い分」と「余分」）
+- solo: 混ざった音の近さ（耳、STFT）と、楽器を 1 つだけ鳴らしたときの、単独の録音との差（大きさの誤差、聞こえの距離、元に無い音 ＝「多い分」と「余分」）、
+  打の強さが、単独の録音での大きさから 3 dB を超えて外れた打（実験 26 と同じ数え方）
 
 曲の全体での値は、実験 29（`exp29_whole.py`）の「大きさ＋…」の形で測る。
 """
@@ -23,9 +24,10 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from frontier.common import WORK, list_song_dirs, load_song, pmap  # noqa: E402
 from frontier.cover import cover_kit  # noqa: E402
-from frontier.energy import FLOOR, keep_energy  # noqa: E402
+from frontier.energy import FLOOR, keep_energy, with_sounds  # noqa: E402
 from frontier.exp12_final import ear  # noqa: E402
 from frontier.exp23_solo import CLASSES, solo  # noqa: E402
+from frontier.exp26_levels import errors, played  # noqa: E402
 from frontier.exp6_refit import KEEP  # noqa: E402
 from frontier.final import ordered  # noqa: E402
 from frontier.guard import fit_guarded  # noqa: E402
@@ -75,14 +77,19 @@ def solos(arg):
     x, sr = s.x, s.sr
     raw = transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"])
     a, rows = analyze(x, sr, hits=raw), {}
+
+    def row(hits, kit):
+        off = {c: [float(d) for d, _ in v] for c, v in errors(s.truth, s.parts, played(hits, kit), sr).items()}
+        return {**ear(x, render_notes(hits, kit, s.duration), sr), "単独": solo(s, hits, kit, raw), "強さ": off}
+
+    small, large = (build(a.parts, a.sep_stats, raw, sr, kit_size=n) for n in (few, many))
     for label, floor in SHARES:
         parts = a.parts if floor == 1.0 else keep_energy(a.parts, sr, floor)
-        b = build(parts, a.sep_stats, a.hits, sr, kit_size=few)
-        rows[f"{label}、いま"] = {**ear(x, render_notes(b.hits, b.kit, s.duration), sr), "単独": solo(s, b.hits, b.kit, raw)}
-        b = build(parts, a.sep_stats, a.hits, sr, kit_size=many)
+        rows[f"{label}、いま"] = row(small.hits, with_sounds(small, parts, sr).kit)
+        b = with_sounds(large, parts, sr)
         kit = ordered(cover_kit(b, x, sr, many))
         R = fit_guarded(x, sr, kit, items_of(b.hits, kit), {c: v for c, v in parts.items() if c != "residual"}, stay=KEEP)
-        rows[f"{label}、直した形"] = {**ear(x, render_notes(R.result()[0], R.expanded(), s.duration), sr), "単独": solo(s, R.result()[0], R.expanded(), raw)}
+        rows[f"{label}、直した形"] = row(R.result()[0], R.expanded())
     return s.id, rows
 
 
@@ -107,14 +114,16 @@ def main() -> int:
             print(f"| {name} | " + " | ".join(f"{np.mean(q):+.1f}（{min(q):+.1f}）" if q else "-" for q in v) + " |")
     else:
         res = pmap(solos, [(str(d), a.seconds, a.few, a.many) for _, d in list_song_dirs(("stemgmd",))], workers=a.workers)
-        print(f"{len(res)} 曲、{a.seconds:g} 秒まで\n| 形 | 耳 | STFT | " + " | ".join(f"{c}: 大きさ dB／距離／多い／余分" for c in CLASSES) + " | キックの 2 kHz より上 |\n" + "|---" * 7 + "|")
+        print(f"{len(res)} 曲、{a.seconds:g} 秒まで\n| 形 | 耳 | STFT | " + " | ".join(f"{c}: 大きさ dB／距離／多い／余分" for c in CLASSES) + " | キックの 2 kHz より上 | 強さの外れた打 |\n" + "|---" * (len(CLASSES) + 5) + "|")
         for f in res[0][1]:
             cells = []
             for c in CLASSES:
                 q = [r[f]["単独"][c] for _, r in res if c in r[f]["単独"]]
                 cells.append("／".join(f"{np.mean([v[k] for v in q]):.{n}f}" for k, n in (("大きさ", 2), ("距離", 3), ("多い分", 3), ("余分", 3))) if q else "-")
             high = np.concatenate([r[f]["単独"]["kick"]["高い帯域"]["なし"] for _, r in res if "kick" in r[f]["単独"]])
-            print(f"| {f} | {np.mean([r[f]['耳'] for _, r in res]):.3f} | {np.mean([r[f]['stft'] for _, r in res]):.3f} | " + " | ".join(cells) + f" | {np.median(high):+.1f} dB |")
+            off = [np.abs([d for _, r in res for d in r[f]["強さ"].get(c, [])]) for c in CLASSES]
+            print(f"| {f} | {np.mean([r[f]['耳'] for _, r in res]):.3f} | {np.mean([r[f]['stft'] for _, r in res]):.3f} | " + " | ".join(cells)
+                  + f" | {np.median(high):+.1f} dB | " + "、".join(f"{c} {int(np.sum(v > 3))}／{v.size}" for c, v in zip(CLASSES, off) if v.size) + " |")
     (WORK / "results" / f"exp36_{a.what}.json").write_text(json.dumps(res, ensure_ascii=False, default=float), encoding="utf-8")
     return 0
 

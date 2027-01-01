@@ -17,10 +17,15 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 from scipy.fft import irfft, rfft
 
+from drumeval.extract import Kit, Layer, cut_segments_from_parts
 from drumeval.nmfd import config_for
+
+from .kits import Built
 
 BLOCK = 512  # 1 度に計算するコマの数（長い曲でも、メモリが増えない）
 FLOOR = 0.25  # 取り分がこれより小さい所（ほとんど、ほかの太鼓の音）は、持ち上げ方をこれ以上大きくしない（2 倍 ＝ 6 dB まで）
@@ -52,3 +57,12 @@ def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR) -> 
             norm[a : a + n_fft] += w * w
     lo, hi = n_fft // 2, n_fft // 2 + n
     return {c: parts[c] if c not in out else (out[c][lo:hi] / np.maximum(norm[lo:hi], 1e-6)).astype(np.asarray(parts[c]).dtype) for c in names}
+
+
+def with_sounds(b: Built, up: dict[str, np.ndarray], sr: int) -> Built:
+    """`b`（いまの分け方から作った打・キット・候補）の、音の中身だけを、`up`（`keep_energy` の返り値）から切り直したものに替える。打点も、強さも、
+    どの打の音を使うかも、大きさの目盛り（`peak_db`）も、`b` のまま ＝ MIDI は変わらず、重なっていた所の音だけが、元の大きさに戻る。"""
+    cut = {(s.cls, round(s.time, 6)): s.audio for s in cut_segments_from_parts({c: (up[c], sr) for c in {s.cls for s in b.segments}}, b.hits)}
+    kit = {c: [Layer(l.vel_lo, l.vel_hi, [cut[c, round(t, 6)] for t in l.source_times], l.source_times, l.peaks_db, l.features, l.confidences) for l in layers]
+           for c, layers in b.kit.parts.items()}
+    return Built(b.hits, Kit(b.kit.sr, kit, b.kit.feat_norm, b.kit.level_range), [replace(s, audio=cut[s.cls, round(s.time, 6)]) for s in b.segments], b.levels_db)

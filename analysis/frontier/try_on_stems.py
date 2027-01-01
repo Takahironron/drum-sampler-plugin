@@ -18,7 +18,8 @@
 
 2027-01-02 から、`fr1`・`fr1t`（とステレオの形）には、次の 2 つも入っている（`fr1t` の、代表を選ぶ形も、この日から）:
 - 「1 回叩くと 2 つ鳴る音」と「短く鳴る音」を避ける守り（`guard.py`）
-- 分けた音を、ほかの太鼓と重なった所でも大きさが保たれるように配る形（`energy.py`。いまの分け方は、重なった所を小さめに切り出すので、キックの頭などがこもる）
+- キットに入れる音を、ほかの太鼓と重なった所でも大きさが保たれるように切り出す形（`energy.py`。いまの分け方は、重なった所を小さめに切り出すので、キックの
+  頭などがこもる）
 
 `--more` を付けると、段の表を使わない 2 つ（聞き比べのページ 1 と同じもの）も書く:
 - `rerender_midi_fr2.wav`  fr1 ＋ キットに入れる音も直したもの（音の選び直し、途切れた余韻、音の混ざり）
@@ -71,7 +72,7 @@ from frontier import blind_page  # noqa: E402
 from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.cover import cover_kit  # noqa: E402
-from frontier.energy import FLOOR, keep_energy  # noqa: E402
+from frontier.energy import FLOOR, keep_energy, with_sounds  # noqa: E402
 from frontier.exp6_refit import KEEP, STAY  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
@@ -132,8 +133,8 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
             yield "frb", render_midi(old.hits, old.kit, duration=dur)
         m = build(a.parts, a.sep_stats, raw, sr, kit_size=TRIAL_SOUNDS)
         yield "frm", render_midi(match_timbre(m.hits, m.levels_db, m.kit, {c: (v, sr) for c, v in a.parts.items() if c != "residual"}, TRIAL_DB), m.kit, duration=dur)
-    parts = keep_energy(a.parts, sr)  # ここから下（fr1…）は、大きさが保たれるように配り直した音で
-    e = build(parts, a.sep_stats, raw, sr)
+    parts = keep_energy(a.parts, sr)  # ここから下（fr1…）は、キットの音の中身を、大きさが保たれるように配り直したものに替えて
+    e = with_sounds(b, parts, sr)
     if not page:
         k = ordered(e.kit)
         R1 = fit_guarded(x, sr, k, items_of(e.hits, k), parts, stay, rounds=0)
