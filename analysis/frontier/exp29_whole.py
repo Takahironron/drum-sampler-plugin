@@ -43,7 +43,7 @@ from frontier.common import WORK, pmap  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.cover import cover_kit  # noqa: E402
 from frontier.earrender import Item  # noqa: E402
-from frontier.energy import keep_energy, with_sounds  # noqa: E402
+from frontier.energy import BAND, keep_energy, with_sounds  # noqa: E402
 from frontier.exp6_refit import KEEP  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
 from frontier.guard import Guarded, count_second  # noqa: E402
@@ -65,7 +65,7 @@ from whole_song_check import hit_diffs, summarize_diffs, view_energy  # noqa: E4
 CUT_SEC = 60.0
 OUT, KEEP_PARTS = WORK / "results" / "exp29", WORK / "exp29"
 FORMS = ("いま", "72＋音色", "①＋守り", "代表＋①②③＋守り", "大きさ＋いま", "大きさ＋代表＋①②③＋守り")
-MORE = ("強さも＋いま", "強さも＋代表＋①②③＋守り", "大きさ＋72＋音色", "大きさ＋①＋守り", "①②③＋守り", "代表＋①②③＋守り（2 つ目だけ）", "①②③＋守り（2 つ目だけ）", "①＋守り（2 つ目だけ）", "①②③", "72＋①", "①")
+MORE = ("全帯域＋いま", "全帯域＋代表＋①②③＋守り", "強さも＋いま", "強さも＋代表＋①②③＋守り", "大きさ＋72＋音色", "大きさ＋①＋守り", "①②③＋守り", "代表＋①②③＋守り（2 つ目だけ）", "①②③＋守り（2 つ目だけ）", "①＋守り（2 つ目だけ）", "①②③", "72＋①", "①")
 IN_SECTIONS = ("いま", "72＋音色", "①②③＋守り（2 つ目だけ）")
 HEADS = (("キックの頭の高域", "kick", "頭", "high"), ("スネアの頭の高域", "snare", "頭", "high"), ("スネアの尾", "snare", "尾", "all"), ("キックの尾", "kick", "尾", "all"))
 
@@ -102,14 +102,14 @@ def numbers(x, sr, hits, kit, energy, window) -> dict:
 def form(name, x, sr, hits, parts, stats):
     """(打, キット, 秒, 「2 つ目の音」の守りに触れる打の数)。守りは 2 つ（`guard.py`）。「2 つ目だけ」は、「短く鳴る音」の守りを外したもの。"""
     share, _, rest = name.partition("＋")
-    up = keep_energy(parts, sr) if share in ("大きさ", "強さも") else parts
+    up = keep_energy(parts, sr, band=None if share == "全帯域" else BAND) if share in ("大きさ", "強さも", "全帯域") else parts
     name, parts = rest if up is not parts else name, up if share == "強さも" else parts
     dur, audio, timbre = x.size / sr, {c: v for c, v in up.items() if c != "residual"}, {c: (v, sr) for c, v in parts.items() if c != "residual"}
     size = 72 if name.startswith("72") else int(np.clip(round(SOUNDS_PER_SEC * dur), SOUNDS, 127)) if "②③" in name else 24
     b24 = build(parts, stats, hits, sr)
     b = b24 if size == 24 else build(parts, stats, hits, sr, kit_size=size)
     hs = match_timbre(b.hits, b.levels_db, b.kit, timbre, 2.0) if "音色" in name else b.hits
-    b = with_sounds(b, up, sr) if share == "大きさ" else b
+    b = with_sounds(b, up, sr) if share in ("大きさ", "全帯域") else b
     t, kit = time.time(), ordered(cover_kit(b, x, sr, size) if name.startswith("代表") else b.kit)
     guard = (lambda *q, **kw: Guarded(*q, audio, short="2 つ目だけ" not in name, **kw)) if "守り" in name else None
     if "①" not in name:

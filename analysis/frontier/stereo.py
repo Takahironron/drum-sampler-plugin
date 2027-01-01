@@ -14,6 +14,7 @@ from drumeval.labels import COARSE_CLASSES, Hit, to_coarse
 from drumeval.nmfd import NMFDConfig, _component_powers, _istft, _stft, compute_masks, config_for, initialize, parts_for_hits, update
 
 from .earrender import base_class
+from .energy import lift
 from .kits import masks_to_parts
 from .notes import render_notes
 from .percept import EarConfig, _smooth, excitation, reference_gain, specific_loudness, temporal_window
@@ -114,7 +115,7 @@ def split(X: np.ndarray, sr: int, raw: list[Hit], floor: float = 1.0) -> tuple[d
     sides = []
     for k in range(2):
         S = _stft(X[:, k], cfg)[2]
-        sides.append({c: _istft(S * q / np.sqrt(np.maximum(q, floor)), cfg, m.size) for c, q in zip(names, M) if c != "residual"})
+        sides.append({c: _istft(S * q * lift(q, sr, cfg.n_fft, floor, axis=0), cfg, m.size) for c, q in zip(names, M) if c != "residual"})
     return parts, stats, sides
 
 

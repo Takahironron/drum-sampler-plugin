@@ -553,22 +553,46 @@ def test_guard_keeps_a_cut_sound_away_from_hits_that_can_ring_longer():
 
 
 def test_keep_energy_restores_the_level_lost_when_parts_of_different_hits_are_mixed():
-    """実験 36: 割合で分けた音を、別の打の音と足すと、重なった所の大きさが失われる。配り直した音では、失われない。"""
-    from frontier.energy import FLOOR, keep_energy
+    """実験 36: 割合で分けた音を、別の打の音と足すと、重なった所の大きさが失われる。配り直した音では、失われない。波形のそろう低い帯域は、そのまま。"""
+    from scipy.signal import butter, sosfiltfilt
+
+    from frontier.energy import BAND, FLOOR, keep_energy
 
     rng = np.random.default_rng(3)
-    power = lambda v: float(np.mean(v[SR // 4 : -SR // 4] ** 2))  # noqa: E731
+    mid = slice(SR // 4, -SR // 4)  # 音の端は、切れ目の雑音が入るので見ない
+    power = lambda v: float(np.mean(v[mid] ** 2))  # noqa: E731
+    same = lambda u, v, tol=2e-3: np.allclose(u[mid], v[mid], atol=tol)  # noqa: E731
     share = {"kick": 0.5, "hihat": 0.3, "residual": 0.2}
-    songs = [rng.standard_normal(2 * SR) * 0.1 for _ in range(2)]
-    plain = [{c: m * x for c, m in share.items()} for x in songs]
-    again = [keep_energy(p, SR) for p in plain]
-    for c, m in share.items():
-        assert np.allclose(again[0][c], plain[0][c] * (1.0 if c == "residual" else m**-0.5), atol=1e-4)
-    other = lambda p: power(p[0]["kick"] + p[1]["hihat"]) / power(songs[0])  # noqa: E731  # 別の打の音どうし
-    assert abs(other(plain) - 0.34) < 0.02 and abs(other(again) - 0.8) < 0.04  # 0.5² + 0.3² → 0.5 + 0.3
-    assert np.allclose(keep_energy(plain[0], SR, 1.0)["kick"], plain[0]["kick"], atol=1e-5)  # 1 なら、そのまま
-    small = {"kick": 0.95 * songs[0], "hihat": 0.05 * songs[0], "residual": np.zeros(songs[0].size)}
-    assert np.allclose(keep_energy(small, SR)["hihat"], small["hihat"] * FLOOR**-0.5, atol=1e-4)  # 取り分の小さい所は、6 dB まで
+    only = lambda kind, hz: sosfiltfilt(butter(8, hz, kind, fs=SR, output="sos"), rng.standard_normal(2 * SR) * 0.1)  # noqa: E731
+    for songs, keeps in (([only("high", 1.5 * BAND[1]) for _ in range(2)], False), ([only("low", BAND[0] / 2)] * 2, True)):  # 高い雑音（打ごとに違う）と、低い胴鳴り（毎回同じ）
+        plain = [{c: m * x for c, m in share.items()} for x in songs]
+        again = [keep_energy(p, SR) for p in plain]
+        for c, m in share.items():
+            assert same(again[0][c], plain[0][c] * (1.0 if c == "residual" or keeps else m**-0.5))
+        other = lambda p: power(p[0]["kick"] + p[1]["hihat"]) / power(songs[0])  # noqa: E731, B023  # 別の打の音どうし。残差の 0.2 を除いた分が、正しい大きさ
+        assert abs(other(plain) - (0.64 if keeps else 0.34)) < 0.02 and abs(other(again) - (0.64 if keeps else 0.8)) < 0.04  # 0.5² + 0.3² → 0.5 + 0.3
+        assert same(keep_energy(plain[0], SR, 1.0)["kick"], plain[0]["kick"], 1e-5)  # 1 なら、そのまま
+        small = {"kick": 0.95 * songs[0], "hihat": 0.05 * songs[0], "residual": np.zeros(songs[0].size)}
+        assert same(keep_energy(small, SR)["hihat"], small["hihat"] * (1.0 if keeps else FLOOR**-0.5))  # 取り分の小さい所は、6 dB まで
+        assert same(keep_energy(small, SR, band=None)["hihat"], small["hihat"] * FLOOR**-0.5)  # 全部の帯域で
+
+
+def test_louder_cuts_the_same_sound_as_keep_energy():
+    """実験 36: 製品に入れるなら、切り出す所だけを、そのパートと元の音から計算する。曲の全体で、全部のパートから計算する形と、同じ音になる（曲の頭と終わりでも）。"""
+    from scipy.signal import butter, sosfiltfilt
+
+    from frontier.energy import keep_energy, louder
+
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal(2 * SR) * 0.1
+    low = sosfiltfilt(butter(4, 1500, fs=SR, output="sos"), x) * (0.5 + 0.4 * np.sin(np.arange(x.size) / SR * 6))  # 取り分が、帯域と時間で変わる
+    parts = {"kick": low, "residual": x - low}
+    whole = keep_energy(parts, SR)["kick"]
+    for lo, hi in ((0, 9000), (11_011, 32_345), (x.size - 7000, x.size)):
+        y = louder(low, x, SR, lo, hi)
+        assert y.size == hi - lo and np.sum((y - whole[lo:hi]) ** 2) < 1e-3 * np.sum(whole[lo:hi] ** 2)
+        assert np.sum((low[lo:hi] - whole[lo:hi]) ** 2) > 1e-2 * np.sum(whole[lo:hi] ** 2)  # そのままの音とは違う
+    assert np.allclose(louder(low, x, SR, 20_000, 30_000, floor=1.0), low[20_000:30_000], atol=1e-9)  # 1 なら、そのまま
 
 
 def test_louder_sounds_leave_the_midi_and_the_choice_of_sounds_alone(song):
@@ -584,7 +608,11 @@ def test_louder_sounds_leave_the_midi_and_the_choice_of_sounds_alone(song):
     for c, layers in b.kit.parts.items():
         for old, new in zip(layers, e.kit.parts[c]):
             assert new.source_times == old.source_times and new.peaks_db == old.peaks_db
-            assert all(u.size == v.size and np.allclose(u, v * 2**0.5, atol=2e-3) for u, v in zip(new.samples, old.samples))
+            for u, v in zip(new.samples, old.samples):
+                f, (p, q) = np.fft.rfftfreq(v.size, 1 / SR), (np.abs(np.fft.rfft(k)) ** 2 for k in (u, v))
+                assert u.size == v.size
+                for band, want in ((f < 250, 1.0), (f > 3000, 2.0)):  # 低い帯域はそのまま、高い帯域は +3 dB
+                    assert q[band].sum() < 1e-3 * q.sum() or abs(p[band].sum() / q[band].sum() - want) < 0.1 * want
     for old, new in zip(b.segments, e.segments):
         assert (old.cls, old.time, old.peak_db, old.confidence) == (new.cls, new.time, new.peak_db, new.confidence)
     again = cover_kit(e, x, SR, 3)

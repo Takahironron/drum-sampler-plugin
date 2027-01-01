@@ -10,10 +10,16 @@
 ただし、m の小さい所の音は、中身がほとんど「ほかの太鼓」なので、√m まで持ち上げると、単独で鳴らしたときに、ほかの太鼓の音が付いてくる。m が `FLOOR` より小さい所は、
 持ち上げ方を止める（実験 36 の solo）。つまり、半分ずつ重なった所は +3 dB、4 分の 1 なら +6 dB、それより小さい所も +6 dB まで。
 
-    parts = keep_energy (parts, sr)     # `nmfd.separate` の返り値（パートと残差。和が元の音）→ 大きさが保たれるように配り直したもの
+**持ち上げるのは、高い帯域だけ**（`BAND`。400 Hz から下は、そのまま。2 kHz から上は、全部）。大きさが減るのは、足す音の波形がそろわないから。キックとスネアの胴鳴りは、別の打どうしでも波形がそろう
+（本物の 12 曲で、キックの 400 Hz までの相関は 0.9 以上、2.5 kHz から上は、どの曲も 0。実験 36 の same）ので、m 倍のまま足して、ちょうど元の大きさになる。低い帯域まで持ち上げると、胴が鳴りすぎる。
 
-パートと残差の和が元の音に等しい、という性質は無くなる（切り出した音を、その打の位置にそのまま並べると、重なった所が大きくなる）。製品に入れるなら、
-`Nmfd.cpp` の `spectrum * mask` を `spectrum * mask / sqrt (max (mask, 0.25))` にする 1 行で済む（残差は、そのまま）。ここでは、分けた後の音から作り直す（マスクから直に作った音との差は、−25 dB より小さい）。
+**使うのは、キットに入れる音の中身だけ**（`with_sounds`）。打点、打の強さ、どの打の音を使うかは、いまの分け方のまま決める ＝ MIDI は変わらない。配り直した音で強さまで
+測り直すと、ほかの太鼓の漏れも持ち上がって、打の大きさに入り、曲によって悪くなる。方式 C（元の位置に並べ直す音）にも使わない（和が元の音にならないため）。
+
+    up = keep_energy (parts, sr)        # 曲の全体で（試しの道具。`nmfd.separate` の返り値から）
+    y = louder (part, x, sr, lo, hi)    # 切り出す 1 か所だけ（製品に入れるなら、こちら。そのパートの音と、元の音だけで計算できる）
+
+2 つは同じ音になる（差は −39〜−79 dB。本物の 2 曲のキットの音の全部で）。製品に入れるなら、NMFD は変えず、選び終えたキットの音を切り出す所で `louder` を通す。
 """
 from __future__ import annotations
 
@@ -29,10 +35,20 @@ from .kits import Built
 
 BLOCK = 512  # 1 度に計算するコマの数（長い曲でも、メモリが増えない）
 FLOOR = 0.25  # 取り分がこれより小さい所（ほとんど、ほかの太鼓の音）は、持ち上げ方をこれ以上大きくしない（2 倍 ＝ 6 dB まで）
+BAND = (400.0, 2000.0)  # Hz。1 つ目より下は持ち上げない、2 つ目より上は全部。間は、対数の目盛りで少しずつ
 
 
-def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR) -> dict[str, np.ndarray]:
-    """パートを、m 倍ではなく m / √max(m, `floor`) 倍で配り直す（`floor` ＝ 0 なら √m、1 なら、そのまま）。残差は、そのまま返す。"""
+def lift(share: np.ndarray, sr: int, n_fft: int, floor: float = FLOOR, band: tuple[float, float] | None = BAND, axis: int = -1) -> np.ndarray:
+    """取り分 `share`（`axis` が周波数の軸）の音に掛ける倍率。1／√max(取り分, `floor`) を、高い帯域だけで（`band` が None なら、全部の帯域で）。"""
+    f = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    power = np.full(f.size, 0.5) if band is None else 0.5 * np.clip(np.log(np.maximum(f, 1.0) / band[0]) / np.log(band[1] / band[0]), 0.0, 1.0)
+    shape = [1] * share.ndim
+    shape[axis] = f.size
+    return np.maximum(share, max(floor, 1e-9)) ** -power.reshape(shape).astype(share.dtype)
+
+
+def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, band: tuple[float, float] | None = BAND) -> dict[str, np.ndarray]:
+    """パートを、m 倍ではなく m / √max(m, `floor`) 倍で配り直す（高い帯域だけ。`floor` ＝ 0 なら √m、1 なら、そのまま）。残差は、そのまま返す。"""
     cfg, names = config_for(sr), list(parts)
     n_fft, hop, n = cfg.n_fft, cfg.hop, len(next(iter(parts.values())))
     w = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n_fft) / n_fft)).astype(np.float32)
@@ -50,13 +66,34 @@ def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR) -> 
         Z = {c: rfft(pad[c][pick] * w, axis=1) for c in names}
         total = sum(np.abs(z) for z in Z.values())
         for c, y in out.items():
-            gain = 1.0 / np.sqrt(np.maximum(np.abs(Z[c]) / np.maximum(total, 1e-20), max(floor, 1e-9)))
+            gain = lift(np.abs(Z[c]) / np.maximum(total, 1e-20), sr, n_fft, floor, band)
             for a, frame in zip(at, irfft(Z[c] * gain, n=n_fft, axis=1) * w):
                 y[a : a + n_fft] += frame
         for a in at:
             norm[a : a + n_fft] += w * w
     lo, hi = n_fft // 2, n_fft // 2 + n
     return {c: parts[c] if c not in out else (out[c][lo:hi] / np.maximum(norm[lo:hi], 1e-6)).astype(np.asarray(parts[c]).dtype) for c in names}
+
+
+def louder(part: np.ndarray, x: np.ndarray, sr: int, lo: int, hi: int, floor: float = FLOOR) -> np.ndarray:
+    """パートの音の `lo`〜`hi` サンプル目だけを、`keep_energy` と同じ倍率で。割合 m は、そのパートと元の音 `x` の比から出す（パートの和は元の音なので）。"""
+    cfg = config_for(sr)
+    n_fft, hop = cfg.n_fft, cfg.hop
+    w = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n_fft) / n_fft)
+    first, size = lo - n_fft, (hi - lo + n_fft) // hop * hop + 2 * n_fft  # 前後に窓 1 つ分ずつ、余分に読む
+
+    def cut(v: np.ndarray) -> np.ndarray:
+        out, a, b = np.zeros(size), max(first, 0), min(first + size, len(v))
+        out[a - first : b - first] = v[a:b]
+        return np.stack([out[k : k + n_fft] * w for k in range(0, size - n_fft + 1, hop)])
+
+    P, X = rfft(cut(part), axis=1), rfft(cut(x), axis=1)
+    share = np.minimum(np.abs(P) / np.maximum(np.abs(X), 1e-12), 1.0)
+    y, norm = np.zeros(size), np.zeros(size)
+    for k, frame in enumerate(irfft(P * lift(share, sr, n_fft, floor), n=n_fft, axis=1) * w):
+        y[k * hop : k * hop + n_fft] += frame
+        norm[k * hop : k * hop + n_fft] += w * w
+    return (y / np.maximum(norm, 1e-6))[n_fft : n_fft + hi - lo]
 
 
 def with_sounds(b: Built, up: dict[str, np.ndarray], sr: int) -> Built:
