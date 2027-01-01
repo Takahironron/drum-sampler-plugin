@@ -29,7 +29,7 @@ from frontier.kits import Built, build, masks_to_parts  # noqa: E402
 from frontier.notes import build_kit_by_notes, render_notes, split_segments  # noqa: E402
 from frontier.percept import compare  # noqa: E402
 from frontier.polish import polish  # noqa: E402
-from frontier.spread import fit_spread, items_of  # noqa: E402
+from frontier.spread import Spread, fit_spread, items_of  # noqa: E402
 from frontier.stereo import fit_gains, note_sounds, pan_and_gain, separate_stereo, split, stereo_kits  # noqa: E402
 from frontier.try_on_stems import one_song  # noqa: E402
 
@@ -486,6 +486,46 @@ def test_without_its_own_sound_each_hit_borrows_another():
         else:
             assert not any(mine)
             assert compare(x, y, SR)["loudness"] > 5 * best
+
+
+def test_guard_keeps_a_sound_that_plays_twice_away_from_single_hits():
+    """「2 つ目の音」の守り（実験 32）: 中にもう 1 つ音の入ったスネアは、その打自身の音にも同じ位置に 2 つ目がある打か、2 つ目の前に次の打で止まる打でだけ鳴る。"""
+    from drumeval.extract import second_onset_sec
+    from frontier.guard import Guarded, count_second
+
+    def snare(amp, seed, second=0.0):
+        r = np.random.default_rng(seed)
+        y = amp * r.standard_normal(int(0.4 * SR)) * np.exp(-np.arange(int(0.4 * SR)) / (0.03 * SR))
+        if second:
+            n = int(0.15 * SR)
+            y[n:] += second * r.standard_normal(y.size - n) * np.exp(-np.arange(y.size - n) / (0.02 * SR))
+        return np.concatenate([np.zeros(int(0.002 * SR)), y])
+
+    sounds = [snare(0.20, 1), snare(0.205, 2, 0.15), snare(0.15, 3), snare(0.10, 4)]
+    assert [second_onset_sec(s, SR) is not None for s in sounds] == [False, True, False, False]
+    kit = _kit({"snare": sounds})
+    times, which = [0.2, 0.8, 1.4, 2.0, 2.6, 2.7, 3.3], [0, 1, 2, 3, 0, 2, 1]
+    x = np.zeros(int(4.0 * SR))
+    for t, j in zip(times, which):
+        n = int(round(t * SR)) - int(round(0.002 * SR))
+        end = int(round(2.7 * SR)) - n if t == 2.6 else sounds[j].size
+        x[n : n + sounds[j].size][:end] += sounds[j][:end]
+    peak = lambda j: float(20 * np.log10(np.max(np.abs(sounds[j]))))  # noqa: E731
+    items = lambda: [Item("snare", t, peak(1)) for t in times]  # noqa: E731  どの打も、はじめは「2 つ鳴る音」に当たる
+    k = ordered(kit)
+    G = Guarded(x, k, SR, {"snare": x}, onset=1.0)
+    G.load(items())
+    R = Spread(x, k, SR)
+    R.load(items())
+    two = int(np.flatnonzero(np.isfinite(G.second["snare"]))[0])
+    free = [it.time for it in G.every() if id(it) not in G.bar]
+    assert free == [0.8, 2.6, 3.3]  # 自分の音にも 2 つ目がある 2 打と、0.1 秒後の次の打で止まる打
+    assert count_second(R, G) == {"snare": [4, 7]}
+    for _ in range(2):
+        G.sweep(1e-3)
+        G.fit_table("snare")
+    G.sweep(1e-3)
+    assert G.n_barred() == 0 and all(G.seat(i)[0] == two for i in G.every() if i.time in (0.8, 3.3))
 
 
 def test_whole_song_mode_uses_the_stem_from_start_to_end(tmp_path):

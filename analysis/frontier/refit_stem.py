@@ -32,9 +32,10 @@ from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 from frontier.compare_renders import measure  # noqa: E402
 from frontier.exp6_refit import KEEP  # noqa: E402
-from frontier.final import fit, ordered  # noqa: E402
+from frontier.final import ordered  # noqa: E402
+from frontier.guard import fit_guarded  # noqa: E402
 from frontier.kits import build  # noqa: E402
-from frontier.spread import fit_spread, items_of  # noqa: E402
+from frontier.spread import items_of  # noqa: E402
 from frontier.try_on_stems import SOUNDS, level_to  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
@@ -62,12 +63,9 @@ def main() -> int:
     now.model = str(a.model)
     t1 = time.time()
     b = build(now.parts, now.sep_stats, raw, sr)
-    if a.only_levels:
-        hs, kit, _ = fit(x, sr, b, steps=(), stay=a.stay)
-    else:
-        k = ordered(build(now.parts, now.sep_stats, raw, sr, kit_size=a.sounds).kit)
-        R = fit_spread(x, sr, k, items_of(b.hits, k), stay=a.stay)
-        hs, kit = R.result()[0], R.expanded()
+    k = ordered(b.kit if a.only_levels else build(now.parts, now.sep_stats, raw, sr, kit_size=a.sounds).kit)
+    R = fit_guarded(x, sr, k, items_of(b.hits, k), now.parts, a.stay, rounds=0 if a.only_levels else 2)
+    hs, kit = R.result()[0], R.expanded()
     t2 = time.time()
     done = Analysis(sr, now.duration, hs, [None] * len(hs), kit, {}, {**now.timings, "鳴らした音で直す": t2 - t1}, now.model, now.n_dropped)
     a.out_dir.mkdir(parents=True, exist_ok=True)
