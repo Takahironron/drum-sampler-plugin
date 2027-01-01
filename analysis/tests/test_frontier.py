@@ -3,6 +3,7 @@
 研究の結論は、この道具の数字の上に立っている。道具が、作った通りの物を測っていることだけを確かめる（製品の解析は、ここのコードを使わない）。
 """
 
+import json
 import sys
 from pathlib import Path
 
@@ -501,7 +502,7 @@ def test_whole_song_mode_uses_the_stem_from_start_to_end(tmp_path):
     song = tmp_path / "a01"
     song.mkdir()
     sf.write(song / "mix_drums_take1.wav", np.stack([x + side, x - side], axis=1).astype(np.float32), SR, subtype="FLOAT")
-    name, rows, sides, _ = one_song((song, model, False, False, True, True))
+    name, rows, sides, _ = one_song((song, model, False, False, True, False, None))
     assert name == "a01" and list(rows) == ["fw0", "fw1", "fw1t"] and {"fw1s", "fw1ts"} <= set(sides)
     for f in ("original_cut_whole", "original_cut_whole_stereo", *(f"rerender_midi_{t}" for t in ("fw0", "fw1", "fw1t", "fw1s", "fw1ts"))):
         assert abs(sf.info(str(song / f"{f}.wav")).frames - x.size) <= 1
@@ -524,13 +525,18 @@ def test_one_command_makes_the_page_and_picks_up_where_it_stopped(tmp_path):
     (tmp_path / "stems" / "a03").mkdir()
     (tmp_path / "stems" / "a03" / "drum.wav").write_bytes(b"not a wav")
     run = lambda page: subprocess.run([sys.executable, str(root / "frontier" / "try_on_stems.py"), str(tmp_path / "stems"), "--model", str(root / "models" / "crnn_synth_v0.onnx"),  # noqa: E731
-                                       "--whole", "--jobs", "2", "--page", str(tmp_path / page)], capture_output=True, text=True, encoding="utf-8")
+                                       "--before", str(tmp_path / "old.onnx"), "--whole", "--jobs", "2", "--page", str(tmp_path / page)], capture_output=True, text=True, encoding="utf-8")
+    for end in (".onnx", ".json"):  # 「前の採譜モデル」の代わり（中身は同じ。名前だけが違う）
+        (tmp_path / f"old{end}").write_bytes((root / "models" / f"crnn_synth_v0{end}").read_bytes())
     r = run("page1")
     assert r.returncode == 0, r.stderr
     assert "a03: 失敗した" in r.stdout and "できなかった曲: a03" in r.stdout and "前に作ったもの" not in r.stdout
     text = (tmp_path / "page1" / "index.html").read_text(encoding="utf-8")
     assert "a01" not in text and "fw1t" not in text and len(list((tmp_path / "page1" / "clips").glob("*_r.wav"))) >= 4
-    assert not list((tmp_path / "stems" / "a01").glob("*_fw1s.wav"))  # ページに使わない形は、作らない
+    made = {q.stem.removeprefix("rerender_midi_") for q in (tmp_path / "stems" / "a01").glob("rerender_midi_*.wav")}
+    assert made == {"fw0", "fwb", "fwm", "fw1t"}  # ページに使う形だけを作る
+    key = json.loads((tmp_path / "page1" / "key.json").read_text(encoding="utf-8"))
+    assert {tuple(t["pair"]) for t in key["trials"]} >= {("fw0", "fw1t"), ("fwm", "fw1t")}
     r = run("page2")
     assert r.returncode == 0 and r.stdout.count("前に作ったもの") == 2 and (tmp_path / "page2" / "index.html").exists()
     assert run("page2").returncode == 2  # もうあるページは、上書きしない

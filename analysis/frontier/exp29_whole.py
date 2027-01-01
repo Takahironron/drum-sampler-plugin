@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""実験 29: 本物の曲の、最初から最後までの解析（プラグインと同じ条件）で、直しの案を並べる。
+
+区分 A で、曲の全体を解析すると、60 秒だけの解析より「再現」がはっきり元から遠くなった（1.519 → 1.800。`docs/phase0/結果/2026-12-31_区分Aの数だけの
+ファイルと曲の全体の解析.md` の 5）。クラウドには CD 曲が無いので、非商用の条件の付かない Creative Commons の曲（全曲の長さ）のドラムを分離したもので測る。
+
+    python frontier/exp29_whole.py <曲のフォルダが並ぶ所> --model …/crnn_egmd_v7.onnx [--only 01_rock] [--workers 2] [--sections 30]
+
+形（どれも、曲の全体の解析。`切り出し` だけは、60 秒だけの解析 ＝ `run_eval.py` の条件）:
+
+- いま           種類ごとに 24 音、打の大きさで音を選ぶ（プラグインと同じ）
+- 72＋音色       種類ごとに 72 音、打の強さを ±2 dB 動かして、音色の合う音に当てる（`run_eval.py --kit-size 72 --match-timbre 2` ＝ `_v7_try`）
+- ①             24 音のまま、打の強さを、鳴らした音の聞こえの差で選び直す
+- 72＋①         72 音で、① だけ（段の表は無し）
+- ①②③          曲の長さに合わせた音の数（4 分で 96）と、段の表（`try_on_stems.py --whole` の `fw1t`）
+
+`--sections 秒` を付けると、パート分けだけを区切りごとに行った形（`区切り・…`）も測る。
+
+出す数（曲ごとに JSON。表は `--table`）: 曲の全体での STFT 距離と「耳」、真ん中の 60 秒での STFT 距離（区分 A の表と同じ数え方）、打の頭と尾の差
+（`whole_song_check.py` と同じ数え方。再現の全部 − 元。打ごとの差の中央値と、6 dB を超えて足りない打の割合）、短く鳴る打と 2 つ鳴る打。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+from frontier.common import WORK, pmap  # noqa: E402
+from frontier.compare_renders import measure, read  # noqa: E402
+from frontier.exp6_refit import KEEP  # noqa: E402
+from frontier.final import fit, ordered  # noqa: E402
+from frontier.kits import build  # noqa: E402
+from frontier.spread import fit_spread, items_of  # noqa: E402
+from frontier.try_on_stems import SOUNDS, SOUNDS_PER_SEC  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+from drumeval import multi_resolution_stft_distance  # noqa: E402
+from drumeval.analyzer import analyze  # noqa: E402
+from drumeval.extract import double_sounding_hits, render_midi, short_ringing_hits  # noqa: E402
+from drumeval.infer import transcribe_onnx  # noqa: E402
+from drumeval.metrics import HIT_WINDOWS  # noqa: E402
+from drumeval.stems import find_stem  # noqa: E402
+from drumeval.timbre import match_timbre  # noqa: E402
+from whole_song_check import hit_diffs, summarize_diffs, view_energy  # noqa: E402
+
+CUT_SEC = 60.0
+OUT = WORK / "results" / "exp29"
+HEADS = (("キックの頭の高域", "kick", "頭", "high"), ("スネアの頭の高域", "snare", "頭", "high"), ("スネアの尾", "snare", "尾", "all"), ("キックの尾", "kick", "尾", "all"))
+
+
+def loudest_window(x: np.ndarray, sr: int, sec: float = CUT_SEC) -> tuple[int, int]:
+    """曲の真ん中の 60 秒（短い曲は全部）。"""
+    n = int(sec * sr)
+    a = max((x.size - n) // 2, 0)
+    return a, min(a + n, x.size)
+
+
+def cut_distance(x, y, sr, a, b) -> float:
+    u, v = x[a:b], y[a:b]
+    return float(multi_resolution_stft_distance(u, v * np.sqrt(np.mean(u**2)) / (np.sqrt(np.mean(v**2)) + 1e-12))["total"])
+
+
+def numbers(x, sr, hits, kit, energy, window) -> dict:
+    """1 つの形の数。"""
+    dur = x.size / sr
+    y = render_midi(hits, kit, duration=dur)
+    y = y[: x.size] if y.size >= x.size else np.concatenate([y, np.zeros(x.size - y.size)])
+    r = {k: float(v) for k, v in measure(x, y, sr).items()}
+    r["cut"] = cut_distance(x, y, sr, *window)
+    ey, wins = view_energy(y, sr), {n: (a, b) for n, a, b in HIT_WINDOWS}
+    for name, cls, w, view in HEADS:
+        t = np.array([h.time for h in hits if h.cls == cls])
+        s = summarize_diffs(hit_diffs(energy[view], ey[view], sr, t, *wins[w])[0])
+        r[name] = [s["med"], s["low"], s["n"]] if s else None
+    r["short"], r["double"] = (({c: list(v) for c, v in f(hits, kit, dur).items()}) for f in (short_ringing_hits, double_sounding_hits))
+    r["sounds"] = {c: kit.n_samples(c) for c in kit.parts}
+    return r
+
+
+def forms(x, sr, hits, parts, stats, label=""):
+    """(名前, 打, キット, 秒) を順に。"""
+    dur = x.size / sr
+    audio = {c: (v, sr) for c, v in parts.items() if c != "residual"}
+    b24 = build(parts, stats, hits, sr)
+    yield f"{label}いま", b24.hits, b24.kit, 0.0
+    b72 = build(parts, stats, hits, sr, kit_size=72)
+    t = time.time()
+    yield f"{label}72＋音色", match_timbre(b72.hits, b72.levels_db, b72.kit, audio, 2.0), b72.kit, time.time() - t
+    for name, b in (("①", b24), ("72＋①", b72)):
+        t = time.time()
+        hs, kit, _ = fit(x, sr, b, steps=(), stay=KEEP)
+        yield label + name, hs, kit, time.time() - t
+    t = time.time()
+    k = ordered(build(parts, stats, hits, sr, kit_size=int(np.clip(round(SOUNDS_PER_SEC * dur), SOUNDS, 127))).kit)
+    R = fit_spread(x, sr, k, items_of(b24.hits, k), stay=KEEP)
+    yield f"{label}①②③", R.result()[0], R.expanded(), time.time() - t
+
+
+def one(arg):
+    d, model, tag, sections = arg
+    note = OUT / f"{tag}_{d.name}.json"
+    res = json.loads(note.read_text(encoding="utf-8")) if note.exists() else {"forms": {}}
+    want = ["いま"] + (["区切り・いま"] if sections else [])
+    if all(w in res["forms"] for w in want) and "切り出し" in res["forms"]:
+        return d.name, res
+    t0 = time.time()
+    x, sr = read(find_stem(d))
+    window = loudest_window(x, sr)
+    energy = view_energy(x, sr)
+    raw = transcribe_onnx(x, sr, model)
+    res.update({"seconds": x.size / sr, "hits": len(raw)})
+    if "いま" not in res["forms"]:
+        a = analyze(x, sr, hits=raw)
+        for name, hs, kit, sec in forms(x, sr, raw, a.parts, a.sep_stats):
+            res["forms"][name] = {**numbers(x, sr, hs, kit, energy, window), "sec": sec}
+        u = x[window[0] : window[1]]  # 60 秒だけの解析（採譜も、その 60 秒だけで）
+        c = analyze(u, sr, model)
+        y = render_midi(c.hits, c.kit, duration=u.size / sr)[: u.size]
+        res["forms"]["切り出し"] = {"cut": cut_distance(u, y, sr, 0, u.size)}
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+    if sections and "区切り・いま" not in res["forms"]:
+        from frontier.sections import separate_by_sections
+
+        parts, stats = separate_by_sections(x, sr, raw, sections)
+        for name, hs, kit, sec in forms(x, sr, raw, parts, stats, "区切り・"):
+            res["forms"][name] = {**numbers(x, sr, hs, kit, energy, window), "sec": sec}
+        note.write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+    print(f"{d.name}: {x.size / sr:.0f} 秒の曲、打 {len(raw)}、{time.time() - t0:.0f} 秒で", flush=True)
+    return d.name, res
+
+
+def table(res: list[tuple[str, dict]]) -> None:
+    names = [n for n in res[0][1]["forms"] if all(n in r["forms"] for _, r in res)]
+    full = [n for n in names if "ear" in res[0][1]["forms"][n]]
+    print(f"{len(res)} 曲、計 {sum(r['seconds'] for _, r in res) / 60:.0f} 分、打 {sum(r['hits'] for _, r in res)}")
+    V = {n: {k: np.array([r["forms"][n][k] for _, r in res]) for k in ("cut", *(("stft", "ear", "loudness", "missing", "extra") if n in full else ()))} for n in names}
+    print("\n| 形 | 60 秒の STFT | 全体の STFT | 耳 | 聞こえ | 抜け | 余分 | いまより良い曲（耳／STFT） |\n" + "|---" * 8 + "|")
+    for n in names:
+        if n not in full:
+            print(f"| {n} | {V[n]['cut'].mean():.3f} |  |  |  |  |  |  |")
+            continue
+        base = "区切り・いま" if False else "いま"
+        w = [int((V[n][k] < V[base][k] - 1e-9).sum()) for k in ("ear", "stft")]
+        print(f"| {n} | {V[n]['cut'].mean():.3f} | {V[n]['stft'].mean():.3f} | {V[n]['ear'].mean():.3f} | {V[n]['loudness'].mean():.3f} | {V[n]['missing'].mean():.3f} | {V[n]['extra'].mean():.3f} | {w[0]}／{w[1]} |")
+    print("\n| 形 | " + " | ".join(h[0] for h in HEADS) + " | 短く鳴る打 | 2 つ鳴る打 |\n" + "|---" * (len(HEADS) + 3) + "|")
+    for n in full:
+        cells = []
+        for h in HEADS:
+            v = [r["forms"][n][h[0]] for _, r in res if r["forms"][n][h[0]]]
+            cells.append(f"{np.mean([q[0] for q in v]):+.1f} dB（{sum(q[1] * q[2] for q in v) / sum(q[2] for q in v):.0%}）" if v else "-")
+        for k in ("short", "double"):
+            s = np.array([v for _, r in res for v in r["forms"][n][k].values()], dtype=float).reshape(-1, 2).sum(axis=0)
+            cells.append(f"{s[0] / max(s[1], 1):.1%}")
+        print(f"| {n} | " + " | ".join(cells) + " |")
+    print("\n| 曲 | " + " | ".join(f"{n}" for n in names) + " |\n" + "|---" * (len(names) + 1) + "|")
+    for s, r in res:
+        print(f"| {s} | " + " | ".join(f"{r['forms'][n]['cut']:.3f}" + (f"／{r['forms'][n]['ear']:.3f}" if n in full else "") for n in names) + " |")
+    print("（60 秒の STFT／曲の全体の耳）")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("stems", type=Path)
+    ap.add_argument("--model", type=Path, required=True)
+    ap.add_argument("--only", default="")
+    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--sections", type=float, default=0.0, help="パート分けを、この秒数の区切りごとに行った形も測る")
+    ap.add_argument("--table", action="store_true", help="できている曲だけで表を出す")
+    a = ap.parse_args()
+    want = {s for s in a.only.split(",") if s}
+    dirs = [d for d in sorted(p for p in a.stems.iterdir() if p.is_dir()) if (not want or d.name in want) and find_stem(d)]
+    tag = a.model.stem.split("_")[-1]
+    if a.table:
+        res = [(d.name, json.loads(p.read_text(encoding="utf-8"))) for d in dirs if (p := OUT / f"{tag}_{d.name}.json").exists()]
+    else:
+        res = pmap(one, [(d, str(a.model), tag, a.sections) for d in dirs], workers=a.workers)
+    if res:
+        table(res)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
