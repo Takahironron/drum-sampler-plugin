@@ -18,19 +18,22 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, base_analysis, list_song_dirs, load_song  # noqa: E402
+from frontier.cover import cover_kit  # noqa: E402
 from frontier.earrender import EarRenderer, Item  # noqa: E402
 from frontier.exp6_refit import STAY, refit_levels  # noqa: E402
 from frontier.guard import fit_guarded  # noqa: E402
+from frontier.kits import build  # noqa: E402
 from frontier.spread import fit_spread  # noqa: E402
 
 import numpy as np  # noqa: E402
 
 from drumeval.analyzer import analyze  # noqa: E402
-from drumeval.extract import CHOKE_CLASSES, DOUBLE_SOUND_CLASSES, SAMPLE_LEAD_SEC, level_for_velocity, max_len_for, velocity_for_level  # noqa: E402
+from drumeval.extract import CHOKE_CLASSES, DOUBLE_SOUND_CLASSES, SAMPLE_LEAD_SEC, confident_segments, level_for_velocity, max_len_for, velocity_for_level  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -93,18 +96,27 @@ def run(tool: Path, R, items) -> tuple[np.ndarray, list[float]]:
         return np.fromfile(out, dtype="<f8"), [float(v) for v in r]
 
 
-def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False) -> tuple[np.ndarray, dict, list[float], dict]:
-    """元の音・いまの解析のキット・打だけを渡して、全部を C++ で。返り値: (打ごとの強さ, 種類ごとの強さの範囲, 時間など, 段の表)。打は時刻の順。"""
+def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False, cover: int = 0, segments: list = ()) -> tuple[np.ndarray, dict, list[float], dict]:
+    """元の音・いまの解析のキット・打だけを渡して、全部を C++ で。返り値: (打ごとの強さ, 種類ごとの強さの範囲, 時間など, 段の表)。打は時刻の順。
+    `cover` が n なら、キットではなく、打から切り出した音の全部（`segments`）を渡し、種類ごとに n 音を C++ で選ぶ（`cover.py`。返り値の終わりに、選んだ音の時刻を足す）。"""
     names, hits = list(a.kit.parts), sorted((h for h in a.hits if h.cls in a.kit.parts), key=lambda h: h.time)
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
         src, out = Path(tmp) / "in.bin", Path(tmp) / "out.bin"
         with src.open("wb") as f:
             w = lambda fmt, *v: f.write(struct.pack("<" + fmt, *v))  # noqa: E731
-            w("id", sr, SAMPLE_LEAD_SEC)
+            w("idi", sr, SAMPLE_LEAD_SEC, cover)
             w("q", x.size)
             f.write(np.asarray(x, "<f8").tobytes())
             w("i", len(names))
             for c in names:
+                if cover:  # 打の音の全部と、候補の印
+                    every = [s for s in segments if s.cls == c]
+                    cand = {id(s) for s in confident_segments(every)}
+                    w("i2di", int(c in CHOKE_CLASSES), *a.kit.level_range[c], len(every))
+                    for s in every:
+                        w("didq", s.time, int(id(s) in cand), s.peak_db, len(s.audio))
+                        f.write(np.asarray(s.audio, "<f8").tobytes())
+                    continue
                 pool = sorted(((s, p) for s, p, _ in a.kit.all_samples(c)), key=lambda t: t[1])
                 w("i2di", int(c in CHOKE_CLASSES), *a.kit.level_range[c], len(pool))
                 for s, p in pool:
@@ -122,8 +134,17 @@ def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY, guard: 
         raw = out.read_bytes()
     v = np.frombuffer(raw, "<i4", len(hits))
     g = np.frombuffer(raw, "<f8", 2 * len(names), 4 * len(hits)).reshape(-1, 2)
-    t = np.frombuffer(raw, "<i4", -1, 4 * len(hits) + 16 * len(names)).reshape(-1, 127) if table else []
-    return v, {c: tuple(q) for c, q in zip(names, g.tolist())}, [float(q) for q in r], dict(zip(names, t))
+    at = 4 * len(hits) + 16 * len(names)
+    t = np.frombuffer(raw, "<i4", 127 * len(names), at).reshape(-1, 127) if table else []
+    out = v, {c: tuple(q) for c, q in zip(names, g.tolist())}, [float(q) for q in r], dict(zip(names, t))
+    if not cover:
+        return out
+    picked, picks = list(np.frombuffer(raw, "<i4", -1, at + 4 * 127 * len(names))), {}
+    for c in names:
+        every = [s for s in segments if s.cls == c]
+        n = min(len(confident_segments(every)), cover)
+        picks[c], picked = [every[j].time for j in picked[:n]], picked[n:]
+    return *out, picks
 
 
 def by_python(x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False) -> tuple[np.ndarray, dict, float, float, dict]:
@@ -150,6 +171,7 @@ def main() -> int:
     ap.add_argument("--whole", action="store_true")
     ap.add_argument("--table", action="store_true", help="--whole で、強さの段ごとの表も作る")
     ap.add_argument("--guard", action="store_true", help="--table で、「1 回叩くと 2 つ鳴る音」を避ける守り（`guard.py`）も")
+    ap.add_argument("--cover", action="store_true", help="--table で、キットの音も、曲の打を代表するように選び直す（`cover.py`）")
     ap.add_argument("--size", type=int, default=24, help="キットの音の数（種類ごと）")
     ap.add_argument("--stay", type=float, default=STAY, help="--whole で、強さが、測った大きさから離れる罰")
     a = ap.parse_args()
@@ -157,6 +179,8 @@ def main() -> int:
         ap.error("--stay は、--whole と一緒に")
     if a.guard and not (a.whole and a.table):
         ap.error("--guard は、--whole --table と一緒に")
+    if a.cover and not (a.whole and a.table):
+        ap.error("--cover は、--whole --table と一緒に")
     tools = {k: build_tool(k, "refit_whole" if a.whole else "refit_bench") for k in FLAGS}
     songs = [s for c in a.sets.split(",") for s in list_song_dirs((c,))[: a.limit]]
     if a.long:
@@ -172,10 +196,11 @@ def main() -> int:
         now = analyze(x, sr, hits=transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]), kit_size=a.size)
         t1 = time.perf_counter()
         if a.whole:
+            segs = build(now.parts, now.sep_stats, transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]), sr).segments if a.cover else ()
             print(f"{x.size / sr:.0f} 秒の音、{len(now.hits)} 打。いまの解析（Python）{t1 - t0:.0f} 秒")
             for k, tool in tools.items():
-                r = whole(tool, x, sr, now, a.table, a.stay, a.guard)[2]
-                print(f"C++（{k}）: 型を作る {r[2]:.1f} 秒 ＋ 直す {r[3]:.1f} 秒、耳 {r[4]:.4f} → {r[5]:.4f}", flush=True)
+                r = whole(tool, x, sr, now, a.table, a.stay, a.guard, a.size * a.cover, segs)[2]
+                print(f"C++（{k}）: 音を選ぶ {r[6]:.1f} 秒 ＋ 型を作る {r[2]:.1f} 秒 ＋ 直す {r[3]:.1f} 秒、耳 {r[4]:.4f} → {r[5]:.4f}", flush=True)
             return 0
         R, items, sec = prepare(x, sr, now)
         print(f"{x.size / sr:.0f} 秒の音、{len(items)} 打。いまの解析（Python）{t1 - t0:.0f} 秒、音の型（Python）{sec:.1f} 秒")
@@ -186,13 +211,21 @@ def main() -> int:
     for c, d in songs:
         s = load_song(c, d)
         if a.whole:
-            now = base_analysis(s, "v6") if a.size == 24 else analyze(s.x, s.sr, hits=transcribe_onnx(s.x, s.sr, os.environ["FRONTIER_MODEL"]), kit_size=a.size)
-            mine, rng, t0, t1, tab = by_python(s.x, s.sr, now, a.table, a.stay, a.guard)
-            line = f"{s.id[:24]:24s} {mine.size:4d} 打  Python 型 {t0:.1f} ＋ 直す {t1:.1f} 秒"
+            raw = transcribe_onnx(s.x, s.sr, os.environ["FRONTIER_MODEL"]) if a.cover or a.size != 24 else None
+            now = base_analysis(s, "v6") if raw is None else analyze(s.x, s.sr, hits=raw, kit_size=a.size)
+            b = build(now.parts, now.sep_stats, raw, s.sr, kit_size=a.size) if a.cover else None
+            t0 = time.process_time()
+            kit = cover_kit(b, s.x, s.sr, a.size) if a.cover else now.kit
+            sec = time.process_time() - t0
+            mine, rng, t0, t1, tab = by_python(s.x, s.sr, replace(now, kit=kit), a.table, a.stay, a.guard)
+            line = f"{s.id[:24]:24s} {mine.size:4d} 打  Python{f' 選ぶ {sec:.1f} ＋' if a.cover else ''} 型 {t0:.1f} ＋ 直す {t1:.1f} 秒"
             for k, tool in tools.items():
-                v, g, r, t = whole(tool, s.x, s.sr, now, a.table, a.stay, a.guard)
+                v, g, r, t, *picks = whole(tool, s.x, s.sr, now, a.table, a.stay, a.guard, a.size * a.cover, b.segments if b else ())
                 far = max(abs(g[c][i] - rng[c][i]) for c in rng if c in {h.cls for h in now.hits} for i in (0, 1))
-                line += f"  | C++（{k}）型 {r[2]:.1f} ＋ 直す {r[3]:.1f} 秒、違う打 {int(np.sum(v != mine))}{'、表の違う段 ' + str(sum(int(np.sum(t[c] != tab[c])) for c in tab)) if a.table else ''}、範囲の差 {far:.1e} dB、耳 {r[4]:.4f} → {r[5]:.4f}"
+                same = lambda c: [round(q, 6) for q in picks[0][c]] == [round(q, 6) for q in kit.parts[c][0].source_times]  # noqa: E731
+                line += (f"  | C++（{k}）{f'選ぶ {r[6]:.1f} ＋ ' if a.cover else ''}型 {r[2]:.1f} ＋ 直す {r[3]:.1f} 秒、違う打 {int(np.sum(v != mine))}"
+                         + (f"、表の違う段 {sum(int(np.sum(t[c] != tab[c])) for c in tab)}" if a.table else "") + (f"、選んだ音の違う種類 {sum(not same(c) for c in kit.parts)}" if a.cover else "")
+                         + f"、範囲の差 {far:.1e} dB、耳 {r[4]:.4f} → {r[5]:.4f}")
             print(line, flush=True)
             continue
         R, items, sec = prepare(s.x, s.sr, base_analysis(s, "v6"))

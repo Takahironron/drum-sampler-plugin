@@ -13,7 +13,10 @@
 - ①             24 音のまま、打の強さを、鳴らした音の聞こえの差で選び直す
 - 72＋①         72 音で、① だけ（段の表は無し）
 - ①②③          曲の長さに合わせた音の数（4 分で 96）と、段の表
-- …＋守り        「1 回叩くと 2 つ鳴る音」を避ける守り（`guard.py`）を足した形。`①②③＋守り` が、`try_on_stems.py --whole` の `fw1t`
+- …＋守り        「1 回叩くと 2 つ鳴る音」を避ける守り（`guard.py`）を足した形
+- 代表＋…        キットの音を、曲の打をひととおり代表するように選ぶ（`cover.py`）。`代表＋①②③＋守り` が、`try_on_stems.py --whole` の `fw1t`
+
+いつも測るのは `FORMS` の 5 つ。残り（`MORE`）は、`--all-forms` のときだけ。
 
 `--sections 秒` を付けると、パート分けだけを区切りごとに行った形（`区切り・…`）も測る。採譜とパート分けは、曲ごとに 1 回だけ計算して、`FRONTIER_WORK` の
 `exp29/` に置く（1 曲 200 MB ほど）。形ごとに書き足していくので、途中で止めても、続きから走る。
@@ -35,6 +38,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from frontier.common import WORK, pmap  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
+from frontier.cover import cover_kit  # noqa: E402
 from frontier.earrender import Item  # noqa: E402
 from frontier.exp6_refit import KEEP  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
@@ -56,7 +60,8 @@ from whole_song_check import hit_diffs, summarize_diffs, view_energy  # noqa: E4
 
 CUT_SEC = 60.0
 OUT, KEEP_PARTS = WORK / "results" / "exp29", WORK / "exp29"
-FORMS = ("いま", "72＋音色", "①", "①＋守り", "72＋①", "①②③", "①②③＋守り")
+FORMS = ("いま", "72＋音色", "①＋守り", "①②③＋守り", "代表＋①②③＋守り")
+MORE = ("①", "72＋①", "①②③")
 IN_SECTIONS = ("いま", "72＋音色", "①②③＋守り")
 HEADS = (("キックの頭の高域", "kick", "頭", "high"), ("スネアの頭の高域", "snare", "頭", "high"), ("スネアの尾", "snare", "尾", "all"), ("キックの尾", "kick", "尾", "all"))
 
@@ -96,7 +101,7 @@ def form(name, x, sr, hits, parts, stats):
     size = 72 if name.startswith("72") else int(np.clip(round(SOUNDS_PER_SEC * dur), SOUNDS, 127)) if "②③" in name else 24
     b24 = build(parts, stats, hits, sr)
     b = b24 if size == 24 else build(parts, stats, hits, sr, kit_size=size)
-    t, kit = time.time(), ordered(b.kit)
+    t, kit = time.time(), ordered(cover_kit(b, x, sr, size) if name.startswith("代表") else b.kit)
     guard = (lambda *q, **kw: Guarded(*q, audio, **kw)) if "守り" in name else None
     if "①" not in name:
         hs = match_timbre(b.hits, b.levels_db, b.kit, {c: (v, sr) for c, v in audio.items()}, 2.0) if "音色" in name else b.hits
@@ -143,10 +148,10 @@ def analysed(d: Path, tag: str, x, sr, model: str, sections: float):
 
 
 def one(arg):
-    d, model, tag, sections = arg
+    d, model, tag, sections, more = arg
     note = OUT / f"{tag}_{d.name}.json"
     res = json.loads(note.read_text(encoding="utf-8")) if note.exists() else {"forms": {}}
-    todo = [(n, 0.0) for n in FORMS] + ([(n, sections) for n in IN_SECTIONS] if sections else [])
+    todo = [(n, 0.0) for n in (*FORMS, *(MORE if more else ()))] + ([(n, sections) for n in IN_SECTIONS] if sections else [])
     todo = [(f"区切り・{n}" if q else n, n, q) for n, q in todo]
     todo = [t for t in todo if "unfit" not in res["forms"].get(t[0], {})]
     if not todo and "切り出し" in res["forms"]:
@@ -163,6 +168,8 @@ def one(arg):
         raw, parts, stats = analysed(d, tag, x, sr, model, q)
         res.update({"seconds": x.size / sr, "hits": len(raw)})
         hs, kit, sec, unfit = form(name, x, sr, raw, parts, stats)
+        if label == FORMS[-1]:  # 直した形は、後で調べられるように（`exp34_where.py`）、打とキットも置いておく
+            (KEEP_PARTS / f"{tag}_{d.name}_fit.pkl").write_bytes(pickle.dumps((hs, kit), protocol=5))
         res["forms"][label] = {**numbers(x, sr, hs, kit, energy, window), "sec": sec, "unfit": unfit}
         save()
     if "切り出し" not in res["forms"]:  # 60 秒だけの解析（採譜も、その 60 秒だけで）
@@ -175,8 +182,8 @@ def one(arg):
 
 
 def table(res: list[tuple[str, dict]]) -> None:
-    order = [*FORMS, "切り出し", *(f"区切り・{n}" for n in IN_SECTIONS)]
-    res = [(s, r) for s, r in res if all(n in r["forms"] for n in order[: len(FORMS)])]
+    order = [*FORMS, *MORE, "切り出し", *(f"区切り・{n}" for n in IN_SECTIONS)]
+    res = [(s, r) for s, r in res if all(n in r["forms"] for n in FORMS)]
     if not res:
         return
     names = [n for n in order if all(n in r["forms"] for _, r in res)]
@@ -212,6 +219,7 @@ def main() -> int:
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--only", default="")
     ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--all-forms", action="store_true", help="`MORE` の形も測る")
     ap.add_argument("--sections", type=float, default=0.0, help="パート分けを、この秒数の区切りごとに行った形も測る")
     ap.add_argument("--table", action="store_true", help="できている曲だけで表を出す")
     a = ap.parse_args()
@@ -221,7 +229,7 @@ def main() -> int:
     if a.table:
         res = [(d.name, json.loads(p.read_text(encoding="utf-8"))) for d in dirs if (p := OUT / f"{tag}_{d.name}.json").exists()]
     else:
-        res = pmap(one, [(d, str(a.model), tag, a.sections) for d in dirs], workers=a.workers)
+        res = pmap(one, [(d, str(a.model), tag, a.sections, a.all_forms) for d in dirs], workers=a.workers)
     if res:
         table(res)
     return 0

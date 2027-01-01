@@ -528,6 +528,33 @@ def test_guard_keeps_a_sound_that_plays_twice_away_from_single_hits():
     assert G.n_barred() == 0 and all(G.seat(i)[0] == two for i in G.every() if i.time in (0.8, 3.3))
 
 
+def test_cover_keeps_a_rare_sound_that_the_level_strata_drop():
+    """代表を選ぶキット（実験 35）: 同じ大きさで、鳴り方だけが違う打が少しあるとき、音量の順の区分は「普通の音」ばかりを選ぶ。代表を選ぶ形は、違う鳴り方も 1 つ持つ。"""
+    from drumeval.extract import build_kit_by_level
+    from frontier.cover import choose as pick
+    from frontier.cover import cover_kit
+
+    assert sorted(pick(np.array([[0.0, 5.0, 9.0], [1.0, 5.0, 9.0], [9.0, 5.0, 0.0]]), 2)) == [0, 2]  # 1 つだけなら真ん中の列がよいが、2 つなら両端
+    assert pick(np.array([[0.0, 5.0, 9.0], [1.0, 5.0, 9.0], [9.0, 5.0, 0.0]]), 1) == [0]
+    times, rare = [0.2 + 0.5 * k for k in range(16)], (5, 11)
+    sounds = [_tone(900, 0.25 if k in rare else 0.02, 0.45, amp=0.5 * 10 ** (0.002 * (7 * k % 16)), seed=k) for k in range(16)]
+    x = np.zeros(int(8.5 * SR))
+    for t, a in zip(times, sounds):
+        n = int(round((t - 0.002) * SR))
+        x[n : n + a.size] += a
+    peaks = [float(20 * np.log10(np.max(np.abs(a)))) for a in sounds]
+    segs = [Segment("hihat", t, a, p) for t, a, p in zip(times, sounds, peaks)]
+    kit = build_kit_by_level(segs, SR, 2)
+    kit.level_range["hihat"] = level_range_for(peaks)
+    b = Built([Hit(t, "hihat", 100) for t in times], kit, segs, peaks)
+    long = {times[k] for k in rare}
+    got = cover_kit(b, x, SR, 2)
+    assert not long & set(kit.parts["hihat"][0].source_times)
+    assert len(long & set(got.parts["hihat"][0].source_times)) == 1 and got.n_samples("hihat") == 2
+    assert got.level_range == kit.level_range and got.parts["hihat"][0].peaks_db == sorted(got.parts["hihat"][0].peaks_db)
+    assert cover_kit(b, x, SR, 16).parts["hihat"] is kit.parts["hihat"]  # 候補が足りる種類は、そのまま
+
+
 def test_whole_song_mode_uses_the_stem_from_start_to_end(tmp_path):
     """`try_on_stems.py --whole`: 切り出しではなく、曲のフォルダのドラムの最初から最後までで作り、名前を分ける。書いた後も、曲のドラムの WAV は見つかる。"""
     sf = pytest.importorskip("soundfile")

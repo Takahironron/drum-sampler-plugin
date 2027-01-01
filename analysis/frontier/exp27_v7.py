@@ -3,7 +3,8 @@
 
 どちらも「打の強さを少し動かして、合う音に当てる」形。違いは、何を見て「合う」と決めるか:
 - 音色（`drumeval/timbre.py` の `match_timbre`、±2 dB）: 分けたパートの、その打の音と、キットの音の、帯域ごとの形の近さ
-- この研究の ①（強さ）: キットの全部を鳴らした音と、元の音の、聞こえの差。①②③ は、段の表と、種類ごと 48 音を足したもの
+- この研究の ①（強さ）: キットの全部を鳴らした音と、元の音の、聞こえの差。①②③ は、段の表と、種類ごと 48 音を足したもの。代表＋①②③ は、その 48 音を、曲の打を
+  ひととおり代表するように選んだもの（2027-01-02 に足した。`cover.py`）
 
     FRONTIER_MODEL=…/crnn_egmd_v7.onnx python frontier/exp27_v7.py stemgmd              # 12 曲（60 秒まで）
     FRONTIER_MODEL=…/crnn_egmd_v7.onnx python frontier/exp27_v7.py real --limit 16 --noself   # 本物の曲。どの打も自分の音を使えない（長い曲に近い）
@@ -18,6 +19,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, list_song_dirs, load_song, pmap  # noqa: E402
+from frontier.cover import cover_kit  # noqa: E402
 from frontier.exp1_bakeoff import files, read  # noqa: E402
 from frontier.exp6_refit import KEEP  # noqa: E402
 from frontier.exp11_real import METHOD  # noqa: E402
@@ -35,7 +37,7 @@ from drumeval.analyzer import analyze  # noqa: E402
 from drumeval.extract import double_sounding_hits, short_ringing_hits  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 
-FORMS = ("いま", "音色 ±2 dB", "①", "①②③")
+FORMS = ("いま", "音色 ±2 dB", "①", "①②③", "代表＋①②③")
 
 
 def by_timbre(b, parts, sr, noself: bool, window_db: float = 2.0):
@@ -77,14 +79,14 @@ def one(arg):
             r["短い"], r["2 つ"] = short_ringing_hits(hits, kit, dur), double_sounding_hits(hits, kit, dur)
         rows[form] = r
 
-    for size in (24, 48):
+    for size, form in ((24, "①"), (48, "①②③"), (48, "代表＋①②③")):
         b = build(a.parts, a.sep_stats, a.hits, sr, kit_size=size)
-        kit = ordered(b.kit)
+        kit = ordered(cover_kit(b, x, sr, size) if "代表" in form else b.kit)
         R = NoSelf(x, kit, sr, allow=not noself, onset=1.0)
         if size == 24:
-            for form, hits in (("いま", b.hits), ("音色 ±2 dB", by_timbre(b, a.parts, sr, noself))):
+            for other, hits in (("いま", b.hits), ("音色 ±2 dB", by_timbre(b, a.parts, sr, noself))):
                 R.load(items_of(hits, kit))
-                put(form, R)
+                put(other, R)
         R.load(items_of(b.hits, kit))
         for w in (0.0, 1.0):  # `fit_spread` と同じ順
             R.onset = w
@@ -92,14 +94,14 @@ def one(arg):
                 if R.sweep(stay) < 0.02 * max(len(R.every()), 1):
                     break
         if size == 24:
-            put("①", R)
+            put(form, R)
             continue
         for _ in range(2):
             n = sum(R.fit_table(c) for c in R.pools)
             R.sweep(stay)
             if n == 0:
                 break
-        put("①②③", R, True)
+        put(form, R, True)
     return name, rows
 
 
