@@ -63,6 +63,9 @@ struct Renderer {
     std::vector<std::vector<int>> byClass;  // 種類 → 打の番号（時刻の順）
     std::vector<int> pos;                   // 打の番号 → byClass の中の位置
     bool grid = false;
+    std::vector<std::vector<char>> bar;     // 打の番号 → 音ごとの「使わない」印（guard.hpp。空なら、どの音も使える）
+    double barCost = 0.02;                  // 使わない音に当たるときの罰（guard.BAR）
+    bool barred(int index, int seatIndex) const { return !bar.empty() && !bar[(size_t) index].empty() && bar[(size_t) index][(size_t) seatIndex] != 0; }
     // 作業場所（呼ぶたびに確保しない）
     std::vector<double> base, trial;
     std::vector<float> n, s, flux, wide;
@@ -199,7 +202,7 @@ struct Renderer {
             trial.assign(base.begin(), base.begin() + (std::ptrdiff_t) N);
             Item q = it; q.level = level;
             add(trial.data(), lo, frames, q, nx != nullptr, stop, 1.0);
-            const double r = (level - it.start) / 6.0, v = distance(a, b, trial.data(), lo, frames) + stay * r * r;
+            const double r = (level - it.start) / 6.0, v = distance(a, b, trial.data(), lo, frames) + stay * r * r + (barred(index, seat(cls[(size_t) it.cls], level)) ? barCost : 0.0);
             if (k == 0 || v < best - 1e-12) { best = v; bestLevel = level; }
         }
         if (bestLevel == it.level) return false;
@@ -256,7 +259,7 @@ struct Renderer {
             trial = base;
             Item q = it; q.level = level;
             add(trial.data(), lo, frames, q, nx != nullptr, stop, 1.0, j);
-            out.push_back(distance(a, b, trial.data(), lo, frames));
+            out.push_back(distance(a, b, trial.data(), lo, frames) + (barred(index, j) ? barCost : 0.0));
         }
         return out;
     }

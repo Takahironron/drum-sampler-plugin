@@ -24,12 +24,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from frontier.common import WORK, base_analysis, list_song_dirs, load_song  # noqa: E402
 from frontier.earrender import EarRenderer, Item  # noqa: E402
 from frontier.exp6_refit import STAY, refit_levels  # noqa: E402
+from frontier.guard import fit_guarded  # noqa: E402
 from frontier.spread import fit_spread  # noqa: E402
 
 import numpy as np  # noqa: E402
 
 from drumeval.analyzer import analyze  # noqa: E402
-from drumeval.extract import CHOKE_CLASSES, SAMPLE_LEAD_SEC, level_for_velocity, velocity_for_level  # noqa: E402
+from drumeval.extract import CHOKE_CLASSES, DOUBLE_SOUND_CLASSES, SAMPLE_LEAD_SEC, level_for_velocity, max_len_for, velocity_for_level  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
@@ -92,7 +93,7 @@ def run(tool: Path, R, items) -> tuple[np.ndarray, list[float]]:
         return np.fromfile(out, dtype="<f8"), [float(v) for v in r]
 
 
-def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY) -> tuple[np.ndarray, dict, list[float], dict]:
+def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False) -> tuple[np.ndarray, dict, list[float], dict]:
     """元の音・いまの解析のキット・打だけを渡して、全部を C++ で。返り値: (打ごとの強さ, 種類ごとの強さの範囲, 時間など, 段の表)。打は時刻の順。"""
     names, hits = list(a.kit.parts), sorted((h for h in a.hits if h.cls in a.kit.parts), key=lambda h: h.time)
     with tempfile.TemporaryDirectory(dir=WORK) as tmp:
@@ -112,6 +113,11 @@ def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY) -> tupl
             w("i", len(hits))
             for h in hits:
                 w("idi", names.index(h.cls), h.time, h.velocity)
+            w("i", int(guard))
+            for c in names if guard else ():
+                part = np.asarray(a.parts[c], "<f8") if c in DOUBLE_SOUND_CLASSES else np.zeros(0)
+                w("dq", max_len_for(c), part.size)
+                f.write(part.tobytes())
         r = subprocess.run([str(tool), str(src), str(out), "table" if table else "levels", repr(stay)], check=True, capture_output=True, text=True).stdout.split()
         raw = out.read_bytes()
     v = np.frombuffer(raw, "<i4", len(hits))
@@ -120,12 +126,12 @@ def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY) -> tupl
     return v, {c: tuple(q) for c, q in zip(names, g.tolist())}, [float(q) for q in r], dict(zip(names, t))
 
 
-def by_python(x, sr, a, table: bool = False, stay: float = STAY) -> tuple[np.ndarray, dict, float, float, dict]:
+def by_python(x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False) -> tuple[np.ndarray, dict, float, float, dict]:
     """`whole` と同じものを Python で。時間は（型を作る, 直す）。"""
     if table:
         t0 = time.process_time()
         items = [Item(h.cls, h.time, level_for_velocity(h.velocity, a.kit.level_range[h.cls])) for h in sorted(a.hits, key=lambda h: h.time) if h.cls in a.kit.parts]
-        R = fit_spread(x, sr, a.kit, items, stay=stay)
+        R = fit_guarded(x, sr, a.kit, items, a.parts, stay) if guard else fit_spread(x, sr, a.kit, items, stay=stay)
         return np.array([velocity_for_level(i.level, R.grid[i.cls]) for i in items]), R.grid, 0.0, time.process_time() - t0, R.table
     R, items, sec = prepare(x, sr, a)
     R.load(items)
@@ -143,11 +149,14 @@ def main() -> int:
     ap.add_argument("--long", type=float, default=0.0)
     ap.add_argument("--whole", action="store_true")
     ap.add_argument("--table", action="store_true", help="--whole で、強さの段ごとの表も作る")
+    ap.add_argument("--guard", action="store_true", help="--table で、「1 回叩くと 2 つ鳴る音」を避ける守り（`guard.py`）も")
     ap.add_argument("--size", type=int, default=24, help="キットの音の数（種類ごと）")
     ap.add_argument("--stay", type=float, default=STAY, help="--whole で、強さが、測った大きさから離れる罰")
     a = ap.parse_args()
     if a.stay != STAY and not a.whole:
         ap.error("--stay は、--whole と一緒に")
+    if a.guard and not (a.whole and a.table):
+        ap.error("--guard は、--whole --table と一緒に")
     tools = {k: build_tool(k, "refit_whole" if a.whole else "refit_bench") for k in FLAGS}
     songs = [s for c in a.sets.split(",") for s in list_song_dirs((c,))[: a.limit]]
     if a.long:
@@ -165,7 +174,7 @@ def main() -> int:
         if a.whole:
             print(f"{x.size / sr:.0f} 秒の音、{len(now.hits)} 打。いまの解析（Python）{t1 - t0:.0f} 秒")
             for k, tool in tools.items():
-                r = whole(tool, x, sr, now, a.table, a.stay)[2]
+                r = whole(tool, x, sr, now, a.table, a.stay, a.guard)[2]
                 print(f"C++（{k}）: 型を作る {r[2]:.1f} 秒 ＋ 直す {r[3]:.1f} 秒、耳 {r[4]:.4f} → {r[5]:.4f}", flush=True)
             return 0
         R, items, sec = prepare(x, sr, now)
@@ -178,10 +187,10 @@ def main() -> int:
         s = load_song(c, d)
         if a.whole:
             now = base_analysis(s, "v6") if a.size == 24 else analyze(s.x, s.sr, hits=transcribe_onnx(s.x, s.sr, os.environ["FRONTIER_MODEL"]), kit_size=a.size)
-            mine, rng, t0, t1, tab = by_python(s.x, s.sr, now, a.table, a.stay)
+            mine, rng, t0, t1, tab = by_python(s.x, s.sr, now, a.table, a.stay, a.guard)
             line = f"{s.id[:24]:24s} {mine.size:4d} 打  Python 型 {t0:.1f} ＋ 直す {t1:.1f} 秒"
             for k, tool in tools.items():
-                v, g, r, t = whole(tool, s.x, s.sr, now, a.table, a.stay)
+                v, g, r, t = whole(tool, s.x, s.sr, now, a.table, a.stay, a.guard)
                 far = max(abs(g[c][i] - rng[c][i]) for c in rng if c in {h.cls for h in now.hits} for i in (0, 1))
                 line += f"  | C++（{k}）型 {r[2]:.1f} ＋ 直す {r[3]:.1f} 秒、違う打 {int(np.sum(v != mine))}{'、表の違う段 ' + str(sum(int(np.sum(t[c] != tab[c])) for c in tab)) if a.table else ''}、範囲の差 {far:.1e} dB、耳 {r[4]:.4f} → {r[5]:.4f}"
             print(line, flush=True)

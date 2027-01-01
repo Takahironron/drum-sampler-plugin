@@ -1,6 +1,6 @@
 // 「強さの直し」の全部（元の音とキットと打 → 直した MIDI の強さと、強さの範囲）を C++ だけで。使い方は ../exp17_cpp.py の --whole。
 // 3 つ目の引数を table にすると、強さの段ごとの「鳴らす音の表」も作る（強さの範囲は動かさない）。4 つ目は、強さが、測った大きさから離れる罰（無ければ 0.0001）。
-#include "ear.hpp"
+#include "guard.hpp"
 
 #include <ctime>
 #include <cstdio>
@@ -35,6 +35,11 @@ int main(int argc, char** argv) try {
         const Class& c = R.cls[(size_t) it.cls];
         it.level = it.start = c.lo + (c.hi - c.lo) * (r.one<int32_t>() - 1) / 126.0;
         R.pos[i] = (int) R.byClass[(size_t) it.cls].size(); R.byClass[(size_t) it.cls].push_back((int) i);
+    }
+    if (r.one<int32_t>() != 0) {  // 「2 つ目の音」の守り: 種類ごとに、1 打の長さの上限と、分けたパートの音（守らない種類は空）
+        std::vector<Part> parts(kit.size());
+        for (auto& p : parts) { p.maxLen = r.one<double>(); p.audio = r.many<double>((size_t) r.one<int64_t>()); }
+        setBars(R, kit, parts, sr, (double) x.size() / sr);
     }
     R.rebuild();
     R.onset = 1; const double first = R.distance(0, R.T, R.E.data(), 0, R.T);
