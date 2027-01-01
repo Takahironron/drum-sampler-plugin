@@ -65,17 +65,16 @@ def f_value(a, b) -> float:
     return 2 * hit / max(n, 1)
 
 
-def one(job) -> dict:
-    d, tags, model = job
-    x, sr = read(d / "original_cut.wav")
+def unused(x: np.ndarray, sr: int, ys: dict[str, np.ndarray], model: str) -> dict:
+    """{名前: {物差し: 値}}。`ys` は、元の音 `x` と比べる音。"""
     M = mel_bands(sr)
     oct_edges = [0, 90, 180, 355, 710, 1400, 2800, 5600, 11200, sr / 2]
     f = np.fft.rfftfreq(2048, 1 / sr)
     look = {}
     px, hx = probs(x, sr, model)
     out = {}
-    for t in ("", *tags):
-        y = x if not t else read(d / f"rerender_midi_{t}.wav")[0][: x.size]
+    for t in ("", *ys):
+        y = ys[t][: x.size] if t else x
         y = np.pad(y, (0, x.size - y.size))
         P = power(y * np.sqrt(np.mean(x**2) / (np.mean(y**2) + 1e-20)), sr)
         L = 10 * np.log10(M @ P + 1e-20)
@@ -91,7 +90,13 @@ def one(job) -> dict:
         out[t] = {"mel": float(np.abs(A - B).mean()), "mfcc": float(np.linalg.norm(dct(A - B, axis=0, norm="ortho")[1:14], axis=0).mean()),
                   "env": float(1 - np.nanmean(c)), "again": 1 - f_value(hx, h), "prob": float(np.abs(p[:n] - px[:n]).sum() / (px.sum() + 1e-9)),
                   **{k: v for k, v in measure(x, y, sr).items() if k in ("stft", "ear")}}
-    return {"song": d.name, **out}
+    return out
+
+
+def one(job) -> dict:
+    d, tags, model = job
+    x, sr = read(d / "original_cut.wav")
+    return {"song": d.name, **unused(x, sr, {t: read(d / f"rerender_midi_{t}.wav")[0] for t in tags}, model)}
 
 
 def main() -> int:

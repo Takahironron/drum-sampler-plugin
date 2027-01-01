@@ -91,7 +91,8 @@ def count_second(R: Spread, guard: Guarded) -> dict[str, list[int]]:
     return out
 
 
-def fit_guarded(x, sr, kit, items: list[Item], parts: dict[str, np.ndarray], stay: float, rounds: int = 2, strict: bool = False, short: bool = True) -> Guarded:
+def fit_guarded(x, sr, kit, items: list[Item], parts: dict[str, np.ndarray], stay: float, rounds: int = 2, strict: bool = False, short: bool = True,
+                chunk_sec: float = 0.0) -> Guarded:
     """守りを付けた `spread.fit_spread`。`parts` は、分けたパートの音（残差は、あっても使わない）。`rounds` が 0 なら、打の強さだけ（①）。"""
     audio = {c: v for c, v in parts.items() if c != "residual"}
-    return fit_spread(x, sr, kit, items, rounds=rounds, stay=stay, make=lambda *q, **kw: Guarded(*q, audio, strict, short, **kw))
+    return fit_spread(x, sr, kit, items, rounds=rounds, stay=stay, make=lambda *q, **kw: Guarded(*q, audio, strict, short, **kw), chunk_sec=chunk_sec)

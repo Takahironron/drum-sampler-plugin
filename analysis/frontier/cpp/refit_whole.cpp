@@ -3,6 +3,7 @@
 #include "cover.hpp"
 #include "guard.hpp"
 
+#include <chrono>
 #include <ctime>
 #include <cstdio>
 #include <cstdlib>
@@ -12,9 +13,13 @@
 using namespace refit;
 
 int main(int argc, char** argv) try {
-    if (argc < 3) { std::cerr << "refit_whole 入力 出力 [levels か table] [罰]\n"; return 2; }
+    if (argc < 3) { std::cerr << "refit_whole 入力 出力 [levels か table] [罰] [スレッドの数] [区間の秒数]\n"; return 2; }
     const bool withTable = argc > 3 && std::string(argv[3]) == "table";
     const double stay = argc > 4 ? std::stod(argv[4]) : 1e-4;
+    const int threads = argc > 5 ? std::stoi(argv[5]) : 1;
+    const double chunk = argc > 6 ? std::stod(argv[6]) : 0.0;
+    if (threads > 1 && chunk < 3.5) throw std::runtime_error("スレッドを分けるなら、区間は 3.5 秒より長く");
+    const auto wall = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     Reader r(argv[1]);
     const int sr = r.one<int32_t>();
     const double lead = r.one<double>();
@@ -34,17 +39,21 @@ int main(int argc, char** argv) try {
         kit[j].resize(count);
         for (auto& s : kit[j]) { s.peakDb = r.one<double>(); s.audio = r.many<double>((size_t) r.one<int64_t>()); }
     }
+    const double w0 = wall();
     const auto t0 = std::clock();
     const Ear ear(sr);
     std::vector<std::vector<int>> chosen(kit.size());
     for (size_t j = 0; j < kit.size() && cover > 0; ++j) {
-        chosen[j] = coverSounds(ear, takes[j], x, sr, lead, cover);
+        chosen[j] = coverSounds(ear, takes[j], x, sr, lead, cover, threads);
         for (int k : chosen[j]) kit[j].push_back({takes[j][(size_t) k].peakDb, takes[j][(size_t) k].audio});
     }
+    const double wc = wall();
     const auto tc = std::clock();
     Renderer R;
-    prepare(R, ear, x, kit, lead);
+    prepare(R, ear, x, kit, lead, threads);
+    R.useThreads(threads, chunk);
     for (size_t j = 0; j < kit.size(); ++j) { R.cls[j].choked = cls[j].choked; R.cls[j].lo = cls[j].lo; R.cls[j].hi = cls[j].hi; }
+    const double w1 = wall();
     const auto t1 = std::clock();
     R.items.resize((size_t) r.one<int32_t>()); R.pos.resize(R.items.size());
     for (size_t i = 0; i < R.items.size(); ++i) {
@@ -70,6 +79,7 @@ int main(int argc, char** argv) try {
         R.onset = 1; R.refit(stay);  // 次に立ち上がりも
     }
     const double last = R.distance(0, R.T, R.E.data(), 0, R.T);
+    const double w2 = wall();
     const auto t2 = std::clock();
     std::ofstream o(argv[2], std::ios::binary);
     for (const auto& it : R.items) { const int32_t v = Renderer::velocity(it.level, R.cls[(size_t) it.cls]); o.write(reinterpret_cast<const char*>(&v), sizeof v); }
@@ -77,6 +87,6 @@ int main(int argc, char** argv) try {
     for (const auto& c : R.cls) for (int j : c.table) { const int32_t v = j; o.write(reinterpret_cast<const char*>(&v), sizeof v); }
     for (const auto& c : chosen) for (int j : c) { const int32_t v = j; o.write(reinterpret_cast<const char*>(&v), sizeof v); }  // 選んだ打の番号（種類の順、大きさの順）
     const auto sec = [](std::clock_t d) { return (double) d / CLOCKS_PER_SEC; };
-    std::printf("%zu %ld %.3f %.3f %.6f %.6f %.3f\n", R.items.size(), R.evals, sec(t1 - tc), sec(t2 - t1), first, last, sec(tc - t0));  // 打の数、試した回数、型を作る時間、直す時間（CPU の秒）、はじめと終わりの聞こえの差、音を選ぶ時間
+    std::printf("%zu %ld %.3f %.3f %.6f %.6f %.3f %.3f %.3f %.3f\n", R.items.size(), R.evals(), sec(t1 - tc), sec(t2 - t1), first, last, sec(tc - t0), wc - w0, w1 - wc, w2 - w1);  // 打の数、試した回数、型を作る時間、直す時間（CPU の秒）、はじめと終わりの聞こえの差、音を選ぶ時間（CPU）、選ぶ・型・直すの時間（壁時計）
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }

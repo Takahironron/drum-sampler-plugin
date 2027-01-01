@@ -5,6 +5,7 @@
     python frontier/exp17_cpp.py --long 180                    3 分の音（標本をつないだもの）で、C++ の時間だけを測る
     どちらも、--whole を付けると、元の音・キット・打だけを渡して、全部を C++ で計算する（下）。さらに --table で、強さの段ごとの表（`spread.py`）も。--size 48 で、キットの音の数を替える
     --stay 0.001（--whole のとき）で、強さを動かしにくくする（製品に入れるときの値。`exp6_refit.KEEP`）
+    --chunk 4 --threads 4（--table のとき）で、曲を 4 秒ごとに区切って、4 本のスレッドで。1 本のときと、Python と、同じ答えになる
 
 C++ は 2 つ（g++ か clang++ でその場でビルドする）:
 - `cpp/refit_bench.cpp`: Python が帯域のパワーの型までを作って渡す。C++ の時間は「1 打ずつ試す」部分だけ
@@ -47,7 +48,7 @@ def build_tool(kind: str = "速い設定", name: str = "refit_bench") -> Path:
     src, out = HERE / "cpp" / f"{name}.cpp", WORK / f"{name}{list(FLAGS).index(kind)}_{Path(cxx).name}"
     if not out.exists() or out.stat().st_mtime < max(f.stat().st_mtime for f in (HERE / "cpp").iterdir()):
         more = [f"-I{fft}", str(fft / "Fft.cpp")] if name == "refit_whole" else []
-        subprocess.run([cxx, "-std=c++20", *FLAGS[kind], "-Wall", "-Wextra", str(src), *more, "-o", str(out)], check=True)
+        subprocess.run([cxx, "-std=c++20", "-pthread", *FLAGS[kind], "-Wall", "-Wextra", str(src), *more, "-o", str(out)], check=True)
     return out
 
 
@@ -96,7 +97,8 @@ def run(tool: Path, R, items) -> tuple[np.ndarray, list[float]]:
         return np.fromfile(out, dtype="<f8"), [float(v) for v in r]
 
 
-def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False, cover: int = 0, segments: list = ()) -> tuple[np.ndarray, dict, list[float], dict]:
+def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False, cover: int = 0, segments: list = (),
+          threads: int = 1, chunk: float = 0.0) -> tuple[np.ndarray, dict, list[float], dict]:
     """元の音・いまの解析のキット・打だけを渡して、全部を C++ で。返り値: (打ごとの強さ, 種類ごとの強さの範囲, 時間など, 段の表)。打は時刻の順。
     `cover` が n なら、キットではなく、打から切り出した音の全部（`segments`）を渡し、種類ごとに n 音を C++ で選ぶ（`cover.py`。返り値の終わりに、選んだ音の時刻を足す）。"""
     names, hits = list(a.kit.parts), sorted((h for h in a.hits if h.cls in a.kit.parts), key=lambda h: h.time)
@@ -130,7 +132,7 @@ def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY, guard: 
                 part = np.asarray(a.parts[c], "<f8") if c in DOUBLE_SOUND_CLASSES else np.zeros(0)
                 w("dq", max_len_for(c), part.size)
                 f.write(part.tobytes())
-        r = subprocess.run([str(tool), str(src), str(out), "table" if table else "levels", repr(stay)], check=True, capture_output=True, text=True).stdout.split()
+        r = subprocess.run([str(tool), str(src), str(out), "table" if table else "levels", repr(stay), str(threads), repr(chunk)], check=True, capture_output=True, text=True).stdout.split()
         raw = out.read_bytes()
     v = np.frombuffer(raw, "<i4", len(hits))
     g = np.frombuffer(raw, "<f8", 2 * len(names), 4 * len(hits)).reshape(-1, 2)
@@ -147,12 +149,12 @@ def whole(tool: Path, x, sr, a, table: bool = False, stay: float = STAY, guard: 
     return *out, picks
 
 
-def by_python(x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False) -> tuple[np.ndarray, dict, float, float, dict]:
+def by_python(x, sr, a, table: bool = False, stay: float = STAY, guard: bool = False, chunk: float = 0.0) -> tuple[np.ndarray, dict, float, float, dict]:
     """`whole` と同じものを Python で。時間は（型を作る, 直す）。"""
     if table:
         t0 = time.process_time()
         items = [Item(h.cls, h.time, level_for_velocity(h.velocity, a.kit.level_range[h.cls])) for h in sorted(a.hits, key=lambda h: h.time) if h.cls in a.kit.parts]
-        R = fit_guarded(x, sr, a.kit, items, a.parts, stay) if guard else fit_spread(x, sr, a.kit, items, stay=stay)
+        R = fit_guarded(x, sr, a.kit, items, a.parts, stay, chunk_sec=chunk) if guard else fit_spread(x, sr, a.kit, items, stay=stay, chunk_sec=chunk)
         return np.array([velocity_for_level(i.level, R.grid[i.cls]) for i in items]), R.grid, 0.0, time.process_time() - t0, R.table
     R, items, sec = prepare(x, sr, a)
     R.load(items)
@@ -174,7 +176,11 @@ def main() -> int:
     ap.add_argument("--cover", action="store_true", help="--table で、キットの音も、曲の打を代表するように選び直す（`cover.py`）")
     ap.add_argument("--size", type=int, default=24, help="キットの音の数（種類ごと）")
     ap.add_argument("--stay", type=float, default=STAY, help="--whole で、強さが、測った大きさから離れる罰")
+    ap.add_argument("--chunk", type=float, default=0.0, help="--table で、曲をこの秒数ごとに区切った順に直す（`spread.Spread.order`。スレッドで分けても、答えは同じ）")
+    ap.add_argument("--threads", type=int, default=1, help="--chunk と一緒に、C++ のスレッドの数")
     a = ap.parse_args()
+    if (a.chunk or a.threads > 1) and not (a.table and a.chunk > 3.5):
+        ap.error("--threads は、--table --chunk 4（3.5 より長い秒数）と一緒に")
     if a.stay != STAY and not a.whole:
         ap.error("--stay は、--whole と一緒に")
     if a.guard and not (a.whole and a.table):
@@ -199,8 +205,8 @@ def main() -> int:
             segs = build(now.parts, now.sep_stats, transcribe_onnx(x, sr, os.environ["FRONTIER_MODEL"]), sr).segments if a.cover else ()
             print(f"{x.size / sr:.0f} 秒の音、{len(now.hits)} 打。いまの解析（Python）{t1 - t0:.0f} 秒")
             for k, tool in tools.items():
-                r = whole(tool, x, sr, now, a.table, a.stay, a.guard, a.size * a.cover, segs)[2]
-                print(f"C++（{k}）: 音を選ぶ {r[6]:.1f} 秒 ＋ 型を作る {r[2]:.1f} 秒 ＋ 直す {r[3]:.1f} 秒、耳 {r[4]:.4f} → {r[5]:.4f}", flush=True)
+                r = whole(tool, x, sr, now, a.table, a.stay, a.guard, a.size * a.cover, segs, a.threads, a.chunk)[2]
+                print(f"C++（{k}）: 音を選ぶ {r[6]:.1f} 秒 ＋ 型を作る {r[2]:.1f} 秒 ＋ 直す {r[3]:.1f} 秒（CPU。壁時計で {sum(r[7:10]):.1f} 秒）、耳 {r[4]:.4f} → {r[5]:.4f}", flush=True)
             return 0
         R, items, sec = prepare(x, sr, now)
         print(f"{x.size / sr:.0f} 秒の音、{len(items)} 打。いまの解析（Python）{t1 - t0:.0f} 秒、音の型（Python）{sec:.1f} 秒")
@@ -217,10 +223,10 @@ def main() -> int:
             t0 = time.process_time()
             kit = cover_kit(b, s.x, s.sr, a.size) if a.cover else now.kit
             sec = time.process_time() - t0
-            mine, rng, t0, t1, tab = by_python(s.x, s.sr, replace(now, kit=kit), a.table, a.stay, a.guard)
+            mine, rng, t0, t1, tab = by_python(s.x, s.sr, replace(now, kit=kit), a.table, a.stay, a.guard, a.chunk)
             line = f"{s.id[:24]:24s} {mine.size:4d} 打  Python{f' 選ぶ {sec:.1f} ＋' if a.cover else ''} 型 {t0:.1f} ＋ 直す {t1:.1f} 秒"
             for k, tool in tools.items():
-                v, g, r, t, *picks = whole(tool, s.x, s.sr, now, a.table, a.stay, a.guard, a.size * a.cover, b.segments if b else ())
+                v, g, r, t, *picks = whole(tool, s.x, s.sr, now, a.table, a.stay, a.guard, a.size * a.cover, b.segments if b else (), a.threads, a.chunk)
                 far = max(abs(g[c][i] - rng[c][i]) for c in rng if c in {h.cls for h in now.hits} for i in (0, 1))
                 same = lambda c: [round(q, 6) for q in picks[0][c]] == [round(q, 6) for q in kit.parts[c][0].source_times]  # noqa: E731
                 line += (f"  | C++（{k}）{f'選ぶ {r[6]:.1f} ＋ ' if a.cover else ''}型 {r[2]:.1f} ＋ 直す {r[3]:.1f} 秒、違う打 {int(np.sum(v != mine))}"

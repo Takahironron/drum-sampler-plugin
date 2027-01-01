@@ -26,6 +26,7 @@ class Spread(EarRenderer):
     def __init__(self, x, kit: Kit, sr: int, reach_db: float = REACH_DB, start: str = "nearest", **kw):
         super().__init__(x, kit, sr, **kw)
         self.reach_db = reach_db
+        self.chunk_sec = 0.0  # 0 なら、打を時刻の順に直す（`order`）
         self.grid = {c: tuple(kit.level_range[c]) for c in self.pools}
         self.levels = {c: np.array([level_for_velocity(v, self.grid[c]) for v in range(1, SLOTS + 1)]) for c in self.pools}
         self.table = {c: (self.nearest if start == "nearest" else self.even)(c) for c in self.pools}
@@ -65,10 +66,20 @@ class Spread(EarRenderer):
     def every(self) -> list[Item]:
         return sorted((i for l in self.items.values() for i in l), key=lambda i: i.time)
 
+    def order(self) -> list[Item]:
+        """打を直す順。ふつうは時刻の順。`chunk_sec` があれば、曲をその秒数ごとに区切り、偶数番目の区間を全部、次に奇数番目の区間を全部。
+
+        1 つの打が関わるのは、音の長さ（2 秒まで）と、見る長さ（1 秒）の中だけなので、間が 1 区間あいた区間どうしは、別々に計算しても同じ答えになる
+        ＝ C++ で、何本のスレッドで分けても、この順で 1 本で計算したのと同じ（`cpp/refit.hpp` の `eachItem`）。
+        """
+        if not self.chunk_sec:
+            return self.every()
+        return sorted(self.every(), key=lambda i: (int(i.time // self.chunk_sec) % 2, int(i.time // self.chunk_sec)))
+
     def sweep(self, stay: float = 1e-4, notes: bool = False, near: int = 8) -> int:
         """1 打ずつ、近くの段（±`near` 段の全部と、もう少し離れた所）を試して、差の小さいものにする。"""
         n = 0
-        for it in self.every():
+        for it in self.order():
             lo, hi = self.grid[it.cls]
             step, s0 = (hi - lo) / 126.0, it.info["s0"]
             opts = [(True, float(np.clip(it.level + d, s0 - 9.0, s0 + 9.0))) for d in [k * step for k in range(-near, near + 1) if k] + [-6.0, -4.0, -3.0, 3.0, 4.0, 6.0]]
@@ -162,14 +173,17 @@ def items_of(hits, kit: Kit) -> list[Item]:
     return [Item(h.cls, h.time, level_for_velocity(h.velocity, kit.level_range[h.cls])) for h in hits if h.cls in kit.level_range]
 
 
-def fit_spread(x, sr, kit: Kit, items: list[Item], rounds: int = 2, notes: bool = False, reach_db: float = REACH_DB, start: str = "nearest", stay: float = 1e-4, make=None) -> Spread:
+def fit_spread(x, sr, kit: Kit, items: list[Item], rounds: int = 2, notes: bool = False, reach_db: float = REACH_DB, start: str = "nearest", stay: float = 1e-4, make=None,
+               chunk_sec: float = 0.0) -> Spread:
     """強さを選び直し、段の表も、打の求めに合わせて置き直す（強さと交互に `rounds` 回）。
 
     `start` は、はじめの表: "nearest" ＝ いまの約束と同じ（目標に一番近い音）、"even" ＝ 打を見ずに、大きさの近い音を順に散らす。
     `stay` は、強さが、測った大きさから離れる罰（`exp6_refit.STAY`。製品に入れるなら、10 倍の `KEEP`）。
     `make` に別の作り手（`guard.Guarded` など）を渡すと、`Spread` の代わりに使う。`rounds` が 0 なら、強さだけ（① と同じ）。
+    `chunk_sec` は、打を直す順（`Spread.order`）。
     """
     R = (make or Spread)(x, kit, sr, reach_db=reach_db, start=start, onset=1.0)
+    R.chunk_sec = chunk_sec
     R.load(items)
     for w in (0.0, 1.0):  # まず大きさだけで、次に立ち上がりも（`final.fit` と同じ）
         R.onset = w

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -39,6 +41,16 @@ inline float sum4(const float* v, int n) {
     return (a + b) + (c + d);
 }
 
+// 0〜count−1 を、threads 本のスレッドで分け合う。f(番号, 何本目か)。どの番号をどのスレッドが受け持っても、答えが同じになる仕事にだけ使う
+template <class F> void parallel(int count, int threads, F f) {
+    std::atomic<int> next{0};
+    const auto run = [&](int w) { for (int i; (i = next.fetch_add(1)) < count;) f(i, w); };
+    std::vector<std::thread> more;
+    for (int w = 1; w < std::min(threads, count); ++w) more.emplace_back(run, w);
+    run(0);
+    for (auto& t : more) t.join();
+}
+
 // Python が書いたバイト列を読む（試しの道具だけが使う）
 struct Reader {
     std::ifstream f;
@@ -51,6 +63,8 @@ struct Reader {
 struct Pattern { int frames = 0; std::vector<double> p; };
 struct Class { bool choked = false; double lo = 0, hi = 0; std::vector<double> pool; std::vector<Pattern> pat; std::vector<int> table; };  // table: 強さ 1〜127 → 音の番号（空なら、一番近い音）
 struct Item { int cls = 0; double time = 0, level = 0, start = 0; };
+
+struct Scratch { std::vector<double> base, trial; std::vector<float> n, s, flux, wide; long evals = 0; };  // 作業場所（呼ぶたびに確保しない。スレッドごとに 1 つ）
 
 struct Renderer {
     int B = 0, T = 0, pad = 0, tol = 0, lag = 0, window = 0, reach = 0;
@@ -66,10 +80,29 @@ struct Renderer {
     std::vector<std::vector<char>> bar;     // 打の番号 → 音ごとの「使わない」印（guard.hpp。空なら、どの音も使える）
     double barCost = 0.02;                  // 使わない音に当たるときの罰（guard.BAR）
     bool barred(int index, int seatIndex) const { return !bar.empty() && !bar[(size_t) index].empty() && bar[(size_t) index][(size_t) seatIndex] != 0; }
-    // 作業場所（呼ぶたびに確保しない）
-    std::vector<double> base, trial;
-    std::vector<float> n, s, flux, wide;
-    long evals = 0;
+    std::vector<Scratch> work = std::vector<Scratch>(1);
+    int threads = 1;      // 2 以上にするときは、chunkSec も決める
+    double chunkSec = 0;  // 0 なら、打を時刻の順に直す。そうでなければ、曲をこの秒数ごとに区切った順に（eachItem）
+    void useThreads(int count, double chunk) { threads = std::max(count, 1); chunkSec = chunk; work.resize((size_t) threads); }
+    long evals() const { long v = 0; for (const auto& k : work) v += k.evals; return v; }
+
+    // 全部の打に、1 つずつ f を行い、true の数を返す。区切るときは、偶数番目の区間を全部済ませてから、奇数番目。同じ番どうしの区間は、間が 1 区間あいている。1 つの打が
+    // 読み書きするのは、音の長さ（2 秒まで）と、見る長さ（1 秒）の中だけなので、区間が 3 秒より長ければ、互いに関わらない ＝ 何本のスレッドで分けても、同じ答えになる
+    template <class F> int eachItem(F f) {
+        if (chunkSec <= 0) { int m = 0; for (size_t i = 0; i < items.size(); ++i) m += f((int) i, work[0]); return m; }
+        std::atomic<int> m{0};
+        for (int odd = 0; odd < 2; ++odd) {
+            std::vector<std::vector<int>> part;
+            for (size_t i = 0; i < items.size(); ++i) {
+                const int q = (int) std::floor(items[i].time / chunkSec);
+                if (q % 2 != odd) continue;
+                if ((int) part.size() <= q / 2) part.resize((size_t) (q / 2) + 1);
+                part[(size_t) (q / 2)].push_back((int) i);
+            }
+            parallel((int) part.size(), threads, [&](int p, int w) { int k = 0; for (int i : part[(size_t) p]) k += f(i, work[(size_t) w]); m += k; });
+        }
+        return m;
+    }
 
     int seat(const Class& c, double level) const {
         return c.table.empty() ? nearest(c, level) : c.table[(size_t) (std::clamp(velocity(level, c), 1, 127) - 1)];
@@ -113,8 +146,10 @@ struct Renderer {
     }
 
     // コマ a〜b の聞こえの差。e は、コマ lo から frames コマぶんのパワー
-    double distance(int a, int b, const double* e, int lo, int frames) {
-        ++evals;
+    double distance(int a, int b, const double* e, int lo, int frames) { return distance(a, b, e, lo, frames, work[0]); }
+    double distance(int a, int b, const double* e, int lo, int frames, Scratch& room) const {
+        auto &n = room.n, &s = room.s, &flux = room.flux, &wide = room.wide;
+        ++room.evals;
         const size_t N = (size_t) frames * (size_t) B;
         n.resize(N);
         const float *k0 = c0.data(), *k1 = c1.data();
@@ -176,7 +211,8 @@ struct Renderer {
     }
 
     // 打 1 つの強さを、いちばん差の小さいものにする。動いたら true
-    bool tryOptions(int index, const double* steps, int count, double stay) {
+    bool tryOptions(int index, const double* steps, int count, double stay, Scratch& room) {
+        auto &base = room.base, &trial = room.trial;
         Item& it = items[(size_t) index];
         const Item* nx = next(index);
         const int f0 = (int) std::lrint((it.time - lead) / dt), a = std::max(f0 - 1, 0);
@@ -202,7 +238,7 @@ struct Renderer {
             trial.assign(base.begin(), base.begin() + (std::ptrdiff_t) N);
             Item q = it; q.level = level;
             add(trial.data(), lo, frames, q, nx != nullptr, stop, 1.0);
-            const double r = (level - it.start) / 6.0, v = distance(a, b, trial.data(), lo, frames) + stay * r * r + (barred(index, seat(cls[(size_t) it.cls], level)) ? barCost : 0.0);
+            const double r = (level - it.start) / 6.0, v = distance(a, b, trial.data(), lo, frames, room) + stay * r * r + (barred(index, seat(cls[(size_t) it.cls], level)) ? barCost : 0.0);
             if (k == 0 || v < best - 1e-12) { best = v; bestLevel = level; }
         }
         if (bestLevel == it.level) return false;
@@ -212,7 +248,7 @@ struct Renderer {
         return true;
     }
 
-    int sweep(const double* steps, int count, double stay) { int m = 0; for (size_t i = 0; i < items.size(); ++i) m += tryOptions((int) i, steps, count, stay); return m; }
+    int sweep(const double* steps, int count, double stay) { return eachItem([&](int i, Scratch& k) { return tryOptions(i, steps, count, stay, k); }); }
 
     void refit(double stay) {
         static const double S[] = {-6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6}, F[] = {-6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, -0.5, -0.25, 0.25, 0.5};
@@ -230,19 +266,18 @@ struct Renderer {
 
     // 1 打ずつ、近くの段（±8 段の全部と、もう少し離れた所）を試す
     int sweepNear(double stay) {
-        int m = 0;
-        for (size_t i = 0; i < items.size(); ++i) {
-            const Class& c = cls[(size_t) items[i].cls];
+        return eachItem([&](int i, Scratch& room) {
+            const Class& c = cls[(size_t) items[(size_t) i].cls];
             double steps[22]; int n = 0;
             for (int k = -8; k <= 8; ++k) if (k != 0) steps[n++] = k * ((c.hi - c.lo) / 126.0);
             for (double d : {-6.0, -4.0, -3.0, 3.0, 4.0, 6.0}) steps[n++] = d;
-            m += tryOptions((int) i, steps, n, stay);
-        }
-        return m;
+            return tryOptions(i, steps, n, stay, room);
+        });
     }
 
     // その打を (音, 大きさ) のそれぞれで鳴らしたときの、近くの差（どれでも変わらない所の分は、数えない）。短すぎるときは空
-    std::vector<double> costs(int index, const std::vector<std::pair<int, double>>& options) {
+    std::vector<double> costs(int index, const std::vector<std::pair<int, double>>& options, Scratch& room) const {
+        auto &base = room.base, &trial = room.trial;
         const Item& it = items[(size_t) index];
         const Item* nx = next(index);
         const double stop = nx ? nx->time : 0;
@@ -259,7 +294,7 @@ struct Renderer {
             trial = base;
             Item q = it; q.level = level;
             add(trial.data(), lo, frames, q, nx != nullptr, stop, 1.0, j);
-            out.push_back(distance(a, b, trial.data(), lo, frames) + (barred(index, j) ? barCost : 0.0));
+            out.push_back(distance(a, b, trial.data(), lo, frames, room) + (barred(index, j) ? barCost : 0.0));
         }
         return out;
     }
@@ -271,15 +306,24 @@ struct Renderer {
         if (byClass[(size_t) k].size() < 2 || J < 2) return 0;
         constexpr double inf = std::numeric_limits<double>::infinity();
         std::vector<double> C, level, bend;  // C[打][音] ＝ いまの大きさのまま、その音で鳴らしたときの差
-        for (int i : byClass[(size_t) k]) {
-            const Item& it = items[(size_t) i];
+        const auto& list = byClass[(size_t) k];
+        std::vector<std::vector<std::pair<int, double>>> tries(list.size());
+        std::vector<std::vector<double>> found(list.size());
+        parallel((int) list.size(), threads, [&](int q, int w) {  // ここは読むだけなので、どう分けてもよい
+            const Item& it = items[(size_t) list[(size_t) q]];
             const int now = seat(c, it.level);
-            std::vector<std::pair<int, double>> opts;
+            auto& opts = tries[(size_t) q];
             for (int j = 0; j < (int) J; ++j) if (j == now || std::abs(c.pool[(size_t) j] - it.level) <= reachDb + width) opts.emplace_back(j, it.level);
-            const size_t n = opts.size();
             opts.emplace_back(now, it.level - 1.0); opts.emplace_back(now, it.level + 1.0);
-            const std::vector<double> v = costs(i, opts);
+            found[(size_t) q] = costs(list[(size_t) q], opts, work[(size_t) w]);
+        });
+        for (size_t at = 0; at < list.size(); ++at) {
+            const Item& it = items[(size_t) list[at]];
+            const auto& opts = tries[at];
+            const std::vector<double>& v = found[at];
             if (v.empty()) continue;
+            const int now = seat(c, it.level);
+            const size_t n = opts.size() - 2;
             const size_t row = C.size();
             C.resize(row + J, inf);
             for (size_t q = 0; q < n; ++q) C[row + (size_t) opts[q].first] = v[q];

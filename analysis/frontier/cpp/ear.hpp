@@ -123,7 +123,7 @@ private:
 struct Sample { double peakDb = 0; std::vector<double> audio; };
 
 // 元の音とキットから、直しの計算器を作る（EarRenderer.__init__ と同じ）。cls の choked・lo・hi は、呼ぶ側が決める
-inline void prepare(Renderer& R, const Ear& ear, const std::vector<double>& x, const std::vector<std::vector<Sample>>& kit, double lead) {
+inline void prepare(Renderer& R, const Ear& ear, const std::vector<double>& x, const std::vector<std::vector<Sample>>& kit, double lead, int threads = 1) {
     const EarConfig& c = ear.config();
     const size_t B = (size_t) ear.bands();
     const double ref = ear.referenceGain(x), pi = std::acos(-1.0);
@@ -157,16 +157,17 @@ inline void prepare(Renderer& R, const Ear& ear, const std::vector<double>& x, c
             for (size_t b = 0; b < B; ++b) R.riseNear[(size_t) t * B + b] = std::max(R.riseNear[(size_t) t * B + b], R.rise[(size_t) q * B + b]);
     R.unit = total + 1e-12; R.riseUnit = rises + 1e-12;
     R.cls.resize(kit.size()); R.byClass.resize(kit.size());
-    for (size_t j = 0; j < kit.size(); ++j)
-        for (const Sample& s : kit[j]) {
-            R.cls[j].pool.push_back(s.peakDb);
-            const size_t size = std::min(s.audio.size(), (size_t) (c.maxSec / ear.frameSec() * ear.hopSize() + 0.5));
-            for (int o = 0; o < kSub; ++o) {
-                Pattern p; p.p = ear.excitation(s.audio.data(), size, p.frames, o * ear.hopSize() / kSub, ear.hopSize() * 8);
-                ear.temporalWindow(p.p, ref);
-                R.cls[j].pat.push_back(std::move(p));
-            }
-        }
+    std::vector<std::pair<const Sample*, Pattern*>> todo;  // 音 1 つにつき、コマの中の位置 kSub 通り
+    for (size_t j = 0; j < kit.size(); ++j) {
+        R.cls[j].pat.resize(kit[j].size() * kSub);
+        for (size_t i = 0; i < kit[j].size(); ++i) { R.cls[j].pool.push_back(kit[j][i].peakDb); for (size_t o = 0; o < kSub; ++o) todo.emplace_back(&kit[j][i], &R.cls[j].pat[i * kSub + o]); }
+    }
+    parallel((int) todo.size(), threads, [&](int i, int) {
+        const auto& [s, p] = todo[(size_t) i];
+        const size_t size = std::min(s->audio.size(), (size_t) (c.maxSec / ear.frameSec() * ear.hopSize() + 0.5));
+        p->p = ear.excitation(s->audio.data(), size, p->frames, (i % kSub) * ear.hopSize() / kSub, ear.hopSize() * 8);
+        ear.temporalWindow(p->p, ref);
+    });
 }
 
 }  // namespace refit

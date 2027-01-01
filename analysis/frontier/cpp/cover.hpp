@@ -23,7 +23,7 @@ inline std::vector<float> coarsePower(const Ear& ear, const double* x, size_t si
 }
 
 // [打][候補] ＝ 打の音を、候補の音（動かせる範囲で大きさをそろえる）に置き換えたときの、混ざった音の聞こえ方の変わり方
-inline std::vector<double> swapCosts(const Ear& ear, const std::vector<Take>& every, const std::vector<int>& cand, const std::vector<double>& x, int sr, double lead) {
+inline std::vector<double> swapCosts(const Ear& ear, const std::vector<Take>& every, const std::vector<int>& cand, const std::vector<double>& x, int sr, double lead, int threads = 1) {
     constexpr double lookSec = 0.4, reachDb = 4.5;
     const EarConfig& c = ear.config();
     const size_t B = (size_t) ear.bands(), J = cand.size();
@@ -32,12 +32,13 @@ inline std::vector<double> swapCosts(const Ear& ear, const std::vector<Take>& ev
     std::vector<float> c0, c1;
     for (double q : ear.quietPower()) { c0.push_back((float) (0.08 * std::pow(q, c.expo))); c1.push_back((float) (0.5 / q)); }
     const auto loud = [&](float e, size_t b) { return std::max(c0[b] * (powf23(0.5f + e * c1[b], (float) c.expo) - 1.0f), 0.0f); };
-    std::vector<std::vector<float>> P;
-    for (const Take& s : every) P.push_back(coarsePower(ear, s.audio.data(), s.audio.size(), sr, ref, frames));
+    std::vector<std::vector<float>> P(every.size());
+    parallel((int) every.size(), threads, [&](int i, int) { const Take& s = every[(size_t) i]; P[(size_t) i] = coarsePower(ear, s.audio.data(), s.audio.size(), sr, ref, frames); });
     std::vector<double> D(every.size() * J);
-    std::vector<float> rest((size_t) frames * B), aim((size_t) frames * B), gap(B);
-    for (size_t i = 0; i < every.size(); ++i) {
+    parallel((int) every.size(), threads, [&](int row, int) {
+        const size_t i = (size_t) row;
         const Take& s = every[i];
+        std::vector<float> rest((size_t) frames * B), aim((size_t) frames * B), gap(B);
         const size_t a = (size_t) std::max(std::lrint((s.time - lead) * sr), 0L), n = a < x.size() ? std::min(s.audio.size(), x.size() - a) : 0;
         const int f = std::min((int) ((double) s.audio.size() / sr / c.hopSec / 2) + 1, frames);
         const auto mix = coarsePower(ear, x.data() + std::min(a, x.size()), n, sr, ref, frames);
@@ -58,7 +59,7 @@ inline std::vector<double> swapCosts(const Ear& ear, const std::vector<Take>& ev
             }
             D[i * J + j] = sum;
         }
-    }
+    });
     return D;
 }
 
@@ -95,12 +96,12 @@ inline std::vector<int> choose(const std::vector<double>& D, size_t rows, size_t
 }
 
 // 種類 1 つ分の打から、キットに入れる n 音を選ぶ（打の番号。大きさの順）。候補が n 以下なら、全部
-inline std::vector<int> coverSounds(const Ear& ear, const std::vector<Take>& every, const std::vector<double>& x, int sr, double lead, int n) {
+inline std::vector<int> coverSounds(const Ear& ear, const std::vector<Take>& every, const std::vector<double>& x, int sr, double lead, int n, int threads = 1) {
     std::vector<int> cand;
     for (size_t i = 0; i < every.size(); ++i) if (every[i].candidate) cand.push_back((int) i);
     if ((int) cand.size() > n) {
         std::vector<int> out;
-        for (int j : choose(swapCosts(ear, every, cand, x, sr, lead), every.size(), cand.size(), n)) out.push_back(cand[(size_t) j]);
+        for (int j : choose(swapCosts(ear, every, cand, x, sr, lead, threads), every.size(), cand.size(), n)) out.push_back(cand[(size_t) j]);
         cand = std::move(out);
     }
     std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return every[(size_t) a].peakDb < every[(size_t) b].peakDb; });

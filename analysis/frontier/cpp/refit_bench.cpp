@@ -35,6 +35,6 @@ int main(int argc, char** argv) try {
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), cpu = double(std::clock() - c0) / CLOCKS_PER_SEC;
     std::ofstream o(argv[2], std::ios::binary);
     for (const auto& it : R.items) o.write(reinterpret_cast<const char*>(&it.level), sizeof it.level);
-    std::printf("%zu %ld %.3f %.3f %.6f %.6f\n", R.items.size(), R.evals, wall, cpu, first, last);  // 打の数、試した回数、時間（壁時計、CPU）、最初の聞こえの差、最後の「耳」の差
+    std::printf("%zu %ld %.3f %.3f %.6f %.6f\n", R.items.size(), R.evals(), wall, cpu, first, last);  // 打の数、試した回数、時間（壁時計、CPU）、最初の聞こえの差、最後の「耳」の差
     return 0;
 } catch (const std::exception& e) { std::cerr << e.what() << "\n"; return 1; }

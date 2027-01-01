@@ -552,6 +552,29 @@ def test_guard_keeps_a_cut_sound_away_from_hits_that_can_ring_longer():
     assert short(held) == (0, 3) and held.n_barred() == 0
 
 
+def test_chunked_order_gives_the_same_answer_however_the_chunks_are_shared():
+    """`Spread.order`: 曲を 4 秒ごとに区切り、偶数番目の区間を先に直す順なら、同じ番どうしの区間を、どの順に（別々のスレッドで）計算しても、答えは同じ。"""
+    rng = np.random.default_rng(5)
+    kit = _kit({"snare": [_tone(180 + 15 * k, 0.08, 0.5, 0.10 * 1.2**k, k) for k in range(6)], "cymbal": [_tone(3000 + 400 * k, 0.9, 2.2, 0.10 * 1.3**k, 9 + k) for k in range(4)]})
+    hits = [("snare", t) for t in np.arange(0.3, 17.5, 0.55)] + [("cymbal", t) for t in (0.3, 3.97, 4.05, 7.96, 8.02, 11.98, 12.01, 15.9)]  # 長く鳴る音を、区間の境目に
+    x = np.zeros(int(19 * SR))
+    for c, t in hits:
+        a = kit.parts[c][0].samples[int(rng.integers(len(kit.parts[c][0].samples)))]
+        n = int(round((t - 0.002) * SR))
+        x[n : n + a.size] += a * 10 ** (rng.uniform(-3, 3) / 20)
+
+    class Backwards(Spread):
+        def order(self):
+            part = lambda i: int(i.time // self.chunk_sec)  # noqa: E731
+            return sorted(self.every(), key=lambda i: (part(i) % 2, -part(i)))
+
+    fitted = [fit_spread(x, SR, ordered(kit), [Item(c, t, -14.0) for c, t in hits], rounds=1, stay=1e-3, chunk_sec=4.0, make=make) for make in (Spread, Backwards)]
+    (a, b), part = fitted, [int(i.time // 4.0) for i in fitted[0].order()]
+    assert part == sorted(part, key=lambda q: (q % 2, q)) and {0, 1, 2, 3, 4} == set(part) and a.order() != b.order()
+    assert [i.level for i in a.every()] == [i.level for i in b.every()] and all(np.array_equal(a.table[c], b.table[c]) for c in a.table)
+    assert len({i.level for i in a.every()}) > 5 and np.array_equal(a.E, b.E)
+
+
 def test_keep_energy_restores_the_level_lost_when_parts_of_different_hits_are_mixed():
     """実験 36: 割合で分けた音を、別の打の音と足すと、重なった所の大きさが失われる。配り直した音では、失われない。波形のそろう低い帯域は、そのまま。"""
     from scipy.signal import butter, sosfiltfilt
