@@ -618,6 +618,27 @@ def test_louder_cuts_the_same_sound_as_keep_energy():
     assert np.allclose(louder(low, x, SR, 20_000, 30_000, floor=1.0), low[20_000:30_000], atol=1e-9)  # 1 なら、そのまま
 
 
+def test_width_lost_in_the_mono_mix_comes_back_as_level():
+    """実験 39: 左右で違う高い音は、平均すると −3 dB。左右の差を渡すと、真ん中から鳴らすまま、左右の平均の大きさに戻る。左右で同じ低い音は、そのまま。"""
+    from scipy.signal import butter, sosfiltfilt
+
+    from frontier.energy import keep_energy, louder
+
+    rng = np.random.default_rng(7)
+    only = lambda kind, hz: butter(8, hz, kind, fs=SR, output="sos")  # noqa: E731
+    low = sosfiltfilt(only("low", 300), rng.standard_normal(2 * SR)) * 0.5
+    left, right = (low + sosfiltfilt(only("high", 2500), rng.standard_normal(2 * SR)) * 0.1 for _ in range(2))
+    mid, side = 0.5 * (left + right), 0.5 * (left - right)
+    level = lambda v, kind, hz: 10 * np.log10(np.mean(sosfiltfilt(only(kind, hz), v)[SR // 4 : -SR // 4] ** 2))  # noqa: E731
+    want = 10 * np.log10(0.5 * (10 ** (level(left, "high", 3000) / 10) + 10 ** (level(right, "high", 3000) / 10)))
+    back = keep_energy({"x": mid}, SR, side=side)["x"]
+    assert level(mid, "high", 3000) - want == pytest.approx(-3.0, abs=0.3) and level(back, "high", 3000) - want == pytest.approx(0.0, abs=0.4)
+    assert abs(level(back, "low", 250) - level(mid, "low", 250)) < 0.05
+    assert np.allclose(keep_energy({"x": mid}, SR, side=np.zeros(mid.size))["x"], keep_energy({"x": mid}, SR)["x"], atol=1e-6)  # モノラルなら、何もしない
+    cut = louder(mid, mid, SR, 11_011, 32_345, side=side)  # 切り出す所だけを計算しても、同じ音
+    assert np.sum((cut - back[11_011:32_345]) ** 2) < 1e-3 * np.sum(cut**2)
+
+
 def test_louder_sounds_leave_the_midi_and_the_choice_of_sounds_alone(song):
     """実験 36: 替えるのは、キットの音の中身だけ。打点・強さ・どの打の音か・大きさの目盛りは、そのまま（配り直した音で強さを測ると、漏れた音に引かれる）。"""
     from frontier.cover import cover_kit
@@ -711,9 +732,11 @@ def test_whole_song_mode_uses_the_stem_from_start_to_end(tmp_path):
     song.mkdir()
     sf.write(song / "mix_drums_take1.wav", np.stack([x + side, x - side], axis=1).astype(np.float32), SR, subtype="FLOAT")
     name, rows, sides, _ = one_song((song, model, False, False, True, False, None))
-    assert name == "a01" and list(rows) == ["fw0", "fw1", "fw1t"] and {"fw1s", "fw1ts"} <= set(sides)
-    for f in ("original_cut_whole", "original_cut_whole_stereo", *(f"rerender_midi_{t}" for t in ("fw0", "fw1", "fw1t", "fw1s", "fw1ts"))):
+    assert name == "a01" and list(rows) == ["fw0", "fw1", "fw1t"] and {"fw1w", "fw1s", "fw1ts"} <= set(sides)
+    for f in ("original_cut_whole", "original_cut_whole_stereo", *(f"rerender_midi_{t}" for t in ("fw0", "fw1", "fw1t", "fw1w", "fw1s", "fw1ts"))):
         assert abs(sf.info(str(song / f"{f}.wav")).frames - x.size) <= 1
+    assert sf.info(str(song / "rerender_midi_fw1w.wav")).channels == 1 and sf.info(str(song / "rerender_midi_fw1ts.wav")).channels == 2
+    assert sides["fw1ts"] < sides["fw1t"]  # 左右で違う音の元には、ステレオのキットが一番近い
     assert not list(song.glob("*_fr*.wav")) and find_stem(song).name == "mix_drums_take1.wav"
     assert rows["fw1"]["ear"] <= rows["fw0"]["ear"] + 0.02
 
@@ -742,7 +765,12 @@ def test_one_command_makes_the_page_and_picks_up_where_it_stopped(tmp_path):
     text = (tmp_path / "page1" / "index.html").read_text(encoding="utf-8")
     assert "a01" not in text and "fw1t" not in text and len(list((tmp_path / "page1" / "clips").glob("*_r.wav"))) >= 4
     made = {q.stem.removeprefix("rerender_midi_") for q in (tmp_path / "stems" / "a01").glob("rerender_midi_*.wav")}
-    assert made == {"fw0", "fwb", "fwm", "fw1t"}  # ページに使う形だけを作る
+    assert made == {"fw0", "fwb", "fwm", "fw1t", "fw1w", "fw1ts"}  # ページに使う形だけを作る
+    second = json.loads((tmp_path / "page1_stereo" / "key.json").read_text(encoding="utf-8"))  # 元をステレオで鳴らす 2 つ目のページ
+    assert {tuple(t["pair"]) for t in second["trials"]} == {("fw1t", "fw1w"), ("fw1w", "fw1ts")}
+    clip, _ = sf.read(str(tmp_path / "page1_stereo" / "clips" / "001_r.wav"))
+    assert clip.ndim == 2 and np.sqrt(np.mean(clip[:, 1] ** 2) / np.mean(clip[:, 0] ** 2)) == pytest.approx(0.8, abs=0.01)
+    assert all(sf.info(str(q)).channels == 1 for q in (tmp_path / "page1" / "clips").glob("*_r.wav"))  # 1 つ目のページは、モノラルのまま
     key = json.loads((tmp_path / "page1" / "key.json").read_text(encoding="utf-8"))
     assert {tuple(t["pair"]) for t in key["trials"]} >= {("fw0", "fw1t"), ("fwm", "fw1t")}
     r = run("page2")

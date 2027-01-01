@@ -57,8 +57,11 @@ def widen(mid: np.ndarray, side: np.ndarray) -> np.ndarray:
     return np.minimum(np.sqrt(1.0 + (side / np.maximum(mid, 1e-12)) ** 2), WIDEST)
 
 
-def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, band: tuple[float, float] | None = BAND, side: np.ndarray | None = None) -> dict[str, np.ndarray]:
-    """パートを、m 倍ではなく m / √max(m, `floor`) 倍で配り直す（高い帯域だけ。`floor` ＝ 0 なら √m、1 なら、そのまま）。残差は、そのまま返す。"""
+def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, band: tuple[float, float] | None = BAND, side: np.ndarray | None = None,
+                onto: np.ndarray | None = None) -> dict[str, np.ndarray]:
+    """パートを、m 倍ではなく m / √max(m, `floor`) 倍で配り直す（高い帯域だけ。`floor` ＝ 0 なら √m、1 なら、そのまま）。残差は、そのまま返す。
+
+    `onto` に左（か右）の音を渡すと、同じ取り分と倍率を、その音に掛けたパートを返す（ステレオのキット用。`stereo.split` と同じ音を、パート分けをやり直さずに作る）。"""
     cfg, names = config_for(sr), list(parts)
     n_fft, hop, n = cfg.n_fft, cfg.hop, len(next(iter(parts.values())))
     w = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n_fft) / n_fft)).astype(np.float32)
@@ -71,6 +74,9 @@ def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, ban
     if side is not None:
         half = np.zeros(size, np.float32)
         half[n_fft // 2 : n_fft // 2 + n] = side
+    if onto is not None:
+        other = np.zeros(size, np.float32)
+        other[n_fft // 2 : n_fft // 2 + n] = onto
     out = {c: np.zeros(size, np.float32) for c in names if c != "residual" and np.any(parts[c])}
     norm = np.zeros(size, np.float32)
     for first in range(0, frames, BLOCK):
@@ -79,9 +85,11 @@ def keep_energy(parts: dict[str, np.ndarray], sr: int, floor: float = FLOOR, ban
         Z = {c: rfft(pad[c][pick] * w, axis=1) for c in names}
         total = sum(np.abs(z) for z in Z.values())
         wide = 1.0 if side is None else widen(total, np.abs(rfft(half[pick] * w, axis=1)))
+        ch = None if onto is None else rfft(other[pick] * w, axis=1)
         for c, y in out.items():
-            gain = lift(np.abs(Z[c]) / np.maximum(total, 1e-20), sr, n_fft, floor, band) * wide
-            for a, frame in zip(at, irfft(Z[c] * gain, n=n_fft, axis=1) * w):
+            share = np.abs(Z[c]) / np.maximum(total, 1e-20)
+            gain = lift(share, sr, n_fft, floor, band) * wide
+            for a, frame in zip(at, irfft((Z[c] if ch is None else ch * share) * gain, n=n_fft, axis=1) * w):
                 y[a : a + n_fft] += frame
         for a in at:
             norm[a : a + n_fft] += w * w

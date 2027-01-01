@@ -2,9 +2,10 @@
 """実験 39: 再現は、モノラルで真ん中から鳴る。ステレオの元と比べて、それだけで、どれだけくもるか。キットの音の大きさで、どこまで戻せるか（`energy.py` の `side`）。
 
     FRONTIER_MODEL=…/crnn_egmd_v7.onnx python frontier/exp39_wide.py <曲のフォルダが並ぶ所> [--workers 2]     # 実験 29 を先に（パートと、直した形の打・キットを使う）
+    FRONTIER_MODEL=…/crnn_egmd_v7.onnx python frontier/exp39_wide.py <StemGMD をステレオのまま取った標本> --solo   # 1 つだけ鳴らしたとき、余計な音が増えないか（`fetch_stemgmd_stereo.py`）
     python frontier/exp39_wide.py <曲のフォルダが並ぶ所> --level                                              # ステムだけを読んで、帯域ごとに小さくなる分（1 曲 1 秒。解析は要らない）
 
-左の音の後ろに右の音をつないで測る（`stereo.joined`。音量は、左右に共通の 1 つの倍率でそろえる）。再現は、どの形もモノラルで、同じ音を両方から鳴らす。曲の真ん中の 60 秒で。
+左の音の後ろに右の音をつないで測る（`stereo.joined`。音量は、左右に共通の 1 つの倍率でそろえる）。再現は、「ステレオ」と付いた形のほかはモノラルで、同じ音を両方から鳴らす。曲の真ん中の 60 秒で。
 これまでの物差しは、左右を平均した元と比べていたので、この差は出なかった。「広がり」を付けた形は、キットに入れる音の中身だけが違う（打も、強さも、どの打の音を使うかも同じ）。
 """
 from __future__ import annotations
@@ -20,21 +21,25 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+from frontier.blind_page import gain_to  # noqa: E402
 from frontier.common import WORK, pmap  # noqa: E402
 from frontier.compare_renders import measure  # noqa: E402
 from frontier.energy import keep_energy, with_sounds  # noqa: E402
 from frontier.exp29_whole import KEEP_PARTS, analysed, middle  # noqa: E402
 from frontier.kits import build  # noqa: E402
+from frontier.percept import compare  # noqa: E402
 from frontier.stereo import joined  # noqa: E402
 
 import numpy as np  # noqa: E402
 
+from drumeval.analyzer import analyze  # noqa: E402
 from drumeval.extract import Kit, render_midi  # noqa: E402
+from drumeval.infer import transcribe_onnx  # noqa: E402
 from drumeval.stems import find_stem  # noqa: E402
 
 OUT = WORK / "results" / "exp39"
 EDGES = (40, 200, 1000, 4000, 10000, 16000)
-FORMS = ("元をモノラルに", "元をモノラルに、広がり", "いま", "大きさ＋いま", "大きさ・広がり＋いま", "大きさ＋直した形", "大きさ・広がり＋直した形")
+FORMS = ("元をモノラルに", "元をモノラルに、広がり", "いま", "大きさ＋いま", "大きさ・広がり＋いま", "大きさ・ステレオ＋いま", "大きさ＋直した形", "大きさ・広がり＋直した形", "大きさ・ステレオ＋直した形")
 
 
 def stereo(d: Path) -> tuple[np.ndarray, int]:
@@ -78,30 +83,68 @@ def recut(kit: Kit, old, new) -> Kit:
 def one(arg):
     d, model, tag = arg
     note = OUT / f"{tag}_{d.name}.json"
-    if note.exists():  # 済んだ曲は、置いてある結果を読む
-        return d.name, json.loads(note.read_text(encoding="utf-8"))
+    rows = json.loads(note.read_text(encoding="utf-8")) if note.exists() else {}  # 済んだ形は、置いてある結果を使う
+    if all(f in rows for f in FORMS):
+        return d.name, rows
     X, sr = stereo(d)
     x, side = X.mean(axis=1), 0.5 * (X[:, 0] - X[:, 1])
     raw, parts, stats = analysed(d, tag, x, sr, model, 0.0)
     parts = {c: np.asarray(v, np.float64) for c, v in parts.items()}
     hs, fixed = pickle.loads((KEEP_PARTS / f"{tag}_{d.name}_fit.pkl").read_bytes())
     now = build(parts, stats, raw, sr)
-    loud, wide = (with_sounds(now, keep_energy(parts, sr, side=s), sr) for s in (None, side))
+    loud = with_sounds(now, keep_energy(parts, sr), sr)
     lo, hi = middle(x, sr)
-    ref, level, rows = joined(X[lo:hi], sr), bands(X[:, 0], X[:, 1], sr), {}
+    ref, level = joined(X[lo:hi], sr), bands(X[:, 0], X[:, 1], sr)
 
-    def put(name: str, y: np.ndarray) -> None:
-        y = y[: x.size]
-        rows[name] = {**measure(ref, joined(np.stack([y[lo:hi]] * 2, axis=1), sr), sr), "帯域": (10 * np.log10(bands(y, y, sr) / level)).tolist()}
+    def put(name: str, *ys: np.ndarray) -> None:  # 1 本なら真ん中から、2 本なら左右から鳴らす
+        L, R = ys[0][: x.size], ys[-1][: x.size]
+        rows[name] = {**measure(ref, joined(np.stack([L[lo:hi], R[lo:hi]], axis=1), sr), sr), "帯域": (10 * np.log10(bands(L, R, sr) / level)).tolist()}
 
-    put(FORMS[0], x)
-    put(FORMS[1], keep_energy({"x": x}, sr, side=side)["x"])
-    dur = x.size / sr
-    for name, h, k in zip(FORMS[2:], (now.hits,) * 3 + (hs, hs), (now.kit, loud.kit, wide.kit, fixed, recut(fixed, loud.segments, wide.segments))):
-        put(name, render_midi(h, k, duration=dur))
+    def play(before: str, builds: list) -> None:
+        for name, h, kit in ((f"{before}＋いま", now.hits, now.kit), (f"{before}＋直した形", hs, fixed)):
+            if name not in rows:
+                put(name, *(render_midi(h, b.kit if kit is now.kit else recut(kit, loud.segments, b.segments), duration=x.size / sr) for b in builds))
+
+    if FORMS[0] not in rows:
+        put(FORMS[0], x)
+        put(FORMS[1], keep_energy({"x": x}, sr, side=side)["x"])
+        put(FORMS[2], render_midi(now.hits, now.kit, duration=x.size / sr))
+    play("大きさ", [loud])
+    if "大きさ・広がり＋いま" not in rows:
+        play("大きさ・広がり", [with_sounds(now, keep_energy(parts, sr, side=side), sr)])
+    play("大きさ・ステレオ", [with_sounds(now, keep_energy(parts, sr, onto=X[:, k]), sr) for k in range(2)])
     note.parent.mkdir(parents=True, exist_ok=True)
     note.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
     print(f"{d.name} 済", flush=True)
+    return d.name, rows
+
+
+def alone(arg):
+    """種類ごとに 1 つだけ鳴らした音と、本当の単独の録音（ステレオ）の差。キットは、いまの形（24 音）のまま、音の中身だけを替える。"""
+    d, model = arg
+    X, sr = stereo(d)
+    x, side = X.mean(axis=1), 0.5 * (X[:, 0] - X[:, 1])
+    raw = transcribe_onnx(x, sr, model)
+    a = analyze(x, sr, hits=raw)
+    now = build(a.parts, a.sep_stats, raw, sr)
+    ups = {"いま": [a.parts], "大きさ": [keep_energy(a.parts, sr)], "大きさ・広がり": [keep_energy(a.parts, sr, side=side)], "大きさ・ステレオ": [keep_energy(a.parts, sr, onto=X[:, k]) for k in range(2)]}
+    rows = {}
+    for name, up in ups.items():
+        kits = [with_sounds(now, u, sr).kit for u in up]
+        play = lambda hits: np.stack([render_midi(hits, k, duration=x.size / sr)[: x.size] for k in (kits[0], kits[-1])], axis=1)  # noqa: E731, B023
+        ref, mix = joined(X, sr), joined(play(now.hits), sr)
+        g, r = gain_to(ref, mix, sr), measure(ref, mix, sr)
+        rows[name] = {"混ざった音": [r["ear"], r["stft"]]}
+        for c in ("kick", "snare", "hihat", "tom", "cymbal"):
+            f = d / f"{c}.wav"
+            mine = [h for h in now.hits if h.cls == c]
+            if len(mine) < 8 or not f.exists():
+                continue
+            import soundfile as sf
+
+            T = sf.read(str(f), dtype="float64", always_2d=True)[0][: x.size, :2]
+            q = compare(joined(T, sr), g * joined(play(mine), sr), sr, gain="none")
+            rows[name][c] = [q["loudness"], q["less"], q["more"], q["extra"]]
     return d.name, rows
 
 
@@ -111,6 +154,7 @@ def main() -> int:
     ap.add_argument("--only", default="", help="曲の名前（コンマで並べる）")
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--level", action="store_true", help="ステムだけを読んで、モノラルにすると小さくなる分を出す")
+    ap.add_argument("--solo", action="store_true", help="1 つだけ鳴らした音を、ステレオの単独の録音と比べる")
     a = ap.parse_args()
     dirs = [d for d in sorted(a.songs.iterdir()) if d.is_dir() and find_stem(d) is not None and (not a.only or d.name in a.only.split(","))]
     names = ["〜200 Hz", "〜1 kHz", "〜4 kHz", "〜10 kHz", "〜16 kHz"]
@@ -125,6 +169,17 @@ def main() -> int:
         print("| 中央値 | " + " | ".join(f"{v:.1f}" for v in np.median(rows, axis=0)) + " |\n| いちばん小さい | " + " | ".join(f"{v:.1f}" for v in np.min(rows, axis=0)) + " |")
         return 0
     model = os.environ["FRONTIER_MODEL"]
+    if a.solo:
+        res = pmap(alone, [(d, model) for d in dirs], a.workers)
+        OUT.mkdir(parents=True, exist_ok=True)
+        (OUT / "solo.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
+        ja = {"kick": "キック", "snare": "スネア", "hihat": "ハイハット", "tom": "タム", "cymbal": "シンバル"}
+        have = {c: [r for _, r in res if c in r["いま"]] for c in ja}
+        print(f"{len(res)} 曲\n\n| 形 | 混ざった音（耳／STFT） | " + " | ".join(f"{v}（{len(have[c])} 曲） 距離／足りない／多い" for c, v in ja.items()) + " |\n|---" + "|---" * (len(ja) + 1) + "|")
+        for f in res[0][1]:
+            both = np.mean([r[f]["混ざった音"] for _, r in res], axis=0)
+            print(f"| {f} | {both[0]:.3f}／{both[1]:.3f} | " + " | ".join("／".join(f"{v:.3f}" for v in np.mean([r[f][c][:3] for r in have[c]], axis=0)) if have[c] else "—" for c in ja) + " |")
+        return 0
     tag = "v7" if "v7" in Path(model).name else "v6"
     dirs = [d for d in dirs if (KEEP_PARTS / f"{tag}_{d.name}_fit.pkl").exists()]
     res = pmap(one, [(d, model, tag) for d in dirs], a.workers)

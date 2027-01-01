@@ -14,6 +14,8 @@
   手を付けていない
 - `rerender_midi_fr1s.wav`  fr1 と同じ MIDI で、**キットの音をステレオで切り出した**もの（曲のフォルダのドラムの WAV がステレオのときだけ）。いまの製品は、
   キットの音がモノラルで、真ん中から鳴る。比べる元は、同じ区間をステレオのまま切った `original_cut_stereo.wav`（これも書く）
+- `rerender_midi_fr1w.wav`  fr1t の音の中身だけを変えて、**左右を平均したときに消えた分の大きさ**を戻したもの（鳴るのは真ん中から。`energy.py` の `side`）。曲のドラムが
+  ステレオのときだけ。オーバーヘッドや残響のように左右で違う音は、平均すると小さくなるので、元（ステレオ）と押し比べると、いまの再現はくもる
 - `rerender_midi_fr1ts.wav`  fr1t ＋ ステレオ ＝ **おすすめの直しを、全部重ねたもの**
 
 2027-01-02 から、`fr1`・`fr1t`（とステレオの形）には、次の 2 つも入っている（`fr1t` の、代表を選ぶ形も、この日から）:
@@ -36,7 +38,13 @@
 - いま（`fw0`）と ①②③（`fw1t`）: 直しを、製品に入れるか
 - 本作業の試し（`fwm`。72 音＋音色 ±2 dB ＝ `--kit-size 72 --match-timbre 2`）と ①②③（`fw1t`）: 入れるなら、どちらか
 - `--before <前の採譜モデル>` も付けたとき: 前のモデル（`fwb`）と、`--model` のモデル（`fw0`）。どちらも、いまの鳴らし方 ＝ 手元で使うモデルを替えるか
-ページに使わない形（① だけ、ステレオ）は、作らない（その分、速い）。
+元は、どの組でも、左右を平均したモノラルで鳴る（製品の再現と同じ、真ん中からの音どうしで比べるため）。
+
+`--whole` で、ステレオのドラムの曲があれば、**2 つ目のページ（`<フォルダ>_stereo`。20 問。答えなくてもよい）**も作る。こちらは、プラグインの「元のステム」と同じように、元をステレオで
+鳴らす。組は、10 問ずつで:
+- 直した形（`fw1t`）と、消えた分の大きさを戻した形（`fw1w`）。どちらも真ん中から鳴る: 大きさを戻すだけで、くもりが減って聞こえるか
+- `fw1w` と、キットの音をステレオにした形（`fw1ts`）: キットをステレオにする作りかえが、それよりはっきり良いか
+ページに使わない形（① だけの `fw1`・`fw1s`）は、作らない（その分、速い）。
 
 60 秒なら 1 曲 1〜2 分。`--whole` なら、ページまで入れて、曲の長さとほぼ同じ時間（クラウドの 4 コアで、412 秒の曲が 412 秒）と、その曲でメモリ 5.2 GB。
 `--jobs 2` で、2 曲ずつ同時に走る（メモリも 2 倍）。途中で止まったら、同じコマンドをもう一度走らせる（できている曲は飛ばす。採譜モデル・ドラムの WAV・
@@ -54,6 +62,7 @@ import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -72,19 +81,21 @@ from frontier import blind_page  # noqa: E402
 from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.cover import cover_kit  # noqa: E402
-from frontier.energy import FLOOR, keep_energy, with_sounds  # noqa: E402
+from frontier.energy import keep_energy, with_sounds  # noqa: E402
 from frontier.exp6_refit import KEEP, STAY  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
 from frontier.guard import fit_guarded  # noqa: E402
 from frontier.notes import GM_NOTES, render_notes  # noqa: E402
 from frontier.spread import items_of  # noqa: E402
-from frontier.stereo import joined, split, stereo_kits  # noqa: E402
+from frontier.stereo import joined, stereo_kits  # noqa: E402
 
 SOUNDS = 48  # 段の表を持たせるときの、種類ごとの音の数（表が無いと、増やした分の多くは、どの強さでも鳴らない）
 SOUNDS_PER_SEC = 96 / 240  # `--whole` のときの、曲の長さに合わせた音の数（4 分で 96。段は 127 なので、それが上限）
 TRIAL_SOUNDS, TRIAL_DB = 72, 2.0  # 本作業の試し（`analyze_stem.py --kit-size 72 --match-timbre 2` ＝ `_v7_try`）
 QUESTIONS = 12  # `--page` の、組ごとの問の数（12 問中 10 問が片方なら、差があると言える目安）
+MONO = "元をモノラルに"
+STEREO_QUESTIONS = 10  # 2 つ目のページ（元がステレオ）の、組ごとの問の数
 COLUMNS = (("stft", "STFT"), ("ear", "耳"), ("loudness", "聞こえ"), ("less", "足りない"), ("more", "多い"), ("missing", "抜け"), ("extra", "余分"))
 
 
@@ -145,8 +156,11 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
     hst = R.result()[0]
     yield "fr1t", render_midi(hst, R.expanded(), duration=dur)
     if X is not None:
-        _, _, sides = split(X, sr, raw, FLOOR)
-        yield "fr1s", np.stack([render_midi(hs1, R1.expanded(k), duration=dur) for k in stereo_kits(R1.kit, sides, e.hits, sr)], axis=1)
+        wide = with_sounds(replace(e, kit=R.kit), keep_energy(a.parts, sr, side=0.5 * (X[:, 0] - X[:, 1])), sr)
+        yield "fr1w", render_midi(hst, R.expanded(wide.kit), duration=dur)
+        sides = [keep_energy(a.parts, sr, onto=X[:, k]) for k in range(2)]
+        if not page:
+            yield "fr1s", np.stack([render_midi(hs1, R1.expanded(k), duration=dur) for k in stereo_kits(R1.kit, sides, e.hits, sr)], axis=1)
         yield "fr1ts", np.stack([render_midi(hst, R.expanded(k), duration=dur) for k in stereo_kits(R.kit, sides, e.hits, sr)], axis=1)
     if more:
         for name, kw in (("fr2", {"steps": ("音", "継ぐ", "磨く")}), ("fr3", {"notes": GM_NOTES})):
@@ -181,7 +195,7 @@ def one_song_or_why(job: tuple) -> tuple[str, dict | None, dict, float | str]:
     note, made = d / f"rerender_{'fw' if whole else 'fr'}.json", made_from(job)
     if note.exists():
         old = json.loads(note.read_text(encoding="utf-8"))
-        if old.get("made") == made and all((d / f"rerender_midi_{n}.wav").exists() for n in old["rows"]):
+        if old.get("made") == made and all((d / f"rerender_midi_{n}.wav").exists() for n in {*old["rows"], *old["sides"]} - {MONO}):
             return d.name, old["rows"], old["sides"], 0.0
         note.unlink()
     try:
@@ -204,9 +218,7 @@ def one_song(job: tuple) -> tuple[str, dict, dict, float]:
         sf.write(d / f"{name0}.wav", x.astype(np.float32), sr)
     else:
         x, sr = read(d / "original_cut.wav")
-        X = None if page else stereo_cut(d, x, sr)
-    if page:
-        X = None
+        X = None if page else stereo_cut(d, x, sr)  # 60 秒のページは、モノラルだけ
     if X is not None:
         sf.write(d / f"{name0}_stereo.wav", X.astype(np.float32), sr)
     rows: dict[str, dict[str, float]] = {}
@@ -216,10 +228,10 @@ def one_song(job: tuple) -> tuple[str, dict, dict, float]:
     for name, y in renders(x, sr, model, adapt, X, more, sounds, KEEP if whole else STAY, page, before):
         name = name.replace("fr", "fw") if whole else name
         sf.write(d / f"rerender_midi_{name}.wav", level_to(x, y, sr), sr)
-        if y.ndim == 2:  # ステレオは、左右をつないで、別に測る（モノラルにした音は、元になった fr1・fr1t と同じ）
-            both = lambda v: measure(joined(X, sr), joined(v, sr), sr)["ear"]  # noqa: E731
-            sides = sides or {"元をモノラルに": both(np.stack([x, x], axis=1))}
-            sides.update({n: both(np.stack([v, v], axis=1)) for n, v in mono.items() if n not in sides})
+        if y.ndim == 2 or name.endswith("w"):  # ステレオの元と比べる形は、左右をつないで、別に測る（真ん中の 60 秒。モノラルの音は、同じ音を両方から鳴らす）
+            lo = max((x.size - 60 * sr) // 2, 0)
+            both = lambda v: measure(joined(X[lo : lo + 60 * sr], sr), joined(blind_page.both(v)[lo : lo + 60 * sr], sr), sr)["ear"]  # noqa: E731, B023
+            sides = sides or {MONO: both(x), **{n: both(v) for n, v in mono.items() if n[-1] not in "bm"}}
             sides[name] = both(y)
             continue
         mono[name] = y
@@ -246,8 +258,10 @@ def main() -> int:
         ap.error(f"前の採譜モデルが無い: {a.before}")
     if a.before and not a.page:
         ap.error("--before は、--page と一緒に使う")
-    if a.page and (a.page / "index.html").exists():
-        ap.error(f"ページが、もうある: {a.page}（別の名前にする）")
+    second = a.page and a.page.with_name(a.page.name + "_stereo")
+    for p in filter(None, (a.page, second)):
+        if (p / "index.html").exists():
+            ap.error(f"ページが、もうある: {p}（`--page` を、別の名前にする）")
     want = {s for s in a.songs.split(",") if s}
     ready = (lambda d: find_stem(d) is not None) if a.whole else (lambda d: (d / "original_cut.wav").exists())
     dirs = [d for d in sorted(p for p in a.stems.iterdir() if p.is_dir()) if (not want or d.name in want) and ready(d)]
@@ -279,7 +293,7 @@ def main() -> int:
         lines.append(f"| {n} | " + " | ".join(f"{np.mean([r[n][k] for r in table.values()]):.3f}" for k, _ in COLUMNS) + " |")
     if stereo:
         keys = list(next(iter(stereo.values())))
-        lines += ["", f"左右を別々に聞いたときの「耳」（ステレオの元があった {len(stereo)} 曲。名前の終わりが s でないものは、真ん中から鳴らした値）:", "",
+        lines += ["", f"元をステレオで鳴らして、左右を別々に聞いたときの「耳」（ステレオの元があった {len(stereo)} 曲の、真ん中の 60 秒。名前の終わりが s でないものは、真ん中から鳴る）:", "",
                   "| 曲 | " + " | ".join(keys) + " |", "|---" * (1 + len(keys)) + "|"]
         lines += [f"| {s} | " + " | ".join(f"{r[k]:.3f}" for k in keys) + " |" for s, r in stereo.items()]
         lines.append("| 平均 | " + " | ".join(f"{np.mean([r[k] for r in stereo.values()]):.3f}" for k in keys) + " |")
@@ -295,10 +309,15 @@ def main() -> int:
         also, labels = [f"{w}m:{w}1t"], [f"{w}0=いまの鳴らし方（採譜は {a.model.stem}）", f"{w}1t=直した形（①②③）", f"{w}m=本作業の試し（72 音＋音色）"]
         if a.before:
             also, labels = [*also, f"{w}b:{w}0"], [*labels, f"{w}b=いまの鳴らし方（採譜は {a.before.stem}）"]
-        return blind_page.make(blind_page.parser().parse_args([
-            "make", str(a.stems), f"{w}0", f"{w}1t", *(v for p in also for v in ("--also", p)), "--original", "original_cut_whole" if a.whole else "original_cut",
-            "--questions", str(QUESTIONS), "--songs", ",".join(table), "--jobs", str(max(a.jobs, 1)), "--reveal",
-            *(v for name in labels for v in ("--label", name)), "--out", str(a.page)]))
+        rest = ["--jobs", str(max(a.jobs, 1)), "--reveal", *(v for name in labels for v in ("--label", name))]
+        make = lambda *args: blind_page.make(blind_page.parser().parse_args(["make", str(a.stems), *map(str, args), *rest]))  # noqa: E731
+        rc = make(f"{w}0", f"{w}1t", *(v for p in also for v in ("--also", p)), "--original", "original_cut_whole" if a.whole else "original_cut",
+                  "--questions", QUESTIONS, "--songs", ",".join(table), "--out", a.page)
+        if rc or not (a.whole and stereo):
+            return rc
+        print("2 つ目のページ（元をステレオで鳴らす。答えなくてもよい）:", flush=True)
+        rest += ["--label", f"{w}1w=直した形に、左右を平均して消えた分の大きさを戻したもの", "--label", f"{w}1ts=直した形で、キットの音をステレオにしたもの"]
+        return make(f"{w}1t", f"{w}1w", "--also", f"{w}1w:{w}1ts", "--original", "original_cut_whole_stereo", "--questions", STEREO_QUESTIONS, "--songs", ",".join(stereo), "--out", second)
     return 0
 
 

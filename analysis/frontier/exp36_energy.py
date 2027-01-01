@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import pickle
@@ -132,20 +133,24 @@ def cpp(song: Path, keep: Path) -> str:
     here, cxx, tool = Path(__file__).resolve().parent / "cpp", os.environ.get("CXX", "g++"), WORK / "louder"
     fft = here.parents[2] / "plugin" / "Source" / "Analysis"
     subprocess.run([cxx, "-std=c++20", "-O3", "-Wall", "-Wextra", str(here / "louder.cpp"), f"-I{fft}", str(fft / "Fft.cpp"), "-o", str(tool)], check=True)
-    x, sr = read(find_stem(song))
+    import soundfile as sf
+
+    X, sr = sf.read(str(find_stem(song)), dtype="float64", always_2d=True)
+    x = X.mean(axis=1)
+    sides = [None] + ([0.5 * (X[:, 0] - X[:, 1])] if X.shape[1] == 2 else [])  # 左右を平均して消えた分も戻す形（実験 39）も
     raw, parts, stats = pickle.loads(keep.read_bytes())
     cfg, n, gap, sec = config_for(sr), 0, 0.0, [0.0, 0.0]
-    for c, layers in build(parts, stats, raw, sr).kit.parts.items():
+    for side, (c, layers) in itertools.product(sides, build(parts, stats, raw, sr).kit.parts.items()):
         part = parts[c].astype(np.float64)
         first = [(max(int(round(t * sr)), 0), len(s)) for l in layers for t, s in zip(l.source_times, l.samples)]
         at = [(lo, min(lo + k, x.size)) for lo, k in first]
         with tempfile.TemporaryDirectory(dir=WORK) as tmp:
             src, out = Path(tmp) / "in.bin", Path(tmp) / "out.bin"
-            src.write_bytes(struct.pack("<5q", cfg.n_fft, cfg.hop, x.size, len(at), sr) + part.tobytes() + x.astype("<f8").tobytes() + np.array(at, "<i8").tobytes())
+            src.write_bytes(struct.pack("<6q", cfg.n_fft, cfg.hop, x.size, len(at), sr, side is not None) + part.tobytes() + x.astype("<f8").tobytes() + (b"" if side is None else side.astype("<f8").tobytes()) + np.array(at, "<i8").tobytes())
             sec[0] += float(subprocess.run([str(tool), str(src), str(out)], check=True, capture_output=True, text=True).stdout)
             y = np.fromfile(out, "<f8")
         t0 = time.process_time()
-        z = np.concatenate([louder(part, x, sr, lo, hi) for lo, hi in at])
+        z = np.concatenate([louder(part, x, sr, lo, hi, side=side) for lo, hi in at])
         sec[1] += time.process_time() - t0
         n, gap = n + len(at), max(gap, float(np.max(np.abs(y - z))))
     return f"{song.name}: {n} 音、差の最大 {gap:.1e}、C++（{cxx}）{sec[0]:.2f} 秒、Python {sec[1]:.2f} 秒"
