@@ -76,7 +76,7 @@ def sounds(arg):
 
 
 def play(arg):
-    """{形: {"耳"・"STFT"（解析したステムとの差）, "単独": 実験 23 と同じ}}。
+    """{形: {"耳"・"stft"（解析したステムとの差）, "にじみの無い元": 同じものを、ほかの楽器を混ぜる前のドラムと, "単独": 実験 23 と同じ}}。
 
     「→ くり返し」は、音も、強さと段の表も選び終えた後で、きれいにする（打も、鳴る音の選びも、前と同じ）。「くり返し → 直し」は、代表を選んだ後、強さと段の表を選ぶ前に。"""
     s, x, raw, a = prepare(arg)
@@ -87,7 +87,11 @@ def play(arg):
     tidy, audio = clean_kit(kit, b.segments)[0], {c: v for c, v in parts.items() if c != "residual"}
     R, Q = (fit_guarded(x, sr, k, items_of(now.hits, k), audio, stay=KEEP) for k in (kit, tidy))
     played = (now.hits, now.kit), (now.hits, clean_kit(now.kit, now.segments)[0]), (R.result()[0], R.expanded()), (R.result()[0], R.expanded(tidy)), (Q.result()[0], Q.expanded())
-    return s.id, {name: {**ear(x, render_midi(h, k, duration=s.duration), sr), "単独": solo(s, h, k, raw)} for name, (h, k) in zip(PLAYS, played)}
+    out = {}
+    for name, (h, k) in zip(PLAYS, played):
+        y = render_midi(h, k, duration=s.duration)
+        out[name] = {**ear(x, y, sr), "にじみの無い元": ear(s.x, y, sr), "単独": solo(s, h, k, raw)}
+    return s.id, out
 
 
 SOUNDS = ("いま", "大きさ", "大きさ → くり返し")
@@ -111,11 +115,11 @@ def report_sounds(res) -> None:
 
 
 def report_play(res) -> None:
-    print("| 形 | 耳 | STFT | " + " | ".join(f"{JA[c]} 距離／多い／余分" for c in CLASSES) + " |\n|---|---|---" + "|---" * len(CLASSES) + "|")
+    print("耳と STFT は、解析したステムとの差／ほかの楽器を混ぜる前のドラムとの差\n\n| 形 | 耳 | STFT | " + " | ".join(f"{JA[c]} 距離／多い／余分" for c in CLASSES) + " |\n|---|---|---" + "|---" * len(CLASSES) + "|")
     for n in PLAYS:
         v = [r[1][n] for r in res]
         solos = [[q["単独"][c] for q in v if c in q["単独"]] for c in CLASSES]
-        print(f"| {n} | {np.mean([q['耳'] for q in v]):.3f} | {np.mean([q['stft'] for q in v]):.3f} | "
+        print(f"| {n} | " + " | ".join(f"{np.mean([q[k] for q in v]):.3f}／{np.mean([q['にじみの無い元'][k] for q in v]):.3f}" for k in ("耳", "stft")) + " | "
               + " | ".join("／".join(f"{np.mean([q[k] for q in w]):.3f}" for k in ("距離", "多い分", "余分")) for w in solos) + " |")
 
 

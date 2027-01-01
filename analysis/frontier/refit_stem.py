@@ -8,7 +8,9 @@
     refit/  打の強さを、「鳴らした音」と「元の音」の聞こえの差が減るように選び直し、強さの段ごとに「どの音を鳴らすか」の表を持たせたもの
             （`try_on_stems.py --whole` の fw1t と同じ直し方。キットの音は種類ごとに 48 で、曲の打をひととおり代表するように選び、ほかの太鼓と重なった所でも
             大きさが保たれるように切り出す）
-どれも kit.json・hits.mid・analysis.json・preview_midi.wav。プラグインの「kit.json を読む」で開き、「再現」を聞き比べる。
+    clean/  refit/ と打も強さも同じで、キットの音から、似た打の多くに出てこない音（一緒に切り出された、ほかの楽器やほかの太鼓）を抑えたもの（`clean.py`）。
+            全部を鳴らすと違いは小さく、1 つだけ鳴らすと（プラグインの Solo、下の solo_kick.wav・solo_snare.wav）分かる
+どれも kit.json・hits.mid・analysis.json・preview_midi.wav・solo_kick.wav・solo_snare.wav。プラグインの「kit.json を読む」で開き、「再現」を聞き比べる。
 キットと MIDI の約束（1 種類に 1 ノート、強さに一番近い大きさの音が鳴る）は変わらない。打点の時刻と種類も同じ。段の表は、大きさを合わせた音の写しとして
 書くので、WAV の数は増える（種類ごとに 24 → 100 前後）。
 
@@ -31,6 +33,8 @@ import numpy as np  # noqa: E402
 from drumeval.analyzer import Analysis, analyze, save_analysis  # noqa: E402
 from drumeval.extract import render_midi  # noqa: E402
 from drumeval.infer import transcribe_onnx  # noqa: E402
+from frontier.blind_page import gain_to  # noqa: E402
+from frontier.clean import clean_kit  # noqa: E402
 from frontier.compare_renders import measure  # noqa: E402
 from frontier.cover import cover_kit  # noqa: E402
 from frontier.energy import keep_energy, with_sounds  # noqa: E402
@@ -39,7 +43,7 @@ from frontier.final import ordered  # noqa: E402
 from frontier.guard import fit_guarded  # noqa: E402
 from frontier.kits import build  # noqa: E402
 from frontier.spread import items_of  # noqa: E402
-from frontier.try_on_stems import SOUNDS, level_to  # noqa: E402
+from frontier.try_on_stems import SOUNDS  # noqa: E402
 from stft_distance import load_mono  # noqa: E402
 
 
@@ -69,19 +73,22 @@ def main() -> int:
     b = with_sounds(build(now.parts, now.sep_stats, raw, sr), parts, sr)
     k = ordered(b.kit if a.only_levels else cover_kit(b, x, sr, a.sounds))
     R = fit_guarded(x, sr, k, items_of(b.hits, k), parts, a.stay, rounds=0 if a.only_levels else 2)
-    hs, kit = R.result()[0], R.expanded()
+    hs = R.result()[0]
     t2 = time.time()
-    done = Analysis(sr, now.duration, hs, [None] * len(hs), kit, {}, {**now.timings, "鳴らした音で直す": t2 - t1}, now.model, now.n_dropped)
+    done = lambda kit: Analysis(sr, now.duration, hs, [None] * len(hs), kit, {}, {**now.timings, "鳴らした音で直す": t2 - t1}, now.model, now.n_dropped)  # noqa: E731
     a.out_dir.mkdir(parents=True, exist_ok=True)
     print(f"解析 {t1 - t0:.0f} 秒、直し {t2 - t1:.0f} 秒（{x.size / sr:.0f} 秒の音、{len(hs)} 打）")
-    for name, r in (("now", now), ("refit", done)):
+    for name, r in (("now", now), ("refit", done(R.expanded())), ("clean", done(R.expanded(clean_kit(R.kit, b.segments)[0])))):
         save_analysis(r, a.out_dir / name, offset_sec=a.start)
         y = render_midi(r.hits, r.kit, duration=r.duration)
-        sf.write(a.out_dir / name / "preview_midi.wav", level_to(x, y, sr), sr)
+        g = min(gain_to(x, y, sr), 0.99 / (np.max(np.abs(y)) + 1e-9))  # 音量は元にそろえる。1 つだけの音も、同じ倍率で
+        sf.write(a.out_dir / name / "preview_midi.wav", (g * y).astype(np.float32), sr)
+        for c in ("kick", "snare"):
+            sf.write(a.out_dir / name / f"solo_{c}.wav", (g * render_midi([h for h in r.hits if h.cls == c], r.kit, duration=r.duration)).astype(np.float32), sr)
         m = measure(x, y, sr)
         print(f"{name:6s} 耳 {m['ear']:.3f}（聞こえ {m['loudness']:.3f}、抜け {m['missing']:.3f}、余分 {m['extra']:.3f}）  STFT {m['stft']:.3f}")
     sf.write(a.out_dir / "original_cut.wav", x.astype(np.float32), sr)
-    print(f"書き出した: {a.out_dir}（now/kit.json と refit/kit.json を、プラグインで読んで聞き比べる）")
+    print(f"書き出した: {a.out_dir}（now・refit・clean の kit.json を、プラグインで読んで聞き比べる）")
     return 0
 
 

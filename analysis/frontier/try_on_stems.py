@@ -88,7 +88,7 @@ from frontier.kits import build  # noqa: E402
 from frontier.guard import fit_guarded  # noqa: E402
 from frontier.notes import GM_NOTES, render_notes  # noqa: E402
 from frontier.spread import items_of  # noqa: E402
-from frontier.stereo import joined, stereo_kits  # noqa: E402
+from frontier.stereo import joined  # noqa: E402
 
 SOUNDS = 48  # 段の表を持たせるときの、種類ごとの音の数（表が無いと、増やした分の多くは、どの強さでも鳴らない）
 SOUNDS_PER_SEC = 96 / 240  # `--whole` のときの、曲の長さに合わせた音の数（4 分で 96。段は 127 なので、それが上限）
@@ -140,10 +140,11 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
     yield "fr0", render_midi(b.hits, b.kit, duration=dur)
     if page:
         if before is not None:
-            _, old = steps(transcribe_onnx(x, sr, before))
-            yield "frb", render_midi(old.hits, old.kit, duration=dur)
+            m = steps(transcribe_onnx(x, sr, before))[1]
+            yield "frb", render_midi(m.hits, m.kit, duration=dur)
         m = build(a.parts, a.sep_stats, raw, sr, kit_size=TRIAL_SOUNDS)
         yield "frm", render_midi(match_timbre(m.hits, m.levels_db, m.kit, {c: (v, sr) for c, v in a.parts.items() if c != "residual"}, TRIAL_DB), m.kit, duration=dur)
+        del m  # 長い曲では、切り出した音だけで 1 GB 近い
     parts = keep_energy(a.parts, sr)  # ここから下（fr1…）は、キットの音の中身を、大きさが保たれるように配り直したものに替えて
     e = with_sounds(b, parts, sr)
     if not page:
@@ -155,13 +156,12 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
     R = fit_guarded(x, sr, k, items_of(e.hits, k), parts, stay)
     hst = R.result()[0]
     yield "fr1t", render_midi(hst, R.expanded(), duration=dur)
-    if X is not None:
-        wide = with_sounds(replace(e, kit=R.kit), keep_energy(a.parts, sr, side=0.5 * (X[:, 0] - X[:, 1])), sr)
-        yield "fr1w", render_midi(hst, R.expanded(wide.kit), duration=dur)
-        sides = [keep_energy(a.parts, sr, onto=X[:, k]) for k in range(2)]
-        if not page:
-            yield "fr1s", np.stack([render_midi(hs1, R1.expanded(k), duration=dur) for k in stereo_kits(R1.kit, sides, e.hits, sr)], axis=1)
-        yield "fr1ts", np.stack([render_midi(hst, R.expanded(k), duration=dur) for k in stereo_kits(R.kit, sides, e.hits, sr)], axis=1)
+    if X is not None:  # 打も、強さも、どの打の音を使うかも同じで、音の中身だけを替える（曲の全体の音は、1 組ずつ作って、切り出したら捨てる）
+        recut = lambda kit, **kw: with_sounds(replace(e, kit=kit), keep_energy(a.parts, sr, **kw), sr).kit  # noqa: E731
+        wide = recut(R.kit, side=0.5 * (X[:, 0] - X[:, 1]))
+        yield "fr1w", render_midi(hst, R.expanded(wide), duration=dur)
+        for name, hs, r in [("fr1ts", hst, R)] if page else [("fr1s", hs1, R1), ("fr1ts", hst, R)]:
+            yield name, np.stack([render_midi(hs, r.expanded(recut(r.kit, onto=X[:, k])), duration=dur) for k in range(2)], axis=1)
     if more:
         for name, kw in (("fr2", {"steps": ("音", "継ぐ", "磨く")}), ("fr3", {"notes": GM_NOTES})):
             hs, kit, _ = fit(x, sr, b, **kw)

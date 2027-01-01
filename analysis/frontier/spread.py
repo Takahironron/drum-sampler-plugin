@@ -18,6 +18,9 @@ from .earrender import EarRenderer, Item, base_class
 
 SLOTS = 127
 REACH_DB = 3.0  # 音を、もとの大きさから、どこまで動かした段に置いてよいか
+# その中に音が少なければ、大きさの近い方から、この数までは置いてよい。1 ＝ 一番近い音だけ。小さい打が多いのに、小さい音が切り出せない曲では、その打が
+# みな、いちばん小さい 1 つの音で鳴る。4 にすると、選べる音は増えるが、大きい打の音を小さく鳴らすことになる（記録 5 の 6.6。まだ 1 のまま）
+LEAST = 1
 
 
 class Spread(EarRenderer):
@@ -31,10 +34,15 @@ class Spread(EarRenderer):
         self.levels = {c: np.array([level_for_velocity(v, self.grid[c]) for v in range(1, SLOTS + 1)]) for c in self.pools}
         self.table = {c: (self.nearest if start == "nearest" else self.even)(c) for c in self.pools}
 
+    def close(self, c: str, level: float, reach_db: float) -> np.ndarray:
+        """大きさが `level` から `reach_db` までの音。`LEAST` 個より少なければ、近い方から `LEAST` 個。"""
+        d = np.abs(self.pools[c] - level)
+        n = min(LEAST, d.size) - 1
+        return np.flatnonzero(d <= max(reach_db, np.partition(d, n)[n] + 1e-9))
+
     def allowed(self, c: str, k: int) -> np.ndarray:
-        """段 k に置いてよい音（大きさの近いもの。無ければ、一番近い 1 つ）。"""
-        d = np.abs(self.pools[c] - self.levels[c][k])
-        return np.flatnonzero(d <= max(self.reach_db, d.min() + 1e-9))
+        """段 k に置いてよい音。"""
+        return self.close(c, self.levels[c][k], self.reach_db)
 
     def nearest(self, c: str) -> np.ndarray:
         """いまの約束と同じ表。"""
@@ -117,7 +125,7 @@ class Spread(EarRenderer):
             return 0
         rows, bend = [], []
         for it in items:
-            js = np.flatnonzero(np.abs(self.pools[c] - it.level) <= self.reach_db + width_db)
+            js = self.close(c, it.level, self.reach_db + width_db)
             now = self.seat(it)[0]
             js = np.unique(np.append(js, now))
             v = self.costs(it, [(j, it.level) for j in js] + [(now, it.level - 1.0), (now, it.level + 1.0)])

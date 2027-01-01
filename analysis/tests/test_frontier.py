@@ -778,6 +778,30 @@ def test_one_command_makes_the_page_and_picks_up_where_it_stopped(tmp_path):
     assert run("page2").returncode == 2  # もうあるページは、上書きしない
 
 
+def test_one_stem_is_written_as_three_kits_the_plugin_can_read(tmp_path, monkeypatch):
+    """`refit_stem.py`: いまの形（now）、直した形（refit）、付いてきた音を抑えた形（clean）。clean は、打も強さも refit と同じで、音の中身だけが違う。"""
+    from frontier import refit_stem
+
+    sf = pytest.importorskip("soundfile")
+    pytest.importorskip("onnxruntime")
+    rng = np.random.default_rng(0)
+    x = render([Hit(0.3 + 0.25 * k, ("kick", "hihat", "snare", "hihat")[k % 4], 100 - 3 * (k % 5)) for k in range(60)], sr=SR, duration=15.6)
+    t = np.arange(int(0.2 * SR)) / SR
+    for k in range(12):  # 打ごとに違う高さの、ほかの楽器
+        at = int((0.3 + 1.25 * k) * SR)
+        x[at : at + t.size] += 0.15 * np.max(np.abs(x)) * np.sin(2 * np.pi * rng.uniform(200, 900) * t) * np.hanning(t.size)
+    sf.write(tmp_path / "drum.wav", 0.5 * x / np.max(np.abs(x)), SR, subtype="FLOAT")
+    model = Path(__file__).resolve().parents[1] / "models" / "crnn_synth_v0.onnx"
+    monkeypatch.setattr(sys, "argv", ["refit_stem.py", str(tmp_path / "drum.wav"), str(tmp_path / "out"), "--model", str(model), "--only-levels"])
+    assert refit_stem.main() == 0
+    wav = lambda name, file: sf.read(str(tmp_path / "out" / name / file))[0]  # noqa: E731
+    for name in ("now", "refit", "clean"):
+        kit = json.loads((tmp_path / "out" / name / "kit.json").read_text(encoding="utf-8"))
+        assert kit["parts"] and np.max(np.abs(wav(name, "preview_midi.wav"))) > 0.01 and np.max(np.abs(wav(name, "solo_kick.wav"))) > 0.01
+    assert (tmp_path / "out" / "refit" / "hits.mid").read_bytes() == (tmp_path / "out" / "clean" / "hits.mid").read_bytes()
+    assert np.sum(wav("clean", "solo_kick.wav") ** 2) < 1.001 * np.sum(wav("refit", "solo_kick.wav") ** 2)
+
+
 def test_commands_in_the_readme_match_the_tools(monkeypatch, capsys):
     """研究の README のコマンド（Takahiro が、そのまま PowerShell に貼る）の引数が、いまの道具に合っているか。見るのは、引数を読む所まで。"""
     import argparse
