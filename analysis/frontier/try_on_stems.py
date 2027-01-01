@@ -16,7 +16,9 @@
   キットの音がモノラルで、真ん中から鳴る。比べる元は、同じ区間をステレオのまま切った `original_cut_stereo.wav`（これも書く）
 - `rerender_midi_fr1ts.wav`  fr1t ＋ ステレオ ＝ **おすすめの直しを、全部重ねたもの**
 
-`fr1`・`fr1t`（とステレオの形）には、2027-01-02 から、「1 回叩くと 2 つ鳴る音」と「短く鳴る音」を避ける守り（`guard.py`）が入っている。`fr1t` の、代表を選ぶ形も、この日から。
+2027-01-02 から、`fr1`・`fr1t`（とステレオの形）には、次の 2 つも入っている（`fr1t` の、代表を選ぶ形も、この日から）:
+- 「1 回叩くと 2 つ鳴る音」と「短く鳴る音」を避ける守り（`guard.py`）
+- 分けた音を、ほかの太鼓と重なった所でも大きさが保たれるように配る形（`energy.py`。いまの分け方は、重なった所を小さめに切り出すので、キックの頭などがこもる）
 
 `--more` を付けると、段の表を使わない 2 つ（聞き比べのページ 1 と同じもの）も書く:
 - `rerender_midi_fr2.wav`  fr1 ＋ キットに入れる音も直したもの（音の選び直し、途切れた余韻、音の混ざり）
@@ -69,6 +71,7 @@ from frontier import blind_page  # noqa: E402
 from frontier.blind_page import gain_to  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.cover import cover_kit  # noqa: E402
+from frontier.energy import FLOOR, keep_energy  # noqa: E402
 from frontier.exp6_refit import KEEP, STAY  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
 from frontier.kits import build  # noqa: E402
@@ -129,19 +132,21 @@ def renders(x: np.ndarray, sr: int, model: Path, adapt: bool, X: np.ndarray | No
             yield "frb", render_midi(old.hits, old.kit, duration=dur)
         m = build(a.parts, a.sep_stats, raw, sr, kit_size=TRIAL_SOUNDS)
         yield "frm", render_midi(match_timbre(m.hits, m.levels_db, m.kit, {c: (v, sr) for c, v in a.parts.items() if c != "residual"}, TRIAL_DB), m.kit, duration=dur)
-    else:
-        k = ordered(b.kit)
-        R1 = fit_guarded(x, sr, k, items_of(b.hits, k), a.parts, stay, rounds=0)
+    parts = keep_energy(a.parts, sr)  # ここから下（fr1…）は、大きさが保たれるように配り直した音で
+    e = build(parts, a.sep_stats, raw, sr)
+    if not page:
+        k = ordered(e.kit)
+        R1 = fit_guarded(x, sr, k, items_of(e.hits, k), parts, stay, rounds=0)
         hs1 = R1.result()[0]
         yield "fr1", render_midi(hs1, R1.expanded(), duration=dur)
-    k = ordered(cover_kit(b, x, sr, sounds))
-    R = fit_guarded(x, sr, k, items_of(b.hits, k), a.parts, stay)
+    k = ordered(cover_kit(e, x, sr, sounds))
+    R = fit_guarded(x, sr, k, items_of(e.hits, k), parts, stay)
     hst = R.result()[0]
     yield "fr1t", render_midi(hst, R.expanded(), duration=dur)
     if X is not None:
-        _, _, sides = split(X, sr, raw)
-        yield "fr1s", np.stack([render_midi(hs1, R1.expanded(k), duration=dur) for k in stereo_kits(R1.kit, sides, b.hits, sr)], axis=1)
-        yield "fr1ts", np.stack([render_midi(hst, R.expanded(k), duration=dur) for k in stereo_kits(R.kit, sides, b.hits, sr)], axis=1)
+        _, _, sides = split(X, sr, raw, FLOOR)
+        yield "fr1s", np.stack([render_midi(hs1, R1.expanded(k), duration=dur) for k in stereo_kits(R1.kit, sides, e.hits, sr)], axis=1)
+        yield "fr1ts", np.stack([render_midi(hst, R.expanded(k), duration=dur) for k in stereo_kits(R.kit, sides, e.hits, sr)], axis=1)
     if more:
         for name, kw in (("fr2", {"steps": ("音", "継ぐ", "磨く")}), ("fr3", {"notes": GM_NOTES})):
             hs, kit, _ = fit(x, sr, b, **kw)

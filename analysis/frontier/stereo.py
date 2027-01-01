@@ -102,8 +102,10 @@ def coarse_hits(raw: list[Hit], dur: float) -> list[Hit]:
     return sorted((Hit(h.time, to_coarse(h.cls), None) for h in raw if 0.0 <= h.time < dur and to_coarse(h.cls) in COARSE_CLASSES), key=lambda h: h.time)
 
 
-def split(X: np.ndarray, sr: int, raw: list[Hit]) -> tuple[dict[str, np.ndarray], dict, list[dict[str, np.ndarray]]]:
-    """ステレオの音 [サンプル, 2] と採譜した打 → (パートの音（モノラル。製品と同じ）, 確からしさの材料, 左右それぞれのパートの音)。"""
+def split(X: np.ndarray, sr: int, raw: list[Hit], floor: float = 1.0) -> tuple[dict[str, np.ndarray], dict, list[dict[str, np.ndarray]]]:
+    """ステレオの音 [サンプル, 2] と採譜した打 → (パートの音（モノラル。製品と同じ）, 確からしさの材料, 左右それぞれのパートの音)。
+
+    `floor` は、左右の音の配り方（`energy.keep_energy` と同じ。1 なら、製品と同じ配り方のまま）。"""
     m = X.mean(axis=1)
     hits = coarse_hits(raw, m.size / sr)
     cfg = config_for(sr)
@@ -112,7 +114,7 @@ def split(X: np.ndarray, sr: int, raw: list[Hit]) -> tuple[dict[str, np.ndarray]
     sides = []
     for k in range(2):
         S = _stft(X[:, k], cfg)[2]
-        sides.append({c: _istft(S * q, cfg, m.size) for c, q in zip(names, M) if c != "residual"})
+        sides.append({c: _istft(S * q / np.sqrt(np.maximum(q, floor)), cfg, m.size) for c, q in zip(names, M) if c != "residual"})
     return parts, stats, sides
 
 

@@ -552,6 +552,25 @@ def test_guard_keeps_a_cut_sound_away_from_hits_that_can_ring_longer():
     assert short(held) == (0, 3) and held.n_barred() == 0
 
 
+def test_keep_energy_restores_the_level_lost_when_parts_of_different_hits_are_mixed():
+    """実験 36: 割合で分けた音を、別の打の音と足すと、重なった所の大きさが失われる。配り直した音では、失われない。"""
+    from frontier.energy import FLOOR, keep_energy
+
+    rng = np.random.default_rng(3)
+    power = lambda v: float(np.mean(v[SR // 4 : -SR // 4] ** 2))  # noqa: E731
+    share = {"kick": 0.5, "hihat": 0.3, "residual": 0.2}
+    songs = [rng.standard_normal(2 * SR) * 0.1 for _ in range(2)]
+    plain = [{c: m * x for c, m in share.items()} for x in songs]
+    again = [keep_energy(p, SR) for p in plain]
+    for c, m in share.items():
+        assert np.allclose(again[0][c], plain[0][c] * (1.0 if c == "residual" else m**-0.5), atol=1e-4)
+    other = lambda p: power(p[0]["kick"] + p[1]["hihat"]) / power(songs[0])  # noqa: E731  # 別の打の音どうし
+    assert abs(other(plain) - 0.34) < 0.02 and abs(other(again) - 0.8) < 0.04  # 0.5² + 0.3² → 0.5 + 0.3
+    assert np.allclose(keep_energy(plain[0], SR, 1.0)["kick"], plain[0]["kick"], atol=1e-5)  # 1 なら、そのまま
+    small = {"kick": 0.95 * songs[0], "hihat": 0.05 * songs[0], "residual": np.zeros(songs[0].size)}
+    assert np.allclose(keep_energy(small, SR)["hihat"], small["hihat"] * FLOOR**-0.5, atol=1e-4)  # 取り分の小さい所は、6 dB まで
+
+
 def test_cover_keeps_a_rare_sound_that_the_level_strata_drop():
     """代表を選ぶキット（実験 35）: 同じ大きさで、鳴り方だけが違う打が少しあるとき、音量の順の区分は「普通の音」ばかりを選ぶ。代表を選ぶ形は、違う鳴り方も 1 つ持つ。"""
     from drumeval.extract import build_kit_by_level

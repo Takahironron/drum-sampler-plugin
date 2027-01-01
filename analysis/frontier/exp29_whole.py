@@ -14,9 +14,10 @@
 - 72＋①         72 音で、① だけ（段の表は無し）
 - ①②③          曲の長さに合わせた音の数（4 分で 96）と、段の表
 - …＋守り        「1 回叩くと 2 つ鳴る音」と「短く鳴る音」を避ける守り（`guard.py`）を足した形（「2 つ目だけ」は、前の方だけ）
-- 代表＋…        キットの音を、曲の打をひととおり代表するように選ぶ（`cover.py`）。`代表＋①②③＋守り` が、`try_on_stems.py --whole` の `fw1t`
+- 代表＋…        キットの音を、曲の打をひととおり代表するように選ぶ（`cover.py`）
+- 大きさ＋…      分けた音を、大きさの合計が保たれるように配り直してから（`energy.py`）。`大きさ＋代表＋①②③＋守り` が、`try_on_stems.py --whole` の `fw1t`
 
-いつも測るのは `FORMS` の 4 つ。残り（`MORE`）は、`--all-forms` のときだけ（`--table --all-forms` で、残りもそろった曲だけの表）。
+いつも測るのは `FORMS` の 6 つ。残り（`MORE`）は、`--all-forms` のときだけ（`--table --all-forms` で、残りもそろった曲だけの表）。
 
 `--sections 秒` を付けると、パート分けだけを区切りごとに行った形（`区切り・…`）も測る。採譜とパート分けは、曲ごとに 1 回だけ計算して、`FRONTIER_WORK` の
 `exp29/` に置く（1 曲 200 MB ほど）。形ごとに書き足していくので、途中で止めても、続きから走る。
@@ -40,6 +41,7 @@ from frontier.common import WORK, pmap  # noqa: E402
 from frontier.compare_renders import measure, read  # noqa: E402
 from frontier.cover import cover_kit  # noqa: E402
 from frontier.earrender import Item  # noqa: E402
+from frontier.energy import keep_energy  # noqa: E402
 from frontier.exp6_refit import KEEP  # noqa: E402
 from frontier.final import fit, ordered  # noqa: E402
 from frontier.guard import Guarded, count_second  # noqa: E402
@@ -60,8 +62,8 @@ from whole_song_check import hit_diffs, summarize_diffs, view_energy  # noqa: E4
 
 CUT_SEC = 60.0
 OUT, KEEP_PARTS = WORK / "results" / "exp29", WORK / "exp29"
-FORMS = ("いま", "72＋音色", "①＋守り", "代表＋①②③＋守り")
-MORE = ("①②③＋守り", "代表＋①②③＋守り（2 つ目だけ）", "①②③＋守り（2 つ目だけ）", "①＋守り（2 つ目だけ）", "①②③", "72＋①", "①")
+FORMS = ("いま", "72＋音色", "①＋守り", "代表＋①②③＋守り", "大きさ＋いま", "大きさ＋代表＋①②③＋守り")
+MORE = ("大きさ＋72＋音色", "大きさ＋①＋守り", "①②③＋守り", "代表＋①②③＋守り（2 つ目だけ）", "①②③＋守り（2 つ目だけ）", "①＋守り（2 つ目だけ）", "①②③", "72＋①", "①")
 IN_SECTIONS = ("いま", "72＋音色", "①②③＋守り（2 つ目だけ）")
 HEADS = (("キックの頭の高域", "kick", "頭", "high"), ("スネアの頭の高域", "snare", "頭", "high"), ("スネアの尾", "snare", "尾", "all"), ("キックの尾", "kick", "尾", "all"))
 
@@ -97,6 +99,8 @@ def numbers(x, sr, hits, kit, energy, window) -> dict:
 
 def form(name, x, sr, hits, parts, stats):
     """(打, キット, 秒, 「2 つ目の音」の守りに触れる打の数)。守りは 2 つ（`guard.py`）。「2 つ目だけ」は、「短く鳴る音」の守りを外したもの。"""
+    if name.startswith("大きさ＋"):
+        name, parts = name.removeprefix("大きさ＋"), keep_energy(parts, sr)
     dur, audio = x.size / sr, {c: v for c, v in parts.items() if c != "residual"}
     size = 72 if name.startswith("72") else int(np.clip(round(SOUNDS_PER_SEC * dur), SOUNDS, 127)) if "②③" in name else 24
     b24 = build(parts, stats, hits, sr)
@@ -153,7 +157,7 @@ def one(arg):
     res = json.loads(note.read_text(encoding="utf-8")) if note.exists() else {"forms": {}}
     todo = [(n, 0.0) for n in (*FORMS, *(MORE if more else ()))] + ([(n, sections) for n in IN_SECTIONS] if sections else [])
     todo = [(f"区切り・{n}" if q else n, n, q) for n, q in todo]
-    todo = [t for t in todo if "unfit" not in res["forms"].get(t[0], {})]
+    todo = sorted((t for t in todo if "unfit" not in res["forms"].get(t[0], {})), key=lambda t: "いま" not in t[1] and "代表" not in t[1])  # 大事な形から
     if not todo and "切り出し" in res["forms"]:
         return d.name, res
     t0 = time.time()

@@ -34,7 +34,7 @@ def swap_costs(every: list, cand: list, x: np.ndarray, sr: int, cfg: EarConfig =
     tq = (10.0 ** (threshold_in_quiet_db(band_centers(cfg, sr)) / 10.0)).astype(np.float32)[:, None]
     c0, ex = (0.08 * tq**cfg.exponent).astype(np.float32), np.float32(cfg.exponent)
     loud = lambda e: np.maximum(c0 * ((np.float32(0.5) + np.float32(0.5) * e / tq) ** ex - np.float32(1.0)), np.float32(0.0))  # noqa: E731
-    P = {id(s): _power(s.audio, sr, ref, frames, cfg) for s in every}
+    P = {id(s): _power(s.audio, sr, ref, frames, cfg) for s in {id(s): s for s in [*every, *cand]}.values()}
     Q = np.stack([P[id(s)] for s in cand])
     peak = np.array([s.peak_db for s in cand])
     D = np.zeros((len(every), len(cand)))
@@ -71,12 +71,13 @@ def choose(D: np.ndarray, n: int, sweeps: int = 2) -> list[int]:
     return S
 
 
-def cover_kit(b: Built, x: np.ndarray, sr: int, n: int) -> Kit:
-    """`b`（`kits.build` の結果）の候補から、種類ごとに `n` 音を選び直したキット。候補が `n` 以下の種類は、その全部。強さの範囲は `b.kit` のまま。"""
+def cover_kit(b: Built, x: np.ndarray, sr: int, n: int, more: Built | None = None) -> Kit:
+    """`b`（`kits.build` の結果）の候補から、種類ごとに `n` 音を選び直したキット。候補が `n` 以下の種類は、その全部。強さの範囲は `b.kit` のまま。
+    `more` があれば、その候補も足す（同じ打を、別の配り方で分けた音。`energy.py`）。"""
     parts = {}
     for c in b.kit.parts:
         every = [s for s in b.segments if s.cls == c]
-        cand = confident_segments(every)
+        cand = confident_segments(every) + (confident_segments([s for s in more.segments if s.cls == c]) if more else [])
         S = [cand[j] for j in choose(swap_costs(every, cand, x, sr), n)] if len(cand) > n else list(cand)
         F = {id(s): [float(v) for v in segment_features(s.audio, sr)] for s in S}
         S.sort(key=lambda s: F[id(s)][0])
